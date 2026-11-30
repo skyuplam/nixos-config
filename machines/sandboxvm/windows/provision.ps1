@@ -50,8 +50,9 @@ $sandboxDir = Join-Path $env:ProgramData 'sandboxvm'
 $sshDir = Join-Path $env:ProgramData 'ssh'
 $winfspBin = Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin'
 $virtiofsExe = Join-Path $env:ProgramFiles 'Virtio-Win\VioFS\virtiofs.exe'
+$gitBashExe = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'
 
-foreach ($p in @((Join-Path $winfspBin 'launchctl-x64.exe'), (Join-Path $winfspBin 'fsreg.bat'), $virtiofsExe)) {
+foreach ($p in @((Join-Path $winfspBin 'launchctl-x64.exe'), (Join-Path $winfspBin 'fsreg.bat'), $virtiofsExe, $gitBashExe)) {
   if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "Missing prerequisite: $p" }
 }
 
@@ -131,6 +132,13 @@ X11Forwarding no
 PermitUserEnvironment no
 Subsystem sftp sftp-server.exe
 "@
+
+# Default SSH login shell to Git Bash (matches pi's bash tool prerequisite).
+New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
+New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name 'DefaultShell' `
+  -Value $gitBashExe -PropertyType String -Force | Out-Null
+New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name 'DefaultShellCommandOption' `
+  -Value '-c' -PropertyType String -Force | Out-Null
 
 Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 Get-NetFirewallRule -Name 'sandboxvm-ssh' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
