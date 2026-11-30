@@ -87,6 +87,7 @@
           inherit (final) buildFHSEnv;
         };
       })
+      (_final: prev: {pi = inputs.pi-agent.packages.${prev.stdenv.hostPlatform.system}.default;})
       # Pin rustup to 1.29.2 while retaining nixpkgs' patches and build settings.
       # To bump: update version and both hashes. Drop once nixpkgs catches up.
       (final: prev: {
