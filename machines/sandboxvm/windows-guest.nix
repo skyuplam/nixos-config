@@ -76,6 +76,10 @@
     stateDir = "${stateRoot}/${vm.id}";
     runDir = "/run/sandboxvm-${vm.id}";
     disk = "${stateDir}/disk.raw";
+    workDisk = "${stateDir}/work.raw";
+    hasWorkDisk = vm.windows.workDiskGiB != null;
+    # <= 20 ASCII bytes (virtio-blk VIRTIO_BLK_ID_BYTES limit).
+    workDiskSerial = "sandboxvm-work";
     apiSocket = "${runDir}/api.sock";
     serialSocket = "${runDir}/serial.sock";
     shares = sharesFor vm;
@@ -87,6 +91,7 @@
         "${unit "-tap"}.service"
         "${unit "-disk"}.service"
       ]
+      ++ lib.optional hasWorkDisk "${unit "-work-disk"}.service"
       ++ map (share: "${shareUnit share}.service") shares;
 
     ch = pkgs.cloud-hypervisor;
@@ -106,6 +111,9 @@
         "size=${toString vm.memoryMiB}M,shared=on"
         "--disk"
         "path=${disk},image_type=raw"
+      ]
+      ++ lib.optional hasWorkDisk "path=${workDisk},image_type=raw,serial=${workDiskSerial}"
+      ++ [
         "--net"
         "tap=${vm.tap},mac=${lib.toLower vm.mac}"
         # Windows Special Administration Console (SAC); see windows/README.md.
@@ -205,6 +213,55 @@
         '';
       };
     }
+    // lib.optionalAttrs hasWorkDisk {
+      # Persistent NTFS workspace disk (W: in the guest). Created sparsely once
+      # and never deleted on stop; reset explicitly via sandboxvm-win-reset-work
+      # while the VM is stopped. Never loop-mount or parse this guest-controlled
+      # image on the host.
+      "${unit "-work-disk"}" = {
+        description = "Persistent workspace disk for sandbox VM ${name}";
+        partOf = ["${unit ""}.service"];
+        restartIfChanged = false;
+        path = [pkgs.coreutils];
+        serviceConfig =
+          commonHardening
+          // {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            UMask = "0077";
+            CapabilityBoundingSet = "CAP_CHOWN";
+            PrivateNetwork = true;
+            RestrictAddressFamilies = "AF_UNIX";
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            ReadWritePaths = [stateDir];
+          };
+        script = ''
+          set -euo pipefail
+          work=${lib.escapeShellArg workDisk}
+          tmp=${lib.escapeShellArg "${workDisk}.tmp"}
+          trap 'rm -f "$tmp"' EXIT
+
+          if [ -L "$work" ]; then
+            echo "workspace disk $work must not be a symlink" >&2
+            exit 1
+          fi
+          if [ ! -e "$work" ]; then
+            rm -f "$tmp"
+            truncate -s ${toString vm.windows.workDiskGiB}G "$tmp"
+            chmod 0600 "$tmp"
+            chown ${user}:${user} "$tmp"
+            mv -n "$tmp" "$work"
+          elif [ ! -f "$work" ]; then
+            echo "workspace disk $work is not a regular file" >&2
+            exit 1
+          else
+            chmod 0600 "$work"
+            chown ${user}:${user} "$work"
+          fi
+        '';
+      };
+    }
     // lib.listToAttrs (map (share:
       lib.nameValuePair (shareUnit share) {
         description = "virtiofsd (${share.name}) for sandbox VM ${name}";
@@ -278,7 +335,7 @@
               ${ch}/bin/ch-remote --api-socket ${apiSocket} power-button
               ${pkgs.util-linux}/bin/waitpid "$MAINPID"
             '';
-            TimeoutStopSec = "90s";
+            TimeoutStopSec = "120s";
             Restart = "no";
 
             CapabilityBoundingSet = "";
@@ -300,6 +357,105 @@
           };
       };
     };
+  resetWorkScript = pkgs.writeShellApplication {
+    name = "sandboxvm-win-reset-work";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.systemd
+    ];
+    text = ''
+      usage() {
+        cat >&2 <<'EOF'
+      usage: sudo sandboxvm-win-reset-work [--snapshot] [--yes] <vm-id>
+
+      Deletes /var/lib/sandboxvm/<vm-id>/work.raw while the VM is stopped so the
+      next start creates and formats a fresh workspace disk (W:).
+        --snapshot  keep a reflink copy (work.raw.bak.<timestamp>) before deleting
+        --yes       skip interactive confirmation
+      EOF
+        exit 2
+      }
+
+      snapshot=0
+      yes=0
+      id=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --snapshot) snapshot=1; shift ;;
+          --yes) yes=1; shift ;;
+          -h|--help) usage ;;
+          --) shift; break ;;
+          -*) echo "unknown option: $1" >&2; usage ;;
+          *)
+            if [ -n "$id" ]; then usage; fi
+            id="$1"; shift ;;
+        esac
+      done
+      if [ -z "$id" ] && [ $# -eq 1 ]; then
+        id="$1"
+      elif [ $# -gt 0 ]; then
+        usage
+      fi
+      [ -n "$id" ] || usage
+
+      if [[ ! "$id" =~ ^[a-z][a-z0-9-]{0,20}$ ]]; then
+        echo "invalid vm-id: $id" >&2
+        exit 2
+      fi
+      if [ "$(id -u)" -ne 0 ]; then
+        echo "run as root (e.g. sudo sandboxvm-win-reset-work $id)" >&2
+        exit 1
+      fi
+
+      unit="sandboxvm-$id.service"
+      if systemctl is-active --quiet "$unit"; then
+        echo "refusing to reset while $unit is active; stop it first" >&2
+        exit 1
+      fi
+
+      state_dir="${stateRoot}/$id"
+      work="$state_dir/work.raw"
+      if [ -L "$work" ]; then
+        echo "refusing to touch symlink: $work" >&2
+        exit 1
+      fi
+      if [ ! -e "$work" ]; then
+        echo "nothing to reset: $work does not exist" >&2
+        exit 0
+      fi
+      if [ ! -f "$work" ]; then
+        echo "refusing to touch non-regular file: $work" >&2
+        exit 1
+      fi
+
+      resolved_state="$(realpath -- "$state_dir")"
+      resolved_work="$(realpath -- "$work")"
+      if [ "$resolved_state" != "$state_dir" ] || [ "$resolved_work" != "$work" ]; then
+        echo "refusing to touch unexpected resolved path: $resolved_work" >&2
+        exit 1
+      fi
+
+      if [ "$yes" -ne 1 ]; then
+        read -r -p "Delete $work? [y/N] " reply
+        case "$reply" in
+          y|Y|yes|YES) ;;
+          *) echo "aborted" >&2; exit 1 ;;
+        esac
+      fi
+
+      umask 077
+      if [ "$snapshot" -eq 1 ]; then
+        bak="$state_dir/work.raw.bak.$(date -u +%Y%m%dT%H%M%SZ)"
+        cp --reflink=always -- "$work" "$bak"
+        chmod 0400 -- "$bak"
+        chown root:root -- "$bak"
+        echo "saved reflink snapshot: $bak"
+      fi
+
+      rm -f -- "$work"
+      echo "deleted $work (a fresh workspace disk will be created on next start)"
+    '';
+  };
 in {
   assertions =
     lib.mapAttrsToList (name: vm: {
@@ -307,6 +463,11 @@ in {
       message = "sandboxvm: golden image of ${name} must not be in the Nix store.";
     })
     windowsVms;
+
+  environment.systemPackages = lib.mkIf (windowsVms != {}) [
+    pkgs.mutagen
+    resetWorkScript
+  ];
 
   users = lib.mkMerge (lib.mapAttrsToList (_: vm: {
       users."sandboxvm-${vm.id}" = {

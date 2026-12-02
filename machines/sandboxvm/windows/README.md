@@ -37,6 +37,7 @@ sandboxvmWindows = {
   # optional:
   # goldenImage = "/var/lib/sandboxvm/win-agent/golden.raw";
   # maxPhysBits = 39;
+  # workDiskGiB = 64; # persistent NTFS W: disk (set to null to disable)
 };
 ```
 
@@ -122,7 +123,36 @@ replace `golden.raw` atomically.
 ```sh
 sudo systemctl start sandboxvm-win-agent
 ssh pi-agent@win-agent       # host key is pinned; any mismatch is fatal
-sudo systemctl stop sandboxvm-win-agent   # ACPI shutdown, disk discarded
+sudo systemctl stop sandboxvm-win-agent   # ACPI shutdown, C: discarded (W: persists)
+```
+
+### Persistent workspace disk (`W:`) and Mutagen sync
+
+By default (`workDiskGiB = 64`), the VM attaches a persistent sparse NTFS disk
+at `/var/lib/sandboxvm/<id>/work.raw` (serial `sandboxvm-work`), mounted as
+`W:` (`CARGO_HOME=W:\.cargo`, `YARN_CACHE_FOLDER=W:\.yarn-cache`). Repos live
+natively on `W:` with real NTFS symlinks, while `C:` still resets from
+`golden.raw` on every start.
+
+To sync a host repo two-way into `W:` over the existing pinned SSH channel:
+
+```fish
+mutagen sync create \
+  --name=win-aquila \
+  --sync-mode=two-way-resolved \
+  --symlink-mode=portable \
+  --ignore-vcs \
+  --ignore='node_modules' \
+  --ignore='target' \
+  --ignore='dist' \
+  ~/sandbox/win-input/aquila \
+  pi-agent@win-agent:/w/aquila
+```
+
+To reset `W:` back to an empty disk while the VM is stopped:
+
+```fish
+sudo sandboxvm-win-reset-work --snapshot win-agent
 ```
 
 Serial console (SAC, for when SSH does not come up):

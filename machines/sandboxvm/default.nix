@@ -49,7 +49,8 @@ in {
           inherit (windows) id tap mac guestAddress vcpu memoryMiB sshHostPublicKey inputDir piDir gcloudDir;
           windows =
             lib.optionalAttrs (windows ? goldenImage) {inherit (windows) goldenImage;}
-            // lib.optionalAttrs (windows ? maxPhysBits) {inherit (windows) maxPhysBits;};
+            // lib.optionalAttrs (windows ? maxPhysBits) {inherit (windows) maxPhysBits;}
+            // lib.optionalAttrs (windows ? workDiskGiB) {inherit (windows) workDiskGiB;};
         };
       };
   };

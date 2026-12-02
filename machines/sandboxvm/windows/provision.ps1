@@ -51,8 +51,9 @@ $sshDir = Join-Path $env:ProgramData 'ssh'
 $winfspBin = Join-Path ${env:ProgramFiles(x86)} 'WinFsp\bin'
 $virtiofsExe = Join-Path $env:ProgramFiles 'Virtio-Win\VioFS\virtiofs.exe'
 $gitBashExe = Join-Path $env:ProgramFiles 'Git\bin\bash.exe'
+$gitExe = Join-Path $env:ProgramFiles 'Git\cmd\git.exe'
 
-foreach ($p in @((Join-Path $winfspBin 'launchctl-x64.exe'), (Join-Path $winfspBin 'fsreg.bat'), $virtiofsExe, $gitBashExe)) {
+foreach ($p in @((Join-Path $winfspBin 'launchctl-x64.exe'), (Join-Path $winfspBin 'fsreg.bat'), $virtiofsExe, $gitBashExe, $gitExe)) {
   if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "Missing prerequisite: $p" }
 }
 
@@ -165,6 +166,29 @@ if ($LASTEXITCODE -ne 0) { throw 'fsreg.bat failed' }
 [Environment]::SetEnvironmentVariable('PI_SKIP_VERSION_CHECK', '1', 'Machine')
 [Environment]::SetEnvironmentVariable('CLOUDSDK_CONFIG', 'G:\', 'Machine')
 [Environment]::SetEnvironmentVariable('GOOGLE_APPLICATION_CREDENTIALS', 'G:\application_default_credentials.json', 'Machine')
+# Persist Cargo and Yarn caches on the W: workspace disk (when attached).
+[Environment]::SetEnvironmentVariable('CARGO_HOME', 'W:\.cargo', 'Machine')
+[Environment]::SetEnvironmentVariable('YARN_CACHE_FOLDER', 'W:\.yarn-cache', 'Machine')
+
+# WinFsp/virtiofs reports files on I: and P: as owned by Everyone (S-1-1-0),
+# which trips Git's dubious-ownership check. Allowlist only those two shares.
+$existingSafeDirs = @(& $gitExe config --system --get-all safe.directory 2>$null)
+if ($LASTEXITCODE -notin 0, 1) { throw "git config --system --get-all safe.directory failed: $LASTEXITCODE" }
+foreach ($safeDir in @('I:/*', 'P:/*')) {
+  if ($existingSafeDirs -notcontains $safeDir) {
+    & $gitExe config --system --add safe.directory $safeDir
+    if ($LASTEXITCODE -ne 0) { throw "git config safe.directory $safeDir failed: $LASTEXITCODE" }
+  }
+}
+
+# Allow non-admin users (pi-agent) to create NTFS symlinks on local clones
+# (virtiofs on I: cannot expose POSIX symlinks to Windows tools).
+$devModeKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
+New-Item -Path $devModeKey -Force | Out-Null
+New-ItemProperty -Path $devModeKey -Name 'AllowDevelopmentWithoutDevLicense' `
+  -Value 1 -PropertyType DWORD -Force | Out-Null
+& $gitExe config --system core.symlinks true
+if ($LASTEXITCODE -ne 0) { throw "git config core.symlinks failed: $LASTEXITCODE" }
 
 # --- Boot task -----------------------------------------------------------
 $pinned = ($PinnedHostPublicKey -split ' ')[0..1] -join ' '
@@ -239,6 +263,53 @@ try {
   Invoke-Launchctl @('start', 'virtiofs', 'viofsI', 'sandbox-input', '\\.\I:')
   Invoke-Launchctl @('start', 'virtiofs', 'viofsP', 'sandbox-pi', '\\.\P:')
   Invoke-Launchctl @('start', 'virtiofs', 'viofsG', 'sandbox-gcloud', '\\.\G:')
+
+  # Attach persistent workspace disk (W:) if present, matched strictly by
+  # virtio-blk serial. Only initialize/format/set root ACL when the disk is
+  # empty (PartitionStyle -eq 'RAW'). On subsequent boots, only online it and
+  # assign W: without traversing W: as SYSTEM (prevents symlink/junction LPE).
+  `$workSerial = 'sandboxvm-work'
+  `$workDisks = @(Get-Disk | Where-Object { `$_.SerialNumber -and `$_.SerialNumber.Trim() -eq `$workSerial })
+  if (`$workDisks.Count -gt 1) {
+    throw "Expected at most one workspace disk with serial `$workSerial (found `$(`$workDisks.Count))"
+  }
+  if (`$workDisks.Count -eq 1) {
+    `$wd = `$workDisks[0]
+    if (`$wd.IsOffline) {
+      Set-Disk -Number `$wd.Number -IsOffline `$false
+      `$wd = Get-Disk -Number `$wd.Number
+    }
+    if (`$wd.IsReadOnly) {
+      Set-Disk -Number `$wd.Number -IsReadOnly `$false
+      `$wd = Get-Disk -Number `$wd.Number
+    }
+    if (`$wd.PartitionStyle -eq 'RAW') {
+      Initialize-Disk -Number `$wd.Number -PartitionStyle GPT | Out-Null
+      `$part = New-Partition -DiskNumber `$wd.Number -UseMaximumSize -DriveLetter W
+      Format-Volume -Partition `$part -FileSystem NTFS -NewFileSystemLabel 'sandbox-work' -Confirm:`$false | Out-Null
+      # Grant BUILTIN\Users (S-1-5-32-545) Modify on the fresh root only so
+      # rebuilding golden.raw (which changes pi-agent's SID) never orphans W:.
+      `$wAcl = New-Object System.Security.AccessControl.DirectorySecurity
+      `$wAcl.SetAccessRuleProtection(`$true, `$false)
+      foreach (`$sid in @('S-1-5-18', 'S-1-5-32-544')) {
+        `$id = New-Object System.Security.Principal.SecurityIdentifier(`$sid)
+        `$wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(`$id, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+      }
+      `$usersId = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
+      `$wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(`$usersId, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+      `$wAcl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+      Set-Acl -LiteralPath 'W:\' -AclObject `$wAcl
+    } else {
+      `$parts = @(Get-Partition -DiskNumber `$wd.Number | Where-Object { `$_.Type -eq 'Basic' })
+      if (`$parts.Count -ne 1) {
+        throw "Workspace disk `$(`$wd.Number) has unexpected Basic partition count (`$(`$parts.Count)); refusing to modify"
+      }
+      `$part = `$parts[0]
+      if (`$part.DriveLetter -ne 'W') {
+        Set-Partition -DiskNumber `$wd.Number -PartitionNumber `$part.PartitionNumber -NewDriveLetter W
+      }
+    }
+  }
 
   Start-Service sshd
   `$ok = `$true

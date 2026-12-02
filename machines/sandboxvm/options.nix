@@ -149,6 +149,18 @@
             wider address space.
           '';
         };
+
+        workDiskGiB = mkOption {
+          type = types.nullOr (types.ints.between 1 2048);
+          default = 64;
+          description = ''
+            Size in GiB of the persistent secondary NTFS workspace disk
+            (/var/lib/sandboxvm/<id>/work.raw, mounted as W: in the guest).
+            Created sparsely once and preserved across VM restarts so native
+            NTFS clones, symlinks and build caches persist while C: stays
+            disposable. Set to null to disable the persistent disk.
+          '';
+        };
       };
     };
   };
