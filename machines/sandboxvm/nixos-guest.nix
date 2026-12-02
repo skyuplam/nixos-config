@@ -373,6 +373,20 @@
               "nodev"
             ];
           };
+
+          # Keep /tmp off the RAM-backed root tmpfs so large scratch build
+          # directories (e.g. Cargo targets, nix-shell temps) cannot exhaust
+          # `/` and fail Nix builds with ENOSPC.
+          "/tmp" = {
+            device = "/work/tmp";
+            fsType = "none";
+            options = [
+              "bind"
+              "nosuid"
+              "nodev"
+            ];
+            depends = ["/work"];
+          };
         };
 
       boot.initrd.systemd = {
@@ -403,20 +417,48 @@
         };
       };
 
-      nix.settings.experimental-features = [
-        "nix-command"
-        "flakes"
-      ];
+      nix.settings = {
+        experimental-features = [
+          "nix-command"
+          "flakes"
+        ];
+        # Keep Nix build sandboxes off the RAM-backed root tmpfs so large
+        # source builds (e.g. rustup) use the disposable /work disk instead.
+        build-dir = "/work/nix-builds";
+      };
 
       systemd.tmpfiles.rules = [
         "d /work/repo 0700 agent agent -"
+        "d /work/nix-builds 0755 root root -"
         # The gcloud-config share's mount unit creates the missing parent
         # ~/.config as root:root 0755, leaving the agent unable to create
         # ~/.config/fish etc. "d" also fixes ownership/mode of an existing dir.
         "d /home/agent/.config 0700 agent agent -"
       ];
 
-      systemd.services.sshd.unitConfig.RequiresMountsFor = [guestHostKeyDir];
+      systemd.services = {
+        # /work is freshly formatted on every boot, so /work/tmp must exist
+        # before tmp.mount bind-mounts it onto /tmp.
+        prepare-work-dirs = {
+          description = "Create mountpoints on /work";
+          requiredBy = ["tmp.mount"];
+          before = ["tmp.mount"];
+          after = ["work.mount"];
+          requires = ["work.mount"];
+          conflicts = ["umount.target"];
+          unitConfig.DefaultDependencies = false;
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+          };
+          script = ''
+            install -d -m 1777 -o root -g root /work/tmp
+          '';
+        };
+
+        nix-daemon.unitConfig.RequiresMountsFor = ["/work"];
+        sshd.unitConfig.RequiresMountsFor = [guestHostKeyDir];
+      };
 
       systemd.settings.Manager.DefaultTimeoutStopSec = "10s";
 
