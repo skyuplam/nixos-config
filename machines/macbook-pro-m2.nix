@@ -1,9 +1,17 @@
 {pkgs, ...}: {
   imports = [./tart-host.nix];
 
-  # Give Tart's VirtioFS shares more headroom in the host-wide file table.
+  # Give Tart's VirtioFS shares headroom in the host-wide file and vnode tables
+  # while keeping kern.maxfilesperproc well below kern.maxfiles so one VM purges
+  # before starving the host.
   launchd.daemons.set-maxfiles.serviceConfig = {
-    ProgramArguments = ["/usr/sbin/sysctl" "kern.maxfiles=32768"];
+    ProgramArguments = [
+      "/usr/sbin/sysctl"
+      "-w"
+      "kern.maxfiles=524288"
+      "kern.maxfilesperproc=131072"
+      "kern.maxvnodes=524288"
+    ];
     RunAtLoad = true;
   };
 
