@@ -141,6 +141,23 @@ New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name 'DefaultShell' `
 New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name 'DefaultShellCommandOption' `
   -Value '-c' -PropertyType String -Force | Out-Null
 
+# Clear RedirectionGuard (byte 18, bits 0x30) on sshd.exe. Win32-OpenSSH
+# enables ProcessRedirectionTrustPolicy via IFEO and child processes inherit
+# it, which breaks non-admin symlink/junction traversal (WinError 448) for
+# yarn/turbo/cargo over SSH. Preserve all other mitigation bits, and keep
+# AuthorizedKeysFile in admin-only ProgramData\ssh.
+$sshdIfeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sshd.exe'
+New-Item -Path $sshdIfeo -Force | Out-Null
+$existingMit = (Get-ItemProperty -Path $sshdIfeo -Name 'MitigationOptions' -ErrorAction SilentlyContinue).MitigationOptions
+$mitBytes = New-Object byte[] 19
+if ($existingMit -is [byte[]]) {
+  if ($existingMit.Length -gt 19) { $mitBytes = New-Object byte[] $existingMit.Length }
+  [Array]::Copy($existingMit, $mitBytes, $existingMit.Length)
+}
+$mitBytes[18] = [byte]($mitBytes[18] -band (-bnot 0x30))
+New-ItemProperty -Path $sshdIfeo -Name 'MitigationOptions' `
+  -PropertyType Binary -Value $mitBytes -Force | Out-Null
+
 Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 Get-NetFirewallRule -Name 'sandboxvm-ssh' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 New-NetFirewallRule -Name 'sandboxvm-ssh' -DisplayName 'SSH from sandbox host only' -Direction Inbound `
