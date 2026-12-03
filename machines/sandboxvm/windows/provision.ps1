@@ -159,9 +159,10 @@ Stop-Service VirtioFsSvc -ErrorAction SilentlyContinue
 & (Join-Path $winfspBin 'fsreg.bat') virtiofs $virtiofsExe "-t %1 -m %2 -o $HostOwnerUid`:$HostOwnerGid"
 if ($LASTEXITCODE -ne 0) { throw 'fsreg.bat failed' }
 
-# pi reads its configuration from the persistent P: share; gcloud and ADC
-# read credentials/config from the read-only G: share.
-[Environment]::SetEnvironmentVariable('PI_CODING_AGENT_DIR', 'P:\agent', 'Machine')
+# pi needs a writable PI_CODING_AGENT_DIR (for locks, sessions and packages),
+# while P: is mounted read-only from the host. Keep writable state on W:\.pi\agent
+# and mirror read-only config from P:\agent as the non-admin user (never as SYSTEM).
+[Environment]::SetEnvironmentVariable('PI_CODING_AGENT_DIR', 'W:\.pi\agent', 'Machine')
 [Environment]::SetEnvironmentVariable('PI_TELEMETRY', '0', 'Machine')
 [Environment]::SetEnvironmentVariable('PI_SKIP_VERSION_CHECK', '1', 'Machine')
 [Environment]::SetEnvironmentVariable('CLOUDSDK_CONFIG', 'G:\', 'Machine')
@@ -169,6 +170,53 @@ if ($LASTEXITCODE -ne 0) { throw 'fsreg.bat failed' }
 # Persist Cargo and Yarn caches on the W: workspace disk (when attached).
 [Environment]::SetEnvironmentVariable('CARGO_HOME', 'W:\.cargo', 'Machine')
 [Environment]::SetEnvironmentVariable('YARN_CACHE_FOLDER', 'W:\.yarn-cache', 'Machine')
+
+# Sync read-only pi config from P:\agent into writable W:\.pi\agent on
+# interactive Git Bash login (as pi-agent, never as SYSTEM) without clobbering
+# sessions/, auth.json, trust.json, or installed packages. Also reset stuck
+# ConPTY mouse tracking after TUI exits.
+$gitEtc = Join-Path $env:ProgramFiles 'Git\etc'
+$bashProfileD = Join-Path $gitEtc 'profile.d'
+if (-not (Test-Path -LiteralPath $bashProfileD -PathType Container)) {
+  throw "Missing prerequisite: $bashProfileD"
+}
+$sandboxShellHook = Join-Path $bashProfileD '99-sandboxvm.sh'
+Set-Content -LiteralPath $sandboxShellHook -Encoding ascii -Value @'
+# Installed by sandboxvm provision.ps1. Runs only in interactive shells so
+# non-interactive SSH transports (e.g. Mutagen) see clean stdout/stderr.
+case $- in
+  *i*)
+    sandboxvm_sync_pi_config() {
+      [ -d /p/agent ] && [ -d /w ] || return 0
+      mkdir -p /w/.pi/agent || return 1
+      for item in AGENTS.md APPEND_SYSTEM.md settings.json agents extensions prompts skills themes; do
+        src="/p/agent/$item"
+        dst="/w/.pi/agent/$item"
+        if [ -f "$src" ]; then
+          cp -f "$src" "$dst"
+        elif [ -d "$src" ]; then
+          rm -rf "$dst"
+          cp -a "$src" "$dst"
+        fi
+      done
+    }
+    sandboxvm_sync_pi_config
+    # Turn off SGR mouse tracking if a TUI exited uncleanly over ConPTY.
+    _sandboxvm_reset_tty() {
+      printf '\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1004l\033[?2004l'
+    }
+    PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND; }_sandboxvm_reset_tty"
+    ;;
+esac
+'@
+$gitBashrc = Join-Path $gitEtc 'bash.bashrc'
+$hookSourceLine = '[ -r /etc/profile.d/99-sandboxvm.sh ] && . /etc/profile.d/99-sandboxvm.sh'
+if (Test-Path -LiteralPath $gitBashrc -PathType Leaf) {
+  $bashrcContent = Get-Content -LiteralPath $gitBashrc -Raw
+  if ($bashrcContent -notlike '*99-sandboxvm.sh*') {
+    Add-Content -LiteralPath $gitBashrc -Value "`n$hookSourceLine" -Encoding ascii
+  }
+}
 
 # WinFsp/virtiofs reports files on I: and P: as owned by Everyone (S-1-1-0),
 # which trips Git's dubious-ownership check. Allowlist only those two shares.

@@ -130,11 +130,16 @@ sudo systemctl stop sandboxvm-win-agent   # ACPI shutdown, C: discarded (W: pers
 
 By default (`workDiskGiB = 64`), the VM attaches a persistent sparse NTFS disk
 at `/var/lib/sandboxvm/<id>/work.raw` (serial `sandboxvm-work`), mounted as
-`W:` (`CARGO_HOME=W:\.cargo`, `YARN_CACHE_FOLDER=W:\.yarn-cache`). Repos live
-natively on `W:` with real NTFS symlinks, while `C:` still resets from
-`golden.raw` on every start.
+`W:` (`PI_CODING_AGENT_DIR=W:\.pi\agent`, `CARGO_HOME=W:\.cargo`,
+`YARN_CACHE_FOLDER=W:\.yarn-cache`). Repos live natively on `W:` with real NTFS
+symlinks, while `C:` still resets from `golden.raw` on every start. Interactive
+Git Bash sessions automatically sync read-only pi config from `P:\agent` into
+`W:\.pi\agent` (preserving `sessions/`, `auth.json`, `trust.json`, and
+installed packages).
 
-To sync a host repo two-way into `W:` over the existing pinned SSH channel:
+To sync a host repo two-way into `W:` over the existing pinned SSH channel
+(use a Windows drive path like `W:/aquila`, not MSYS `/w/aquila`, because
+Mutagen's remote agent is a native Windows binary):
 
 ```fish
 mutagen sync create \
@@ -145,8 +150,17 @@ mutagen sync create \
   --ignore='node_modules' \
   --ignore='target' \
   --ignore='dist' \
+  --ignore='build' \
+  --ignore='.turbo' \
+  --ignore='.cache' \
+  --ignore='.yarn/cache' \
+  --ignore='.yarn/unplugged' \
+  --ignore='.yarn/install-state.gz' \
+  --ignore='.pnp.cjs' \
+  --ignore='.pnp.loader.mjs' \
+  --ignore='*.log' \
   ~/sandbox/win-input/aquila \
-  pi-agent@win-agent:/w/aquila
+  'pi-agent@win-agent:W:/aquila'
 ```
 
 To reset `W:` back to an empty disk while the VM is stopped:
