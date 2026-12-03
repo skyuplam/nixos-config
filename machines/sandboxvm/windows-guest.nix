@@ -229,7 +229,9 @@
             Type = "oneshot";
             RemainAfterExit = true;
             UMask = "0077";
-            CapabilityBoundingSet = "CAP_CHOWN";
+            # CAP_CHOWN to hand work.raw to the VM user; CAP_FOWNER to re-assert
+            # mode 0600 on an existing VM-user-owned work.raw on subsequent starts.
+            CapabilityBoundingSet = "CAP_CHOWN CAP_FOWNER";
             PrivateNetwork = true;
             RestrictAddressFamilies = "AF_UNIX";
             ProtectSystem = "strict";
