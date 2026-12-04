@@ -241,6 +241,7 @@ in {
         settings = {
           "extensions.pocket.enabled" = false;
           "browser.crashReports.unsubmittedCheck.enabled" = false;
+          "network.dns.disableIPv6" = true;
         };
         extraConfig = builtins.readFile (builtins.path {
           name = "userjs";

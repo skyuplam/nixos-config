@@ -102,6 +102,7 @@ in {
     # lexical order, so this file must sort before macOS's 100-macos.conf
     # and nix-darwin's 100-/101- files to take precedence.
     "ssh/sshd_config.d/050-sandbox.conf".text = ''
+      AddressFamily inet
       AuthenticationMethods publickey
       PubkeyAuthentication yes
       PasswordAuthentication no
@@ -137,6 +138,16 @@ in {
     # pmset works over SSH; nix-darwin's power.sleep uses systemsetup, which
     # needs Full Disk Access there.
     /usr/bin/pmset -a sleep 0 displaysleep 0 disksleep 0
+
+    # Disable IPv6 on all active macOS network services.
+    /usr/sbin/networksetup -listallnetworkservices | while IFS= read -r svc; do
+      case "$svc" in
+        ""|"An asterisk "*|\**) continue ;;
+      esac
+      if ! /usr/sbin/networksetup -setv6off "$svc" 2>/dev/null; then
+        echo "warning: could not disable IPv6 on network service: $svc" >&2
+      fi
+    done
 
     # pi uses its default config dir ~/.pi/agent. Point ~/.pi at the
     # persistent share (`tart run --dir=pi:...`); without that share the

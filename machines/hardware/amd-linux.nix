@@ -7,9 +7,20 @@
   modulesPath,
   inputs,
   ...
-}: {
+}: let
+  ipv4 = import ../../lib/ipv4.nix {inherit lib;};
+  rawDns = inputs.nix-secrets.networking.dns;
+  dns = ipv4.filterIPv4 rawDns;
+in {
   imports = [
     (modulesPath + "/installer/scan/not-detected.nix")
+  ];
+
+  assertions = [
+    {
+      assertion = rawDns == [] || dns != [];
+      message = "amd-linux: nix-secrets.networking.dns contains no IPv4 entries after filtering out IPv6.";
+    }
   ];
 
   boot = {
@@ -34,7 +45,7 @@
                 IPv6AcceptRA = false;
                 DNSOverTLS = true;
                 DNSSEC = true;
-                DNS = inputs.nix-secrets.networking.dns;
+                DNS = dns;
               };
               # make routing on this interface a dependency for network-online.target
               linkConfig.RequiredForOnline = "routable";
@@ -52,14 +63,14 @@
       enp39s0.useDHCP = lib.mkDefault false;
       wlo1.useDHCP = lib.mkDefault false;
     };
-    nameservers = inputs.nix-secrets.networking.dns;
+    nameservers = dns;
   };
 
   services.resolved = {
     enable = true;
     dnssec = "true";
     domains = ["~."];
-    fallbackDns = inputs.nix-secrets.networking.dns;
+    fallbackDns = dns;
     extraConfig = ''
       DNSOverTLS=yes
     '';
@@ -83,7 +94,7 @@
             IPv6AcceptRA = false;
             DNSOverTLS = true;
             DNSSEC = true;
-            DNS = inputs.nix-secrets.networking.dns;
+            DNS = dns;
           };
           # make routing on this interface a dependency for network-online.target
           linkConfig.RequiredForOnline = "routable";

@@ -349,6 +349,7 @@ in {
       enableDefaultConfig = false;
       settings = {
         "*" = {
+          AddressFamily = "inet";
           hashKnownHosts = true;
         };
       };

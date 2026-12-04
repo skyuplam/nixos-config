@@ -8,11 +8,40 @@
   inputs,
   ...
 }: let
-  dns = inputs.nix-secrets.networking.dns;
-  dnsP = inputs.nix-secrets.networking.dnsP;
+  ipv4 = import ../../lib/ipv4.nix {inherit lib;};
+  rawDns = inputs.nix-secrets.networking.dns;
+  rawDnsP = inputs.nix-secrets.networking.dnsP;
+  dns = ipv4.filterIPv4 rawDns;
+  dnsP = ipv4.filterIPv4 rawDnsP;
+  wg0 = inputs.nix-secrets.networking.wireguard.wg0;
+  wg0Ips = ipv4.filterIPv4 wg0.ips;
+  wg0AllowedIPs = ipv4.filterIPv4 wg0.allowedIPs;
 in {
   imports = [
     (modulesPath + "/installer/scan/not-detected.nix")
+  ];
+
+  assertions = [
+    {
+      assertion = rawDns == [] || dns != [];
+      message = "amd-ws: nix-secrets.networking.dns contains no IPv4 entries after filtering out IPv6.";
+    }
+    {
+      assertion = rawDnsP == [] || dnsP != [];
+      message = "amd-ws: nix-secrets.networking.dnsP contains no IPv4 entries after filtering out IPv6.";
+    }
+    {
+      assertion = wg0Ips != [];
+      message = "amd-ws: nix-secrets.networking.wireguard.wg0.ips contains no IPv4 entries after filtering out IPv6.";
+    }
+    {
+      assertion = wg0AllowedIPs != [];
+      message = "amd-ws: nix-secrets.networking.wireguard.wg0.allowedIPs contains no IPv4 entries after filtering out IPv6.";
+    }
+    {
+      assertion = !(ipv4.isIPv6 wg0.endpoint);
+      message = "amd-ws: nix-secrets.networking.wireguard.wg0.endpoint must not be an IPv6 literal.";
+    }
   ];
 
   boot.initrd.availableKernelModules = ["nvme" "xhci_pci" "ahci" "thunderbolt" "usbhid" "usb_storage" "sd_mod"];
@@ -32,8 +61,8 @@ in {
           networkConfig = {
             # start a DHCP Client for IPv4 Addressing/Routing
             DHCP = "ipv4";
-            LinkLocalAddressing = "yes";
-            IPv6AcceptRA = true;
+            LinkLocalAddressing = "ipv4";
+            IPv6AcceptRA = false;
             DNSOverTLS = true;
             DNSSEC = true;
             DNS = dns;
@@ -74,7 +103,7 @@ in {
     };
   };
 
-  networking.hosts = inputs.nix-secrets.networking.hosts;
+  networking.hosts = ipv4.filterIPv4Hosts inputs.nix-secrets.networking.hosts;
 
   systemd = {
     network = {
@@ -99,9 +128,9 @@ in {
           };
           wireguardPeers = [
             {
-              PublicKey = inputs.nix-secrets.networking.wireguard.wg0.publicKey;
-              AllowedIPs = inputs.nix-secrets.networking.wireguard.wg0.allowedIPs;
-              Endpoint = inputs.nix-secrets.networking.wireguard.wg0.endpoint;
+              PublicKey = wg0.publicKey;
+              AllowedIPs = wg0AllowedIPs;
+              Endpoint = wg0.endpoint;
               PresharedKeyFile = "/etc/wireguard/preshared.key";
               PersistentKeepalive = 25;
               RouteTable = 1000;
@@ -115,10 +144,10 @@ in {
           domains = ["~."];
           networkConfig = {
             # start a DHCP Client for IPv4 Addressing/Routing
-            DHCP = "yes";
+            DHCP = "ipv4";
             DNSDefaultRoute = "no";
-            LinkLocalAddressing = "yes";
-            IPv6AcceptRA = "yes";
+            LinkLocalAddressing = "ipv4";
+            IPv6AcceptRA = false;
             DNSOverTLS = "yes";
             DNSSEC = "yes";
             DNS = dns;
@@ -134,13 +163,15 @@ in {
         };
         "50-wg0" = {
           matchConfig.Name = "wg0";
-          address = inputs.nix-secrets.networking.wireguard.wg0.ips;
+          address = wg0Ips;
           # gateway = inputs.nix-secrets.networking.wireguard.wg0.gateway;
           domains = ["~."];
           networkConfig = {
             #     Gateway = inputs.nix-secrets.networking.wireguard.wg0.gateway;
             DNSDefaultRoute = "yes";
             DNS = dnsP;
+            LinkLocalAddressing = "no";
+            IPv6AcceptRA = false;
           };
           routingPolicyRules = [
             {
@@ -148,7 +179,7 @@ in {
               InvertRule = "yes";
               Table = 1000;
               Priority = 10;
-              Family = "both";
+              Family = "ipv4";
             }
           ];
           # routes = [

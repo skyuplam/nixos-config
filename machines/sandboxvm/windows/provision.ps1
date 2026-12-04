@@ -119,6 +119,7 @@ Set-Content -LiteralPath $authKeys -Value $AgentAuthorizedKey -Encoding ascii
 Set-AdminOnlyAcl $authKeys
 
 Set-Content -LiteralPath (Join-Path $sshDir 'sshd_config') -Encoding ascii -Value @"
+AddressFamily inet
 HostKey __PROGRAMDATA__/ssh/ssh_host_ed25519_key
 PubkeyAuthentication yes
 PasswordAuthentication no

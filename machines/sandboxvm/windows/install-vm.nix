@@ -139,7 +139,7 @@ in
         -drive if=none,id=root,format=raw,file="$image"
         -device virtio-blk-pci,drive=root,disable-legacy=on
         -device "$netdev_opts"
-        -netdev user,id=n0
+        -netdev user,id=n0,ipv6=off
         -vga std
       )
       if [ "$clipboard" -eq 1 ]; then

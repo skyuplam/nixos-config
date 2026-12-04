@@ -32,6 +32,50 @@
   boot = {
     # Be careful updating this.
     kernelPackages = pkgs.linuxPackages_latest;
+    # Disable IPv6 address assignment on all interfaces from early boot
+    # (including initrd) while keeping the kernel module loaded so tools
+    # expecting AF_INET6/procfs (Docker, WireGuard, nftables) do not fail.
+    kernelParams = ["ipv6.disable_ipv6=1"];
+    kernel.sysctl = {
+      "net.ipv6.conf.all.disable_ipv6" = true;
+      "net.ipv6.conf.default.disable_ipv6" = true;
+      "net.ipv6.conf.lo.disable_ipv6" = true;
+      "net.ipv6.conf.all.accept_ra" = 0;
+      "net.ipv6.conf.default.accept_ra" = 0;
+      "net.ipv6.conf.all.autoconf" = 0;
+      "net.ipv6.conf.default.autoconf" = 0;
+    };
+  };
+
+  networking = {
+    enableIPv6 = false;
+
+    # Defense in depth: NixOS skips ip6tables when enableIPv6 = false and
+    # nftables nixos-fw unconditionally permits ICMPv6/DHCPv6. Drop all IPv6
+    # traffic explicitly for whichever firewall backend the host uses.
+    firewall.extraCommands = lib.mkIf (config.networking.firewall.enable && config.networking.firewall.backend == "iptables") ''
+      ip6tables -w -P INPUT DROP
+      ip6tables -w -P FORWARD DROP
+      ip6tables -w -P OUTPUT DROP
+      ip6tables -w -F INPUT
+      ip6tables -w -F FORWARD
+      ip6tables -w -F OUTPUT
+    '';
+
+    nftables.tables."disable-ipv6" = lib.mkIf (config.networking.firewall.enable && config.networking.firewall.backend == "nftables") {
+      family = "ip6";
+      content = ''
+        chain input {
+          type filter hook input priority -20; policy drop;
+        }
+        chain forward {
+          type filter hook forward priority -20; policy drop;
+        }
+        chain output {
+          type filter hook output priority -20; policy drop;
+        }
+      '';
+    };
   };
 
   # Set your timezone.
@@ -68,6 +112,7 @@
   virtualisation.docker = {
     enable = true;
     storageDriver = "btrfs";
+    daemon.settings.ipv6 = false;
   };
 
   # To set up Sway using Home Manager, first you must enable Polkit in your nix configuration
@@ -195,6 +240,7 @@
     openssh = {
       enable = true;
       settings = {
+        AddressFamily = "inet";
         PasswordAuthentication = false;
         KbdInteractiveAuthentication = false;
         StreamLocalBindUnlink = true;

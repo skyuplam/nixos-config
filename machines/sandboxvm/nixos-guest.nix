@@ -104,6 +104,17 @@
       volumeDeviceUnits = map (device: "${utils.escapeSystemdPath device}.device") volumeDevices;
       mkfsExt4 = "${pkgs.e2fsprogs}/bin/mkfs.ext4";
     in {
+      boot = {
+        kernelParams = ["ipv6.disable_ipv6=1"];
+        kernel.sysctl = {
+          "net.ipv6.conf.lo.disable_ipv6" = true;
+          "net.ipv6.conf.all.accept_ra" = 0;
+          "net.ipv6.conf.default.accept_ra" = 0;
+          "net.ipv6.conf.all.autoconf" = 0;
+          "net.ipv6.conf.default.autoconf" = 0;
+        };
+      };
+
       networking = {
         hostName = settings.name;
         useDHCP = false;
@@ -119,6 +130,14 @@
           enable = true;
           allowedTCPPorts = [22];
           allowPing = false;
+          extraCommands = ''
+            ip6tables -w -P INPUT DROP
+            ip6tables -w -P FORWARD DROP
+            ip6tables -w -P OUTPUT DROP
+            ip6tables -w -F INPUT
+            ip6tables -w -F FORWARD
+            ip6tables -w -F OUTPUT
+          '';
         };
       };
 
@@ -259,6 +278,7 @@
         ];
 
         settings = {
+          AddressFamily = "inet";
           PasswordAuthentication = false;
           KbdInteractiveAuthentication = false;
           PermitRootLogin = "no";

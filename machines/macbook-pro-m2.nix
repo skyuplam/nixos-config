@@ -33,5 +33,17 @@
     '';
   };
 
+  # Disable IPv6 on all active macOS network services during activation.
+  system.activationScripts.postActivation.text = ''
+    /usr/sbin/networksetup -listallnetworkservices | while IFS= read -r svc; do
+      case "$svc" in
+        ""|"An asterisk "*|\**) continue ;;
+      esac
+      if ! /usr/sbin/networksetup -setv6off "$svc" 2>/dev/null; then
+        echo "warning: could not disable IPv6 on network service: $svc" >&2
+      fi
+    done
+  '';
+
   nixpkgs.config.allowUnfree = true;
 }

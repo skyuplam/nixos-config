@@ -63,6 +63,7 @@ in {
 
           networkConfig = {
             Bridge = settings.bridge;
+            IPv6AcceptRA = false;
             LinkLocalAddressing = "no";
           };
 
@@ -165,6 +166,11 @@ in {
 
           chain forward {
             type filter hook forward priority -10; policy accept;
+
+            iifname "${settings.bridge}" \
+              meta nfproto ipv6 \
+              counter drop \
+              comment "Block IPv6 from Pi bridge"
 
             iifname "${settings.bridge}" \
               ip saddr != ${settings.subnet} \

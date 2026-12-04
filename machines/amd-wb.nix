@@ -4,13 +4,59 @@
   pkgs,
   ...
 }: let
-  dns = inputs.nix-secrets.networking.dns;
+  ipv4 = import ../lib/ipv4.nix {inherit lib;};
+  rawDns = inputs.nix-secrets.networking.dns;
+  dns = ipv4.filterIPv4 rawDns;
   #dnsP = inputs.nix-secrets.networking.dnsP;
+
+  # NetworkManager resets /proc/sys/net/ipv6/conf/<iface>/disable_ipv6 to 0
+  # whenever a saved profile has ipv6.method=auto. Re-assert disable_ipv6 on
+  # every interface activation (paired with the ip6tables DROP policy from
+  # linux-shared.nix so no IPv6 packet can traverse even transiently).
+  nmDisableIpv6Script = pkgs.writeText "disable-ipv6" ''
+    #!${pkgs.runtimeShell}
+    set -eu
+
+    iface="''${1:-}"
+    action="''${2:-}"
+
+    case "$action" in
+      pre-up|up|dhcp4-change|reapply) ;;
+      *) exit 0 ;;
+    esac
+
+    for scope in all default lo; do
+      dir="/proc/sys/net/ipv6/conf/$scope"
+      if [ -d "$dir" ]; then
+        printf '1\n' > "$dir/disable_ipv6"
+        printf '0\n' > "$dir/accept_ra"
+        printf '0\n' > "$dir/autoconf"
+      fi
+    done
+
+    case "$iface" in
+      ""|"."|".."|*[!A-Za-z0-9._-]*) exit 0 ;;
+    esac
+
+    dir="/proc/sys/net/ipv6/conf/$iface"
+    if [ -d "$dir" ]; then
+      printf '1\n' > "$dir/disable_ipv6"
+      printf '0\n' > "$dir/accept_ra"
+      printf '0\n' > "$dir/autoconf"
+    fi
+  '';
 in {
   imports = [
     ./hardware/amd-wb.nix
     ./disko-config-wb.nix
     ./linux-shared.nix
+  ];
+
+  assertions = [
+    {
+      assertion = rawDns == [] || dns != [];
+      message = "amd-wb: nix-secrets.networking.dns contains no IPv4 entries after filtering out IPv6.";
+    }
   ];
   boot.kernelPackages = lib.mkForce (
     pkgs.linuxPackages.extend (_final: prev: {
@@ -74,6 +120,7 @@ in {
 
   services.chrony = {
     enable = true;
+    extraFlags = ["-4"];
   };
 
   # Printer
@@ -91,6 +138,7 @@ in {
     enable = true;
     nssmdns4 = true;
     openFirewall = true;
+    settings.server.use-ipv6 = false;
   };
 
   # VPN
@@ -136,8 +184,21 @@ in {
 
   networking = {
     hostName = "tlamwb";
-    networkmanager.enable = true;
-    enableIPv6 = true;
+    networkmanager = {
+      enable = true;
+      # Do not drop IPv4 on networks advertising RFC 8925 Option 108.
+      connectionConfig."ipv4.dhcp-ipv6-only-preferred" = 0;
+      dispatcherScripts = [
+        {
+          type = "pre-up";
+          source = nmDisableIpv6Script;
+        }
+        {
+          type = "basic";
+          source = nmDisableIpv6Script;
+        }
+      ];
+    };
 
     firewall = {
       allowedUDPPorts = [inputs.nix-secrets.networking.wireguard.wg1.listenPort];
