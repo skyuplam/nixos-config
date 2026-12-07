@@ -185,8 +185,9 @@ if ($LASTEXITCODE -ne 0) { throw 'fsreg.bat failed' }
 [Environment]::SetEnvironmentVariable('PI_SKIP_VERSION_CHECK', '1', 'Machine')
 [Environment]::SetEnvironmentVariable('CLOUDSDK_CONFIG', 'G:\', 'Machine')
 [Environment]::SetEnvironmentVariable('GOOGLE_APPLICATION_CREDENTIALS', 'G:\application_default_credentials.json', 'Machine')
-# Persist Cargo and Yarn caches on the W: workspace disk (when attached).
+# Persist Cargo, rustup toolchains, and Yarn caches on the W: workspace disk (when attached).
 [Environment]::SetEnvironmentVariable('CARGO_HOME', 'W:\.cargo', 'Machine')
+[Environment]::SetEnvironmentVariable('RUSTUP_HOME', 'W:\.rustup', 'Machine')
 [Environment]::SetEnvironmentVariable('YARN_CACHE_FOLDER', 'W:\.yarn-cache', 'Machine')
 
 # Sync read-only pi config from P:\agent into writable W:\.pi\agent on
@@ -219,6 +220,18 @@ case $- in
       done
     }
     sandboxvm_sync_pi_config
+    # rustup.exe lives on C: (ephemeral golden image) while CARGO_HOME and
+    # RUSTUP_HOME live on persistent W:. Disable auto-self-update so
+    # `rustup toolchain install` and `rustup update` do not fail looking for
+    # W:\.cargo\bin\rustup.exe.
+    sandboxvm_init_rustup() {
+      [ -d /w ] && [ "${RUSTUP_HOME:-}" = 'W:\.rustup' ] || return 0
+      grep -q '^auto_self_update[[:space:]]*=' /w/.rustup/settings.toml 2>/dev/null && return 0
+      command -v rustup >/dev/null 2>&1 || return 0
+      mkdir -p /w/.rustup || return 0
+      rustup set auto-self-update disable >/dev/null 2>&1 || true
+    }
+    sandboxvm_init_rustup
     # Turn off SGR mouse tracking if a TUI exited uncleanly over ConPTY.
     _sandboxvm_reset_tty() {
       printf '\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1004l\033[?2004l'

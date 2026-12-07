@@ -131,7 +131,7 @@ sudo systemctl stop sandboxvm-win-agent   # ACPI shutdown, C: discarded (W: pers
 By default (`workDiskGiB = 64`), the VM attaches a persistent sparse NTFS disk
 at `/var/lib/sandboxvm/<id>/work.raw` (serial `sandboxvm-work`), mounted as
 `W:` (`PI_CODING_AGENT_DIR=W:\.pi\agent`, `CARGO_HOME=W:\.cargo`,
-`YARN_CACHE_FOLDER=W:\.yarn-cache`). Repos live natively on `W:` with real NTFS
+`RUSTUP_HOME=W:\.rustup`, `YARN_CACHE_FOLDER=W:\.yarn-cache`). Repos live natively on `W:` with real NTFS
 symlinks, while `C:` still resets from `golden.raw` on every start. Interactive
 Git Bash sessions automatically sync read-only pi config from `P:\agent` into
 `W:\.pi\agent` (preserving `sessions/`, `auth.json`, `trust.json`, and
