@@ -44,7 +44,7 @@
       tag = "sandbox-pi";
       source = vm.piDir;
       readOnly = true;
-      cache = "never";
+      cache = "auto";
     }
     {
       name = "gcloud";
@@ -94,6 +94,11 @@
       ++ lib.optional hasWorkDisk "${unit "-work-disk"}.service"
       ++ map (share: "${shareUnit share}.service") shares;
 
+    # One virtio-blk queue per vCPU (default is 1) so guest I/O scales.
+    diskMq = lib.optionalString (vm.vcpu > 1) ",num_queues=${toString vm.vcpu}";
+    # One tap queue pair per vCPU; virtio-net needs 2 virtqueues per pair.
+    tapMultiQueue = vm.vcpu > 1;
+
     ch = pkgs.cloud-hypervisor;
     ip = lib.getExe' pkgs.iproute2 "ip";
 
@@ -110,12 +115,13 @@
         # Shared memory is required by vhost-user (virtiofs).
         "size=${toString vm.memoryMiB}M,shared=on"
         "--disk"
-        "path=${disk},image_type=raw"
+        "path=${disk},image_type=raw${diskMq}"
       ]
-      ++ lib.optional hasWorkDisk "path=${workDisk},image_type=raw,serial=${workDiskSerial}"
+      ++ lib.optional hasWorkDisk "path=${workDisk},image_type=raw,serial=${workDiskSerial}${diskMq}"
       ++ [
         "--net"
-        "tap=${vm.tap},mac=${lib.toLower vm.mac}"
+        ("tap=${vm.tap},mac=${lib.toLower vm.mac}"
+          + lib.optionalString tapMultiQueue ",num_queues=${toString (2 * vm.vcpu)}")
         # Windows Special Administration Console (SAC); see windows/README.md.
         "--serial"
         "socket=${serialSocket}"
@@ -145,15 +151,15 @@
             ProtectHome = true;
             ExecStop = "${ip} link delete ${vm.tap}";
           };
-        # Single-queue tap (no multi_queue flag) to match the default
-        # num_queues=2 of the --net argument. networkd enslaves it to the
-        # bridge as an isolated port (network.nix).
+        # Multi-queue tap (multi_queue flag) when vcpu > 1, matching the
+        # num_queues=2*vcpu of the --net argument; single-queue otherwise.
+        # networkd enslaves it to the bridge as an isolated port (network.nix).
         script = ''
           set -euo pipefail
           if [ -e /sys/class/net/${vm.tap} ]; then
             ${ip} link delete ${vm.tap}
           fi
-          ${ip} tuntap add name ${vm.tap} mode tap user ${user} vnet_hdr
+          ${ip} tuntap add name ${vm.tap} mode tap user ${user} vnet_hdr${lib.optionalString tapMultiQueue " multi_queue"}
           ${ip} link set ${vm.tap} up
         '';
       };
@@ -222,7 +228,11 @@
         description = "Persistent workspace disk for sandbox VM ${name}";
         partOf = ["${unit ""}.service"];
         restartIfChanged = false;
-        path = [pkgs.coreutils];
+        # e2fsprogs: chattr, to mark work.raw NOCOW on btrfs.
+        path = [
+          pkgs.coreutils
+          pkgs.e2fsprogs
+        ];
         serviceConfig =
           commonHardening
           // {
@@ -250,6 +260,12 @@
           fi
           if [ ! -e "$work" ]; then
             rm -f "$tmp"
+            : > "$tmp"
+            # NOCOW avoids btrfs copy-on-write fragmentation of the guest's
+            # random writes; it only takes effect on a still-empty file.
+            if [ "$(stat -f -c %T ${lib.escapeShellArg stateDir})" = "btrfs" ]; then
+              chattr +C -- "$tmp"
+            fi
             truncate -s ${toString vm.windows.workDiskGiB}G "$tmp"
             chmod 0600 "$tmp"
             chown ${user}:${user} "$tmp"
@@ -372,7 +388,7 @@
 
       Deletes /var/lib/sandboxvm/<vm-id>/work.raw while the VM is stopped so the
       next start creates and formats a fresh workspace disk (W:).
-        --snapshot  keep a reflink copy (work.raw.bak.<timestamp>) before deleting
+        --snapshot  keep a backup copy (work.raw.bak.<timestamp>) before deleting
         --yes       skip interactive confirmation
       EOF
         exit 2
@@ -448,10 +464,11 @@
       umask 077
       if [ "$snapshot" -eq 1 ]; then
         bak="$state_dir/work.raw.bak.$(date -u +%Y%m%dT%H%M%SZ)"
-        cp --reflink=always -- "$work" "$bak"
+        # NOCOW files cannot be reflinked on btrfs, so fall back to a sparse copy.
+        cp --reflink=auto --sparse=always -- "$work" "$bak"
         chmod 0400 -- "$bak"
         chown root:root -- "$bak"
-        echo "saved reflink snapshot: $bak"
+        echo "saved backup snapshot: $bak"
       fi
 
       rm -f -- "$work"

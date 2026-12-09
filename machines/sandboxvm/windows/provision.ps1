@@ -149,7 +149,8 @@ New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name 'DefaultShellCommandOption
 # AuthorizedKeysFile in admin-only ProgramData\ssh.
 $sshdIfeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sshd.exe'
 New-Item -Path $sshdIfeo -Force | Out-Null
-$existingMit = (Get-ItemProperty -Path $sshdIfeo -Name 'MitigationOptions' -ErrorAction SilentlyContinue).MitigationOptions
+$existingMitProps = Get-ItemProperty -Path $sshdIfeo -Name 'MitigationOptions' -ErrorAction SilentlyContinue
+$existingMit = if ($existingMitProps) { $existingMitProps.MitigationOptions } else { $null }
 $mitBytes = New-Object byte[] 19
 if ($existingMit -is [byte[]]) {
   if ($existingMit.Length -gt 19) { $mitBytes = New-Object byte[] $existingMit.Length }
@@ -205,19 +206,27 @@ Set-Content -LiteralPath $sandboxShellHook -Encoding ascii -Value @'
 # non-interactive SSH transports (e.g. Mutagen) see clean stdout/stderr.
 case $- in
   *i*)
+    # Sync once per boot: the stamp lives in the per-user Windows temp dir on
+    # the disposable C:, so it resets on every VM start. Pass --force to redo.
     sandboxvm_sync_pi_config() {
+      local marker="/tmp/.sandboxvm-pi-synced-${USER:-agent}"
+      if [ "${1:-}" != "--force" ] && [ -f "$marker" ]; then
+        return 0
+      fi
       [ -d /p/agent ] && [ -d /w ] || return 0
+      rm -f "$marker"
       mkdir -p /w/.pi/agent || return 1
       for item in AGENTS.md APPEND_SYSTEM.md settings.json agents extensions prompts skills themes; do
         src="/p/agent/$item"
         dst="/w/.pi/agent/$item"
         if [ -f "$src" ]; then
-          cp -f "$src" "$dst"
+          cp -f "$src" "$dst" || return 1
         elif [ -d "$src" ]; then
-          rm -rf "$dst"
-          cp -a "$src" "$dst"
+          rm -rf "$dst" || return 1
+          cp -a "$src" "$dst" || return 1
         fi
       done
+      : > "$marker"
     }
     sandboxvm_sync_pi_config
     # rustup.exe lives on C: (ephemeral golden image) while CARGO_HOME and
@@ -421,6 +430,74 @@ powercfg.exe /hibernate off | Out-Null
 bcdedit.exe /emssettings emsport:1 emsbaudrate:115200 | Out-Null
 bcdedit.exe /ems on | Out-Null
 bcdedit.exe /bootems on | Out-Null
+
+# --- Headless VM performance tuning ---------------------------------------
+# All steps are idempotent. The isolation boundary is the hypervisor, the
+# egress-only nftables policy on the host and the disposable C:, not
+# in-guest Defender/update/desktop features.
+
+# High Performance power scheme (the default Balanced scheme parks/throttles
+# vCPUs). Some SKUs hide it; duplicate it from its well-known GUID then.
+# Native stderr merged by 2>&1 would be a terminating error under 'Stop' in
+# Windows PowerShell 5.1, so check exit codes with 'Continue' instead.
+$highPerfGuid = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
+$savedErrorAction = $ErrorActionPreference
+try {
+  $ErrorActionPreference = 'Continue'
+  powercfg.exe /setactive $highPerfGuid 2>&1 | Out-Null
+  if ($LASTEXITCODE -ne 0) {
+    $dupOutput = (powercfg.exe /duplicatescheme $highPerfGuid 2>&1 | Out-String)
+    $dupMatch = [regex]::Match($dupOutput, '[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
+    if ($LASTEXITCODE -eq 0 -and $dupMatch.Success) {
+      powercfg.exe /setactive $dupMatch.Value 2>&1 | Out-Null
+      if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Could not activate duplicated High Performance power scheme $($dupMatch.Value): $LASTEXITCODE"
+      }
+    } else {
+      Write-Warning "Could not activate or duplicate the High Performance power scheme; leaving the current scheme."
+    }
+  }
+} finally {
+  $ErrorActionPreference = $savedErrorAction
+}
+
+# Windows Defender exclusions for the workspace/share drives and build tools.
+$winDefend = Get-Service -Name WinDefend -ErrorAction SilentlyContinue
+if ((Get-Command Add-MpPreference -ErrorAction SilentlyContinue) -and
+    $winDefend -and $winDefend.Status -eq 'Running') {
+  Add-MpPreference -ExclusionPath @('W:\', 'I:\', 'P:\', 'G:\')
+  Add-MpPreference -ExclusionProcess @(
+    'cargo.exe', 'rustc.exe', 'rust-analyzer.exe', 'lld-link.exe', 'link.exe',
+    'node.exe', 'npm.cmd', 'yarn.cmd', 'git.exe', 'bash.exe', 'sh.exe',
+    'mutagen-agent.exe'
+  )
+}
+
+# Headless desktop: no auto sign-in after updates, no Edge/OneDrive/Update
+# background work (C: is discarded on stop, so updates would be lost anyway).
+function Set-PolicyDword {
+  param([string]$Path, [string]$Name, [int]$Value)
+  if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
+  New-ItemProperty -LiteralPath $Path -Name $Name -PropertyType DWord -Value $Value -Force | Out-Null
+}
+Set-PolicyDword 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'DisableAutomaticRestartSignOn' 1
+Set-PolicyDword 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'StartupBoostEnabled' 0
+Set-PolicyDword 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'BackgroundModeEnabled' 0
+Set-PolicyDword 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive' 'DisableFileSyncNGSC' 1
+Set-PolicyDword 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'NoAutoUpdate' 1
+foreach ($runKey in @(
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run')) {
+  Remove-ItemProperty -LiteralPath $runKey -Name 'OneDrive' -ErrorAction SilentlyContinue
+  Remove-ItemProperty -LiteralPath $runKey -Name 'OneDriveSetup' -ErrorAction SilentlyContinue
+}
+# Not UsoSvc/WaaSMedicSvc: they are TrustedInstaller-protected (Access Denied).
+foreach ($svcName in @('WSearch', 'SysMain', 'DiagTrack', 'wuauserv')) {
+  if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) {
+    Set-Service -Name $svcName -StartupType Disabled
+    Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
+  }
+}
 
 # Never ship a host key in the golden image.
 Get-ChildItem -LiteralPath $sshDir -Filter 'ssh_host_*' -ErrorAction SilentlyContinue | Remove-Item -Force

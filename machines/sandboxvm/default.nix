@@ -55,6 +55,12 @@ in {
       };
   };
 
+  systemd.tmpfiles.rules = lib.optionals (cfg.vms != {}) [
+    # Allow Cloud Hypervisor's MADV_HUGEPAGE (thp=on) to back shared=on guest
+    # RAM (required by virtiofs) with 2 MiB transparent huge pages.
+    "w- /sys/kernel/mm/transparent_hugepage/shmem_enabled - - - - advise"
+  ];
+
   assertions =
     [
       {
