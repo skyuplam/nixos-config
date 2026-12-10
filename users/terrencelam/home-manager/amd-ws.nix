@@ -13,7 +13,12 @@
       inherit inputs;
       inherit isWSL;
     })
+    inputs.rex.homeManagerModules.default
   ];
+
+  # Personal Rex CLI + server; local Unix socket only (no extraListen/allowAnonymous/tailscale)
+  programs.rex.enable = true;
+  services.rex.enable = true;
 
   home = {
     packages = with pkgs; [

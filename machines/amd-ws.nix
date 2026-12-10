@@ -85,6 +85,9 @@
     "kvm"
   ];
 
+  # Keep the systemd user manager (and the Rex user server) running across logouts/SSH disconnects
+  users.users.terrencelam.linger = true;
+
   # Make sure systemd machine-id is available
   systemd.services.systemd-machine-id-setup = {
     enable = true;
