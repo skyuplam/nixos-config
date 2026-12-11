@@ -216,7 +216,7 @@ case $- in
       [ -d /p/agent ] && [ -d /w ] || return 0
       rm -f "$marker"
       mkdir -p /w/.pi/agent || return 1
-      for item in AGENTS.md APPEND_SYSTEM.md settings.json agents extensions prompts skills themes; do
+      for item in AGENTS.md APPEND_SYSTEM.md settings.json agents lib scripts extensions prompts skills themes; do
         src="/p/agent/$item"
         dst="/w/.pi/agent/$item"
         if [ -f "$src" ]; then
