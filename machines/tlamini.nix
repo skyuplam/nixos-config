@@ -156,6 +156,14 @@ in {
       exit 1
     fi
 
+    # When Remote Login restricts SSH via the com.apple.access_ssh SACL group,
+    # ensure non-admin `agent` is a member so macOS PAM allows SSH login. Never
+    # create the group if Remote Login is set to "All users".
+    if /usr/sbin/dseditgroup -o read com.apple.access_ssh >/dev/null 2>&1 \
+      && ! /usr/sbin/dseditgroup -o checkmember -m agent com.apple.access_ssh >/dev/null 2>&1; then
+      /usr/sbin/dseditgroup -o edit -a agent -t user com.apple.access_ssh
+    fi
+
     # sysadminctl creates the account without a password. Set a random one
     # that is never stored, so only SSH public-key login remains. (It is
     # briefly visible in the process list to root/admin only.)

@@ -29,9 +29,11 @@ deployed remotely from the MacBook (`macbook-pro-m2`).
 1. Setup Assistant: create the admin account `terrencelam`. Skip Apple Account
    sign-in; turn off Location, Analytics and Siri.
 2. System Settings → General → Sharing → **Remote Login: on**, *Allow full
-   disk access for remote users*: off, *Allow access for*: **All users**
-   (with "Only these users: Administrators", PAM rejects `agent`). sshd's
-   `AllowUsers` and key-only auth still restrict who can log in.
+   disk access for remote users*: off. *Allow access for* can stay on
+   **Administrators** / specific users: activation automatically adds `agent`
+   to the `com.apple.access_ssh` group (when that group exists) so PAM allows
+   its SSH login. sshd's `AllowUsers` and key-only auth still restrict who can
+   log in.
 3. Install Determinate Nix from its signed macOS `.pkg`
    (docs.determinate.systems). Do not pipe a script into a shell. Then:
 
