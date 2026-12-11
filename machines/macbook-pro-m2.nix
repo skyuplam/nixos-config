@@ -1,5 +1,5 @@
 {pkgs, ...}: {
-  imports = [./tart-host.nix];
+  imports = [./tart-host.nix ./tlamini-host.nix];
 
   # Give Tart's VirtioFS shares headroom in the host-wide file and vnode tables
   # while keeping kern.maxfilesperproc well below kern.maxfiles so one VM purges

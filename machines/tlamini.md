@@ -1,0 +1,130 @@
+# tlamini: headless Mac Mini M1 agent runner
+
+A dedicated, bare-metal Mac Mini M1 (16 GB RAM, 512 GB SSD) that runs the pi
+coding agent directly, with no Tart VM. It is managed with nix-darwin and
+deployed remotely from the MacBook (`macbook-pro-m2`).
+
+| Piece | Where |
+|---|---|
+| Mac Mini config, nix-darwin | `machines/tlamini.nix`, `darwinConfigurations.tlamini` |
+| MacBook config | `machines/tlamini-host.nix`: pinned host key, `tlamini-ssh`, `tlamini-deploy` |
+| Settings | `nix-secrets` → `tlamini` |
+
+## Architecture
+
+- **`terrencelam`** is the admin account from Setup Assistant. It is used only
+  for deployment and maintenance (`nix copy`, `sudo`), with its own SSH key.
+- **`agent`** is a hidden, non-admin account that runs `pi`. Key-only SSH, no
+  password, no sudo, no forwarding. Its `~/.pi` and `~/.config` live natively
+  on the SSD.
+- Built with `inputs.darwin.lib.darwinSystem`, not `mkSystem`: no personal
+  Home Manager, sops-nix, Homebrew casks or yabai on the runner.
+- Determinate Nix owns the daemon (`nix.enable = false`). Tools mirror
+  `machines/sandboxvm/nixos-guest.nix` (pi, node 22, git, rg, fd, gh, gcloud,
+  fish, neovim, …) plus `smartmontools`. Power policy: never sleep, auto
+  restart after power loss, wake on network.
+
+## 1. One-time bootstrap on tlamini
+
+1. Setup Assistant: create the admin account `terrencelam`. Skip Apple Account
+   sign-in; turn off Location, Analytics and Siri.
+2. System Settings → General → Sharing → **Remote Login: on**, *Allow full
+   disk access for remote users*: off, *Allow access for*: **All users**
+   (with "Only these users: Administrators", PAM rejects `agent`). sshd's
+   `AllowUsers` and key-only auth still restrict who can log in.
+3. Install Determinate Nix from its signed macOS `.pkg`
+   (docs.determinate.systems). Do not pipe a script into a shell. Then:
+
+   ```sh
+   echo 'extra-trusted-users = terrencelam' | sudo tee -a /etc/nix/nix.custom.conf
+   ```
+
+   Use `extra-trusted-users`, not `trusted-users`. After a reboot,
+   `nix store info --store daemon` must show `Trusted: 1`.
+4. Read the host key on the Mac Mini's own console (no trust-on-first-use):
+
+   ```sh
+   cat /etc/ssh/ssh_host_ed25519_key.pub
+   ```
+
+   Put that line into `tlamini.sshHostPublicKey` (below).
+5. If `tlamini` does not resolve from the MacBook, use its LAN hostname or
+   IPv4 address as `tlamini.host`.
+
+## 2. Keys and nix-secrets
+
+On the MacBook, create two separate keys (the helpers look for these names):
+
+```sh
+ssh-keygen -t ed25519 -f ~/.ssh/tlamini_agent_ed25519 -C tlamini-agent
+ssh-keygen -t ed25519 -f ~/.ssh/tlamini_terrencelam_ed25519 -C tlamini-admin
+```
+
+Add to `nix-secrets` (placeholders only):
+
+```nix
+tlamini = {
+  authorizedKey = "ssh-ed25519 AAAA... tlamini-agent";      # ~/.ssh/tlamini_agent_ed25519.pub
+  adminAuthorizedKey = "ssh-ed25519 AAAA... tlamini-admin"; # ~/.ssh/tlamini_terrencelam_ed25519.pub
+  # agentUid = 502;                                         # optional, integer >= 501
+  # host = "tlamini";                                       # optional hostname or IPv4
+  # sshHostPublicKey = "ssh-ed25519 AAAA...";               # from step 1.4
+};
+```
+
+`authorizedKey` and `adminAuthorizedKey` must be different `ssh-ed25519` keys.
+`macbook-pro-m2` builds without the `tlamini` attribute; the helpers then
+just lack the pinned host key.
+
+Then `darwin-rebuild switch --flake .#macbook-pro-m2` on the MacBook.
+
+## 3. Deploy from the MacBook
+
+```sh
+tlamini-deploy "$(nix build --no-link --print-out-paths .#darwinConfigurations.tlamini.system)"
+```
+
+An optional second argument overrides the host. Before the first deploy the
+admin account still accepts its password, so type it when prompted. After
+activation only the admin key works. Re-run whenever `machines/tlamini.nix`
+changes.
+
+## 4. Use it
+
+```sh
+tlamini-ssh                    # as agent (TLAMINI_HOST overrides the host)
+tlamini-ssh terrencelam        # maintenance
+tlamini-ssh agent              # then run pi
+```
+
+If FileVault is on, the Mac Mini waits at the login screen after a reboot.
+Reboot it remotely with `sudo fdesetup authrestart` as `terrencelam`, which
+caches the unlock for one restart. A power failure still needs a local login.
+
+## 5. Check it
+
+As `agent` on tlamini: `id` (no group `admin`), `sudo -n true` (must fail).
+From the MacBook, a password login must be refused:
+
+```sh
+ssh -o PubkeyAuthentication=no -o HostKeyAlias=tlamini terrencelam@tlamini
+```
+
+As `terrencelam`: `sudo sshd -T | grep -Ei 'passwordauth|kbdinteractive|authenticationmethods|allowusers|allowtcp'`
+should show the values from `050-tlamini.conf`.
+
+## Known gaps and boundaries
+
+- **Not disposable:** unlike the Tart or microVM sandboxes, this is the real
+  host. `agent` is non-admin, but everything it writes persists under
+  `/Users/agent`, including pi's credentials. Rebuild or wipe the account
+  deliberately if it is compromised.
+- **Network:** `agent` has outbound network access (LAN and Internet) unless
+  you filter it, for example with the macOS firewall. Keep nothing sensitive
+  reachable from this machine's LAN.
+- **Shared host:** `agent` can read world-readable files on the Mac Mini and
+  talk to local services. Do not use it for anything else.
+- **Admin key:** `terrencelam` is reachable over SSH with a separate key that
+  must stay on the MacBook only.
+- **Managed accounts:** `terrencelam` is not in `users.knownUsers`; nix-darwin
+  only manages its SSH keys. Its login shell is whatever Setup Assistant set.

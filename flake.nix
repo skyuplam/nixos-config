@@ -137,5 +137,13 @@
       specialArgs = {inherit inputs;};
       modules = [./machines/tart-agent.nix];
     };
+
+    # Bare-metal headless Mac Mini M1 agent runner; see machines/tlamini.md.
+    # Also deliberately not built with mkSystem: no home-manager, sops,
+    # Homebrew casks or yabai on the runner.
+    darwinConfigurations.tlamini = inputs.darwin.lib.darwinSystem {
+      specialArgs = {inherit inputs;};
+      modules = [./machines/tlamini.nix];
+    };
   };
 }
