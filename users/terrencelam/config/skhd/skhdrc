@@ -39,6 +39,8 @@
 # *            = matches every application not specified in <proc_map_lst>
 #
 # ~            = application is unbound and keypress is forwarded per usual, when specified in a <proc_map>
+.shell "/bin/sh"
+
 # Global hotkeys
 cmd - return    : open -a Ghostty.app
 cmd - b         : open -na Firefox
@@ -59,7 +61,7 @@ resizemode < escape ; default
 .define focus_recent  : yabai -m window --focus recent
 .define window_action : yabai -m window --{{1}} {{2}}
 .define space_focus   : yabai -m space --focus {{1}}
-.define yabai_warp    : yabai -m window --warp {{1}} || begin; yabai -m window --display {{1}}; yabai -m window --focus recent; end;
+.define yabai_warp    : yabai -m window --warp {{1}} || { yabai -m window --display {{1}}; yabai -m window --focus recent; }
 .define resize_window : yabai -m window --resize {{1}}:{{2}}:{{3}}
 
 cmd - h : @yabai_focus("west")
@@ -68,14 +70,14 @@ cmd - k : @yabai_focus("north")
 cmd - l : @yabai_focus("east")
 
 # Focus space
-ctrl - 1 : @yabai_focus("1")
-ctrl - 2 : @yabai_focus("2")
-ctrl - 3 : @yabai_focus("3")
-ctrl - 4 : @yabai_focus("4")
-ctrl - 5 : @yabai_focus("5")
-ctrl - 6 : @yabai_focus("6")
-ctrl - 7 : @yabai_focus("7")
-ctrl - 8 : @yabai_focus("8")
+ctrl - 1 : @space_focus("1")
+ctrl - 2 : @space_focus("2")
+ctrl - 3 : @space_focus("3")
+ctrl - 4 : @space_focus("4")
+ctrl - 5 : @space_focus("5")
+ctrl - 6 : @space_focus("6")
+ctrl - 7 : @space_focus("7")
+ctrl - 8 : @space_focus("8")
 
 # move managed windows
 cmd + ctrl - h : @yabai_warp("west")

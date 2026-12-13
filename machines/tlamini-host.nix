@@ -4,6 +4,8 @@
 #   * tlamini-deploy: copy a built darwinConfigurations.tlamini system to the
 #     Mac Mini and activate it.
 #   * tlamini-ssh: connect to the Mac Mini with that pin.
+#   * tlamini-agent: SSH host alias (agent@tlamini, dedicated key, no
+#     forwarding) for Git push/fetch and rsync.
 #
 # Settings come from nix-secrets (`tlamini`); everything defaults cleanly so
 # this module evaluates before that attribute exists. See machines/tlamini.md.
@@ -115,10 +117,27 @@ in {
     tlaminiSsh
   ];
 
-  programs.ssh.knownHosts = lib.mkIf (hostPublicKey != null) {
-    tlamini = {
-      hostNames = ["tlamini"];
-      publicKey = hostPublicKey;
+  programs.ssh = {
+    knownHosts = lib.mkIf (hostPublicKey != null) {
+      tlamini = {
+        hostNames = ["tlamini"];
+        publicKey = hostPublicKey;
+      };
     };
+
+    extraConfig = assert validDefaultHost; ''
+      Host tlamini-agent
+        HostName ${defaultHost}
+        User agent
+        IdentityFile ~/.ssh/tlamini_agent_ed25519
+        IdentitiesOnly yes
+        HostKeyAlias tlamini
+        StrictHostKeyChecking yes
+        UserKnownHostsFile /dev/null
+        UpdateHostKeys no
+        CheckHostIP no
+        ForwardAgent no
+        ClearAllForwardings yes
+    '';
   };
 }

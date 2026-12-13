@@ -201,34 +201,102 @@ if (-not (Test-Path -LiteralPath $bashProfileD -PathType Container)) {
   throw "Missing prerequisite: $bashProfileD"
 }
 $sandboxShellHook = Join-Path $bashProfileD '99-sandboxvm.sh'
-Set-Content -LiteralPath $sandboxShellHook -Encoding ascii -Value @'
+$sandboxShellHookContent = @'
 # Installed by sandboxvm provision.ps1. Runs only in interactive shells so
 # non-interactive SSH transports (e.g. Mutagen) see clean stdout/stderr.
 case $- in
   *i*)
-    # Sync once per boot: the stamp lives in the per-user Windows temp dir on
-    # the disposable C:, so it resets on every VM start. Pass --force to redo.
+    # Incrementally mirror host-owned, read-only pi config from P:\agent into
+    # the writable W:\.pi\agent on every interactive shell start. Only managed
+    # items are touched; sessions/, auth.json, trust.json, git/, npm/ and
+    # state/ are left alone. Pass --force to recopy even unchanged files.
     sandboxvm_sync_pi_config() {
-      local marker="/tmp/.sandboxvm-pi-synced-${USER:-agent}"
-      if [ "${1:-}" != "--force" ] && [ -f "$marker" ]; then
+      local force=0 quiet=0 arg item rc out changed=0
+      local src_posix=/p/agent dst_posix=/w/.pi/agent
+      local src_win='P:\agent' dst_win='W:\.pi\agent'
+      local robocopy_bin extra_flags=() file_items=()
+      for arg in "$@"; do
+        case "$arg" in
+          --force) force=1 ;;
+          --quiet|-q) quiet=1 ;;
+          *)
+            printf 'sandboxvm_sync_pi_config: unknown option: %s\n' "$arg" >&2
+            return 2
+            ;;
+        esac
+      done
+      if [ ! -d "$src_posix" ] || [ ! -d /w ]; then
         return 0
       fi
-      [ -d /p/agent ] && [ -d /w ] || return 0
-      rm -f "$marker"
-      mkdir -p /w/.pi/agent || return 1
-      for item in AGENTS.md APPEND_SYSTEM.md settings.json agents lib scripts extensions prompts skills themes; do
-        src="/p/agent/$item"
-        dst="/w/.pi/agent/$item"
-        if [ -f "$src" ]; then
-          cp -f "$src" "$dst" || return 1
-        elif [ -d "$src" ]; then
-          rm -rf "$dst" || return 1
-          cp -a "$src" "$dst" || return 1
+      if [ -x /c/Windows/System32/robocopy.exe ]; then
+        robocopy_bin=/c/Windows/System32/robocopy.exe
+      else
+        robocopy_bin=robocopy.exe
+      fi
+      if [ "$force" -eq 1 ]; then
+        extra_flags=(/IS /IT)
+      fi
+      mkdir -p -- "$dst_posix" || return 1
+      # Top-level files: one robocopy call. Remove symlinks and type-mismatched
+      # destinations first so robocopy never follows them.
+      for item in AGENTS.md APPEND_SYSTEM.md settings.json; do
+        if [ -f "$src_posix/$item" ]; then
+          if [ -L "$dst_posix/$item" ] || [ -d "$dst_posix/$item" ]; then
+            rm -rf -- "$dst_posix/$item" || return 1
+          fi
+          file_items+=("$item")
+        elif [ ! -e "$src_posix/$item" ] && [ ! -L "$src_posix/$item" ]; then
+          if [ -e "$dst_posix/$item" ] || [ -L "$dst_posix/$item" ]; then
+            rm -rf -- "$dst_posix/$item" || return 1
+            changed=1
+          fi
         fi
       done
-      : > "$marker"
+      if [ "${#file_items[@]}" -gt 0 ]; then
+        rc=0
+        out=$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$robocopy_bin" "$src_win" "$dst_win" "${file_items[@]}" /COPY:DT /A-:R /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP ${extra_flags[@]+"${extra_flags[@]}"} 2>&1) || rc=$?
+        if [ "$rc" -ge 8 ]; then
+          printf 'sandboxvm: robocopy failed copying pi config files (exit %s)\n' "$rc" >&2
+          printf '%s\n' "$out" >&2
+          return 1
+        fi
+        if [ $((rc & 7)) -ne 0 ]; then
+          changed=1
+        fi
+      fi
+      # Managed directories: exact mirror, so deleted/renamed host files vanish.
+      for item in agents lib scripts extensions prompts skills themes; do
+        if [ -d "$src_posix/$item" ]; then
+          if [ -L "$dst_posix/$item" ] || { [ -e "$dst_posix/$item" ] && [ ! -d "$dst_posix/$item" ]; }; then
+            rm -f -- "$dst_posix/$item" || return 1
+          fi
+          rc=0
+          out=$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$robocopy_bin" "$src_win\\$item" "$dst_win\\$item" /MIR /COPY:DT /DCOPY:D /A-:R /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP ${extra_flags[@]+"${extra_flags[@]}"} 2>&1) || rc=$?
+          if [ "$rc" -ge 8 ]; then
+            printf 'sandboxvm: robocopy failed mirroring pi config dir %s (exit %s)\n' "$item" "$rc" >&2
+            printf '%s\n' "$out" >&2
+            return 1
+          fi
+          if [ $((rc & 7)) -ne 0 ]; then
+            changed=1
+          fi
+        elif [ ! -e "$src_posix/$item" ] && [ ! -L "$src_posix/$item" ]; then
+          if [ -e "$dst_posix/$item" ] || [ -L "$dst_posix/$item" ]; then
+            rm -rf -- "$dst_posix/$item" || return 1
+            changed=1
+          fi
+        fi
+      done
+      if [ "$quiet" -eq 0 ]; then
+        if [ "$changed" -eq 1 ]; then
+          printf '%s\n' 'sandboxvm: synced pi config to W:\.pi\agent'
+        else
+          printf '%s\n' 'sandboxvm: pi config already up to date (W:\.pi\agent)'
+        fi
+      fi
+      return 0
     }
-    sandboxvm_sync_pi_config
+    sandboxvm_sync_pi_config --quiet
     # rustup.exe lives on C: (ephemeral golden image) while CARGO_HOME and
     # RUSTUP_HOME live on persistent W:. Disable auto-self-update so
     # `rustup toolchain install` and `rustup update` do not fail looking for
@@ -245,10 +313,15 @@ case $- in
     _sandboxvm_reset_tty() {
       printf '\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1004l\033[?2004l'
     }
-    PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND; }_sandboxvm_reset_tty"
+    case ";${PROMPT_COMMAND:-};" in
+      *"_sandboxvm_reset_tty"*) ;;
+      *) PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND; }_sandboxvm_reset_tty" ;;
+    esac
     ;;
 esac
 '@
+# Git Bash needs LF line endings; write without a BOM.
+[System.IO.File]::WriteAllText($sandboxShellHook, ($sandboxShellHookContent -replace "`r`n", "`n"), [System.Text.Encoding]::ASCII)
 $gitBashrc = Join-Path $gitEtc 'bash.bashrc'
 $hookSourceLine = '[ -r /etc/profile.d/99-sandboxvm.sh ] && . /etc/profile.d/99-sandboxvm.sh'
 if (Test-Path -LiteralPath $gitBashrc -PathType Leaf) {

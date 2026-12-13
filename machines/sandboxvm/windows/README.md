@@ -133,9 +133,11 @@ at `/var/lib/sandboxvm/<id>/work.raw` (serial `sandboxvm-work`), mounted as
 `W:` (`PI_CODING_AGENT_DIR=W:\.pi\agent`, `CARGO_HOME=W:\.cargo`,
 `RUSTUP_HOME=W:\.rustup`, `YARN_CACHE_FOLDER=W:\.yarn-cache`). Repos live natively on `W:` with real NTFS
 symlinks, while `C:` still resets from `golden.raw` on every start. Interactive
-Git Bash sessions automatically sync read-only pi config from `P:\agent` into
-`W:\.pi\agent` (preserving `sessions/`, `auth.json`, `trust.json`, and
-installed packages).
+Git Bash sessions incrementally mirror read-only pi config from `P:\agent` into
+`W:\.pi\agent` on each shell start (preserving `sessions/`, `auth.json`,
+`trust.json`, and installed packages). After editing pi config on the host,
+run `sandboxvm_sync_pi_config` (or `sandboxvm_sync_pi_config --force` to
+recopy every managed file) in an open shell, then restart pi.
 
 To sync a host repo two-way into `W:` over the existing pinned SSH channel
 (use a Windows drive path like `W:/aquila`, not MSYS `/w/aquila`, because

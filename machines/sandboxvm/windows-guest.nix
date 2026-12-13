@@ -44,7 +44,9 @@
       tag = "sandbox-pi";
       source = vm.piDir;
       readOnly = true;
-      cache = "auto";
+      # pi runs against W:\.pi\agent mirrored from P:; host config edits must
+      # be visible immediately, without stale virtiofs/WinFsp caching.
+      cache = "never";
     }
     {
       name = "gcloud";

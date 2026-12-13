@@ -7,7 +7,7 @@ deployed remotely from the MacBook (`macbook-pro-m2`).
 | Piece | Where |
 |---|---|
 | Mac Mini config, nix-darwin | `machines/tlamini.nix`, `darwinConfigurations.tlamini` |
-| MacBook config | `machines/tlamini-host.nix`: pinned host key, `tlamini-ssh`, `tlamini-deploy` |
+| MacBook config | `machines/tlamini-host.nix`: pinned host key, `tlamini-ssh`, `tlamini-deploy`, `tlamini-agent` SSH alias |
 | Settings | `nix-secrets` → `tlamini` |
 
 ## Architecture
@@ -98,6 +98,19 @@ tlamini-ssh                    # as agent (TLAMINI_HOST overrides the host)
 tlamini-ssh terrencelam        # maintenance
 tlamini-ssh agent              # then run pi
 ```
+
+For Git and `rsync`, use the `tlamini-agent` SSH alias (`agent@tlamini`, key
+`~/.ssh/tlamini_agent_ed25519`, pinned host key, no agent forwarding):
+
+```sh
+git remote add tlamini ssh://tlamini-agent/Users/agent/repos/<repo>.git
+git push tlamini HEAD
+rsync -a --exclude='.git/' -e ssh ./dir/ tlamini-agent:/Users/agent/dir/
+```
+
+The alias lives in `/etc/ssh/ssh_config.d/`; a `Host` block in `~/.ssh/config`
+takes precedence over it. Verify with `ssh -G tlamini-agent`: `forwardagent`
+must be `no`.
 
 If FileVault is on, the Mac Mini waits at the login screen after a reboot.
 Reboot it remotely with `sudo fdesetup authrestart` as `terrencelam`, which

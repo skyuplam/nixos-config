@@ -16,9 +16,13 @@
       "signal"
       "stats"
       "syncthing-app"
-      "jackielii/tap/skhd-zig"
+      {
+        name = "jackielii/tap/skhd-zig";
+        postinstall = "/opt/homebrew/bin/skhd --start-service || echo 'skhd-zig installed/upgraded: run skhd --start-service in your GUI session' >&2";
+      }
     ];
     taps = [
+      "jackielii/tap"
       "krtirtho/apps"
       "neurosnap/tap"
     ];
