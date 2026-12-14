@@ -23,6 +23,7 @@ in {
     ./network.nix
     ./nixos-guest.nix
     ./options.nix
+    ./share-isolation.nix
     ./windows-guest.nix
   ];
 
@@ -50,7 +51,8 @@ in {
           windows =
             lib.optionalAttrs (windows ? goldenImage) {inherit (windows) goldenImage;}
             // lib.optionalAttrs (windows ? maxPhysBits) {inherit (windows) maxPhysBits;}
-            // lib.optionalAttrs (windows ? workDiskGiB) {inherit (windows) workDiskGiB;};
+            // lib.optionalAttrs (windows ? workDiskGiB) {inherit (windows) workDiskGiB;}
+            // lib.optionalAttrs (windows ? piOwnerUid) {inherit (windows) piOwnerUid;};
         };
       };
   };

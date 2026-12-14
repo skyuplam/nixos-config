@@ -28,7 +28,7 @@
     {
       name = "hostkey";
       tag = "sandbox-hostkey";
-      source = "/run/${vm.id}-ssh-host-key";
+      source = vm.hostKeyShareDir;
       readOnly = true;
       cache = "never";
     }
@@ -44,8 +44,9 @@
       tag = "sandbox-pi";
       source = vm.piDir;
       readOnly = true;
-      # pi runs against W:\.pi\agent mirrored from P:; host config edits must
-      # be visible immediately, without stale virtiofs/WinFsp caching.
+      # P: (/p) is a read-only bare Git repo; the guest clones it into W:\.pi
+      # (/w/.pi) and pulls from it. cache = "never" makes host pushes visible
+      # immediately, without stale virtiofs/WinFsp caching.
       cache = "never";
     }
     {
@@ -87,7 +88,7 @@
     shares = sharesFor vm;
     unit = suffix: "sandboxvm-${vm.id}${suffix}";
     shareUnit = share: unit "-virtiofsd-${share.name}";
-    shareSocket = share: "${runDir}/virtiofs-${share.name}.sock";
+    shareSocket = share: cfg.mkWinShareSocket vm.id share.name;
     helperUnits =
       [
         "${unit "-tap"}.service"
@@ -293,12 +294,31 @@
             Type = "simple";
             # virtiofsd sets per-request fsuid/fsgid, so it runs as root;
             # it confines itself further with its own namespace sandbox.
+            # The share isolation guard validates the export (every read-only
+            # export against all guest-writable directories, the writable one
+            # against all read-only exports) and pins it: inside this unit's
+            # private mount namespace it bind-mounts share.source onto
+            # the pinned share directory and execs virtiofsd on that exact
+            # directory, so there is no gap between validation and the daemon
+            # opening its root; see ./share-isolation.nix and
+            # ./check-share-isolation.sh.
             ExecStartPre = "${pkgs.coreutils}/bin/rm -f ${shareSocket share}";
-            ExecStart = utils.escapeSystemdExecArgs ([
+            ExecStart = cfg.mkPinnedVirtiofsdExec (
+              if share.name == "pi"
+              then "trusted"
+              else if share.readOnly
+              then "readonly"
+              else "writable"
+            ) share.source (
+              # The trusted Pi repository must be owned exclusively by the
+              # configured operator at every start, not only when the operator
+              # runs sandboxvm-win-check-pi.
+              lib.optionals (share.name == "pi") ["--require-exclusive-owner" (toString vm.windows.piOwnerUid)]
+            ) ([
                 (lib.getExe pkgs.virtiofsd)
                 "--socket-path=${shareSocket share}"
                 "--socket-group=${user}"
-                "--shared-dir=${share.source}"
+                "--shared-dir=${cfg.pinnedShareDir}"
                 "--cache=${share.cache}"
                 "--sandbox=namespace"
                 "--rlimit-nofile=1048576"
@@ -309,11 +329,17 @@
             # the VM user's group only.
             ExecStartPost = pkgs.writeShellScript "wait-${shareUnit share}" ''
               set -eu
-              for _ in $(seq 100); do
+              for _ in $(seq 300); do
                 if [ -S ${shareSocket share} ]; then
                   chgrp ${user} ${shareSocket share}
                   chmod 0660 ${shareSocket share}
                   exit 0
+                fi
+                # The guard or virtiofsd already exited: fail now instead of
+                # waiting out the loop (which would stall restart rate limits).
+                if [ -z "''${MAINPID:-}" ] || ! kill -0 "$MAINPID" 2>/dev/null; then
+                  echo "virtiofsd for ${shareSocket share} is not running" >&2
+                  exit 1
                 fi
                 sleep 0.1
               done
@@ -326,7 +352,12 @@
             RestrictAddressFamilies = "AF_UNIX";
             ProtectSystem = "strict";
             ProtectHome = "read-only";
-            ReadWritePaths = [runDir] ++ lib.optional (!share.readOnly) share.source;
+            ReadWritePaths =
+              [runDir]
+              ++ lib.optional (!share.readOnly) share.source
+              # flock for the isolation check's lock file (every share unit
+              # runs the check).
+              ++ [cfg.shareIsolationLockDir];
           };
         path = [pkgs.coreutils];
       })
@@ -482,6 +513,11 @@ in {
     lib.mapAttrsToList (name: vm: {
       assertion = !(lib.hasPrefix "/nix/store" vm.windows.goldenImage);
       message = "sandboxvm: golden image of ${name} must not be in the Nix store.";
+    })
+    windowsVms
+    ++ lib.mapAttrsToList (name: vm: {
+      assertion = vm.windows.piOwnerUid != null;
+      message = "sandboxvm: Windows VM ${name} needs sandboxvm.vms.${name}.windows.piOwnerUid (the host UID that owns its piDir).";
     })
     windowsVms;
 

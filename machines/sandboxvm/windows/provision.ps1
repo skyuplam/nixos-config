@@ -178,9 +178,11 @@ Stop-Service VirtioFsSvc -ErrorAction SilentlyContinue
 & (Join-Path $winfspBin 'fsreg.bat') virtiofs $virtiofsExe "-t %1 -m %2 -o $HostOwnerUid`:$HostOwnerGid"
 if ($LASTEXITCODE -ne 0) { throw 'fsreg.bat failed' }
 
-# pi needs a writable PI_CODING_AGENT_DIR (for locks, sessions and packages),
-# while P: is mounted read-only from the host. Keep writable state on W:\.pi\agent
-# and mirror read-only config from P:\agent as the non-admin user (never as SYSTEM).
+# pi needs a writable PI_CODING_AGENT_DIR (for locks, sessions and packages).
+# P: mounts the host's bare Git repository read-only; /w/.pi (W:\.pi) is a
+# writable clone on W: that the non-admin user updates with the safe fetch +
+# `merge --ff-only --no-overwrite-ignore` workflow in README.md (never as
+# SYSTEM). Writable state stays under W:\.pi\agent.
 [Environment]::SetEnvironmentVariable('PI_CODING_AGENT_DIR', 'W:\.pi\agent', 'Machine')
 [Environment]::SetEnvironmentVariable('PI_TELEMETRY', '0', 'Machine')
 [Environment]::SetEnvironmentVariable('PI_SKIP_VERSION_CHECK', '1', 'Machine')
@@ -191,10 +193,10 @@ if ($LASTEXITCODE -ne 0) { throw 'fsreg.bat failed' }
 [Environment]::SetEnvironmentVariable('RUSTUP_HOME', 'W:\.rustup', 'Machine')
 [Environment]::SetEnvironmentVariable('YARN_CACHE_FOLDER', 'W:\.yarn-cache', 'Machine')
 
-# Sync read-only pi config from P:\agent into writable W:\.pi\agent on
-# interactive Git Bash login (as pi-agent, never as SYSTEM) without clobbering
-# sessions/, auth.json, trust.json, or installed packages. Also reset stuck
-# ConPTY mouse tracking after TUI exits.
+# Interactive Git Bash hook: initialize rustup for the W: CARGO_HOME/RUSTUP_HOME
+# layout and reset stuck ConPTY mouse tracking after TUI exits. Pi config is not
+# synced here; update the W:\.pi clone from the P: bare repo with the safe
+# fetch + `merge --ff-only --no-overwrite-ignore` workflow in README.md.
 $gitEtc = Join-Path $env:ProgramFiles 'Git\etc'
 $bashProfileD = Join-Path $gitEtc 'profile.d'
 if (-not (Test-Path -LiteralPath $bashProfileD -PathType Container)) {
@@ -206,97 +208,6 @@ $sandboxShellHookContent = @'
 # non-interactive SSH transports (e.g. Mutagen) see clean stdout/stderr.
 case $- in
   *i*)
-    # Incrementally mirror host-owned, read-only pi config from P:\agent into
-    # the writable W:\.pi\agent on every interactive shell start. Only managed
-    # items are touched; sessions/, auth.json, trust.json, git/, npm/ and
-    # state/ are left alone. Pass --force to recopy even unchanged files.
-    sandboxvm_sync_pi_config() {
-      local force=0 quiet=0 arg item rc out changed=0
-      local src_posix=/p/agent dst_posix=/w/.pi/agent
-      local src_win='P:\agent' dst_win='W:\.pi\agent'
-      local robocopy_bin extra_flags=() file_items=()
-      for arg in "$@"; do
-        case "$arg" in
-          --force) force=1 ;;
-          --quiet|-q) quiet=1 ;;
-          *)
-            printf 'sandboxvm_sync_pi_config: unknown option: %s\n' "$arg" >&2
-            return 2
-            ;;
-        esac
-      done
-      if [ ! -d "$src_posix" ] || [ ! -d /w ]; then
-        return 0
-      fi
-      if [ -x /c/Windows/System32/robocopy.exe ]; then
-        robocopy_bin=/c/Windows/System32/robocopy.exe
-      else
-        robocopy_bin=robocopy.exe
-      fi
-      if [ "$force" -eq 1 ]; then
-        extra_flags=(/IS /IT)
-      fi
-      mkdir -p -- "$dst_posix" || return 1
-      # Top-level files: one robocopy call. Remove symlinks and type-mismatched
-      # destinations first so robocopy never follows them.
-      for item in AGENTS.md APPEND_SYSTEM.md settings.json; do
-        if [ -f "$src_posix/$item" ]; then
-          if [ -L "$dst_posix/$item" ] || [ -d "$dst_posix/$item" ]; then
-            rm -rf -- "$dst_posix/$item" || return 1
-          fi
-          file_items+=("$item")
-        elif [ ! -e "$src_posix/$item" ] && [ ! -L "$src_posix/$item" ]; then
-          if [ -e "$dst_posix/$item" ] || [ -L "$dst_posix/$item" ]; then
-            rm -rf -- "$dst_posix/$item" || return 1
-            changed=1
-          fi
-        fi
-      done
-      if [ "${#file_items[@]}" -gt 0 ]; then
-        rc=0
-        out=$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$robocopy_bin" "$src_win" "$dst_win" "${file_items[@]}" /COPY:DT /A-:R /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP ${extra_flags[@]+"${extra_flags[@]}"} 2>&1) || rc=$?
-        if [ "$rc" -ge 8 ]; then
-          printf 'sandboxvm: robocopy failed copying pi config files (exit %s)\n' "$rc" >&2
-          printf '%s\n' "$out" >&2
-          return 1
-        fi
-        if [ $((rc & 7)) -ne 0 ]; then
-          changed=1
-        fi
-      fi
-      # Managed directories: exact mirror, so deleted/renamed host files vanish.
-      for item in agents lib scripts extensions prompts skills themes; do
-        if [ -d "$src_posix/$item" ]; then
-          if [ -L "$dst_posix/$item" ] || { [ -e "$dst_posix/$item" ] && [ ! -d "$dst_posix/$item" ]; }; then
-            rm -f -- "$dst_posix/$item" || return 1
-          fi
-          rc=0
-          out=$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$robocopy_bin" "$src_win\\$item" "$dst_win\\$item" /MIR /COPY:DT /DCOPY:D /A-:R /XJ /R:1 /W:1 /NFL /NDL /NJH /NJS /NP ${extra_flags[@]+"${extra_flags[@]}"} 2>&1) || rc=$?
-          if [ "$rc" -ge 8 ]; then
-            printf 'sandboxvm: robocopy failed mirroring pi config dir %s (exit %s)\n' "$item" "$rc" >&2
-            printf '%s\n' "$out" >&2
-            return 1
-          fi
-          if [ $((rc & 7)) -ne 0 ]; then
-            changed=1
-          fi
-        elif [ ! -e "$src_posix/$item" ] && [ ! -L "$src_posix/$item" ]; then
-          if [ -e "$dst_posix/$item" ] || [ -L "$dst_posix/$item" ]; then
-            rm -rf -- "$dst_posix/$item" || return 1
-            changed=1
-          fi
-        fi
-      done
-      if [ "$quiet" -eq 0 ]; then
-        if [ "$changed" -eq 1 ]; then
-          printf '%s\n' 'sandboxvm: synced pi config to W:\.pi\agent'
-        else
-          printf '%s\n' 'sandboxvm: pi config already up to date (W:\.pi\agent)'
-        fi
-      fi
-      return 0
-    }
-    sandboxvm_sync_pi_config --quiet
     # rustup.exe lives on C: (ephemeral golden image) while CARGO_HOME and
     # RUSTUP_HOME live on persistent W:. Disable auto-self-update so
     # `rustup toolchain install` and `rustup update` do not fail looking for
@@ -332,10 +243,27 @@ if (Test-Path -LiteralPath $gitBashrc -PathType Leaf) {
 }
 
 # WinFsp/virtiofs reports files on I: and P: as owned by Everyone (S-1-1-0),
-# which trips Git's dubious-ownership check. Allowlist only those two shares.
-$existingSafeDirs = @(& $gitExe config --system --get-all safe.directory 2>$null)
-if ($LASTEXITCODE -notin 0, 1) { throw "git config --system --get-all safe.directory failed: $LASTEXITCODE" }
-foreach ($safeDir in @('I:/*', 'P:/*')) {
+# which trips Git's dubious-ownership check. Allowlist only those two shares:
+# I:/* covers repos on I:, and P:/ covers the bare Pi config repo rooted at P:.
+# Drop the legacy 'P:/*' entry (exit 5 = nothing to unset), then fail closed on
+# any other pre-existing trust entry, including '*'. System include/includeIf
+# directives are refused outright: they can pull in files that are not under
+# this script's control (--includes below is a second line of defence).
+& $gitExe config --system --fixed-value --unset-all safe.directory 'P:/*' 2>$null
+if ($LASTEXITCODE -notin 0, 5) { throw "git config --unset-all safe.directory P:/* failed: $LASTEXITCODE" }
+$systemIncludes = @(& $gitExe config --system --get-regexp '^include(if)?\.' 2>$null)
+if ($LASTEXITCODE -notin 0, 1) { throw "git config --system --get-regexp include failed: $LASTEXITCODE" }
+if ($systemIncludes.Count -gt 0) {
+  throw "Refusing to provision with system Git include/includeIf directives: $($systemIncludes -join '; ')"
+}
+$existingSafeDirs = @(& $gitExe config --system --includes --get-all safe.directory 2>$null)
+if ($LASTEXITCODE -notin 0, 1) { throw "git config --system --includes --get-all safe.directory failed: $LASTEXITCODE" }
+$allowedSafeDirs = @('I:/*', 'P:/')
+$unexpectedSafeDirs = @($existingSafeDirs | Where-Object { $_ -notin $allowedSafeDirs })
+if ($unexpectedSafeDirs.Count -gt 0) {
+  throw "Refusing to provision with unexpected Git safe.directory entries: $($unexpectedSafeDirs -join ', ')"
+}
+foreach ($safeDir in $allowedSafeDirs) {
   if ($existingSafeDirs -notcontains $safeDir) {
     & $gitExe config --system --add safe.directory $safeDir
     if ($LASTEXITCODE -ne 0) { throw "git config safe.directory $safeDir failed: $LASTEXITCODE" }
@@ -367,9 +295,47 @@ Set-StrictMode -Version Latest
 `$prefixLength = $PrefixLength
 `$hostAddress = '$HostAddress'
 `$dnsServers = @($dnsArrayLiteral)
+`$agentUser = '$AgentUser'
 function Invoke-Launchctl([string[]]`$LaunchArgs) {
   & `$launchctl @LaunchArgs | Out-Null
   if (`$LASTEXITCODE -ne 0) { throw "launchctl `$(`$LaunchArgs -join ' ') failed: `$LASTEXITCODE" }
+}
+# W:\ is private to SYSTEM, Administrators (both FullControl) and the agent
+# account (Modify only: neither WRITE_DAC nor WRITE_OWNER, so the agent cannot
+# re-ACL or re-own the volume root): no
+# BUILTIN\Users (or Everyone/Authenticated Users) access, so no other local
+# user can pre-create, swap or tamper with names directly under W:\ (for
+# example the staged .pi.new/.pi.old directories of the README recovery).
+# Get-WorkAllowedSids is the single source of the allowed principals, used both
+# to build the root ACL of a freshly formatted disk and to verify the root ACL
+# of an existing one. The ACL is only ever WRITTEN to a disk that boot has just
+# formatted (empty, so no guest-created file can be touched). On an existing
+# disk it is only READ and verified: Set-Acl as SYSTEM would make Windows
+# rewrite the ACLs of every non-protected child, i.e. open and modify
+# guest-controlled files (symlink/junction LPE), so a mismatch fails closed
+# instead: sshd stays stopped, and there is no in-place repair (re-owning or
+# re-ACL-ing would mean walking content the guest controlled). The only
+# recovery is: sudo sandboxvm-win-reset-work --snapshot <id> (see README).
+# The ACL is bound to the agent's SID: rebuilding golden.raw gives the agent a
+# new SID, which an existing W: no longer grants, so W: must be reset the same
+# way.
+function Get-WorkAllowedSids {
+  `$agentSid = (New-Object System.Security.Principal.NTAccount(`$agentUser)).Translate([System.Security.Principal.SecurityIdentifier])
+  return @('S-1-5-18', 'S-1-5-32-544', `$agentSid.Value)
+}
+function New-WorkRootAcl {
+  # Get-WorkAllowedSids: SYSTEM, Administrators, then the agent.
+  `$allowedSids = @(Get-WorkAllowedSids)
+  `$agentSid = `$allowedSids[2]
+  `$wAcl = New-Object System.Security.AccessControl.DirectorySecurity
+  `$wAcl.SetAccessRuleProtection(`$true, `$false)
+  foreach (`$sid in `$allowedSids) {
+    `$id = New-Object System.Security.Principal.SecurityIdentifier(`$sid)
+    `$aceRights = if (`$sid -eq `$agentSid) { 'Modify' } else { 'FullControl' }
+    `$wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(`$id, `$aceRights, 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+  }
+  `$wAcl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
+  return `$wAcl
 }
 Start-Transcript -LiteralPath '$(Join-Path $sandboxDir 'boot.log')' -Force | Out-Null
 `$ok = `$false
@@ -426,9 +392,12 @@ try {
   Invoke-Launchctl @('start', 'virtiofs', 'viofsG', 'sandbox-gcloud', '\\.\G:')
 
   # Attach persistent workspace disk (W:) if present, matched strictly by
-  # virtio-blk serial. Only initialize/format/set root ACL when the disk is
-  # empty (PartitionStyle -eq 'RAW'). On subsequent boots, only online it and
-  # assign W: without traversing W: as SYSTEM (prevents symlink/junction LPE).
+  # virtio-blk serial. Only initialize and format when the disk is empty
+  # (PartitionStyle -eq 'RAW'); the protected volume-root ACL (SYSTEM,
+  # Administrators FullControl, agent Modify; see New-WorkRootAcl) is written only then, to the
+  # empty new volume. On an existing disk the root ACL is only read and
+  # verified (fail closed). Nothing under W:\ is ever opened, modified or
+  # walked as SYSTEM on an existing disk (prevents symlink/junction LPE).
   `$workSerial = 'sandboxvm-work'
   `$workDisks = @(Get-Disk | Where-Object { `$_.SerialNumber -and `$_.SerialNumber.Trim() -eq `$workSerial })
   if (`$workDisks.Count -gt 1) {
@@ -448,18 +417,7 @@ try {
       Initialize-Disk -Number `$wd.Number -PartitionStyle GPT | Out-Null
       `$part = New-Partition -DiskNumber `$wd.Number -UseMaximumSize -DriveLetter W
       Format-Volume -Partition `$part -FileSystem NTFS -NewFileSystemLabel 'sandbox-work' -Confirm:`$false | Out-Null
-      # Grant BUILTIN\Users (S-1-5-32-545) Modify on the fresh root only so
-      # rebuilding golden.raw (which changes pi-agent's SID) never orphans W:.
-      `$wAcl = New-Object System.Security.AccessControl.DirectorySecurity
-      `$wAcl.SetAccessRuleProtection(`$true, `$false)
-      foreach (`$sid in @('S-1-5-18', 'S-1-5-32-544')) {
-        `$id = New-Object System.Security.Principal.SecurityIdentifier(`$sid)
-        `$wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(`$id, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
-      }
-      `$usersId = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
-      `$wAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(`$usersId, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
-      `$wAcl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')))
-      Set-Acl -LiteralPath 'W:\' -AclObject `$wAcl
+      Set-Acl -LiteralPath 'W:\' -AclObject (New-WorkRootAcl)
     } else {
       `$parts = @(Get-Partition -DiskNumber `$wd.Number | Where-Object { `$_.Type -eq 'Basic' })
       if (`$parts.Count -ne 1) {
@@ -468,6 +426,43 @@ try {
       `$part = `$parts[0]
       if (`$part.DriveLetter -ne 'W') {
         Set-Partition -DiskNumber `$wd.Number -PartitionNumber `$part.PartitionNumber -NewDriveLetter W
+      }
+      # Existing W: (including one formatted before W:\ became private to the
+      # agent, or before a golden.raw rebuild changed the agent's SID): the
+      # root must be owned by SYSTEM or Administrators, and its ACL must be
+      # protected and consist only of inheritable Allow rules: FullControl for
+      # SYSTEM and Administrators and exactly Modify (Windows adds Synchronize
+      # to Allow entries) for the current agent SID. It is only read here. Never Set-Acl an existing
+      # disk as SYSTEM: that rewrites the ACLs of guest-created children. If
+      # the check fails, throw so sshd is never started on an untrusted W:.
+      `$allowedSids = @(Get-WorkAllowedSids)
+      `$rootAcl = Get-Acl -LiteralPath 'W:\'
+      `$rootRules = @(`$rootAcl.GetAccessRules(`$true, `$true, [System.Security.Principal.SecurityIdentifier]))
+      `$agentSid = `$allowedSids[2]
+      `$fsRights = [System.Security.AccessControl.FileSystemRights]
+      `$inheritBoth = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+      `$hasOthers = @(`$rootRules | Where-Object { `$allowedSids -notcontains `$_.IdentityReference.Value }).Count -gt 0
+      `$hasNonAllow = @(`$rootRules | Where-Object { `$_.AccessControlType -ne 'Allow' }).Count -gt 0
+      `$badInherit = @(`$rootRules | Where-Object { `$_.InheritanceFlags -ne `$inheritBoth -or `$_.PropagationFlags -ne 'None' }).Count -gt 0
+      `$hasFull = @(@('S-1-5-18', 'S-1-5-32-544') | Where-Object {
+          `$want = `$_
+          @(`$rootRules | Where-Object {
+              `$_.IdentityReference.Value -eq `$want -and `$_.AccessControlType -eq 'Allow' -and
+              ([int][System.Security.AccessControl.FileSystemRights]`$_.FileSystemRights -band [int]`$fsRights::FullControl) -eq [int]`$fsRights::FullControl
+            }).Count -eq 0
+        }).Count -eq 0
+      `$agentRules = @(`$rootRules | Where-Object { `$_.IdentityReference.Value -eq `$agentSid })
+      # Exactly Modify modulo Synchronize: rejects FullControl, ChangePermissions,
+      # TakeOwnership, DeleteSubdirectoriesAndFiles and anything below Modify.
+      `$agentExact = `$agentRules.Count -gt 0 -and @(`$agentRules | Where-Object {
+          `$_.AccessControlType -ne 'Allow' -or
+          ([int]`$_.FileSystemRights -bor [int]`$fsRights::Synchronize) -ne ([int]`$fsRights::Modify -bor [int]`$fsRights::Synchronize)
+        }).Count -eq 0
+      `$ownerSid = `$rootAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+      `$ownerOk = `$ownerSid -in @('S-1-5-18', 'S-1-5-32-544')
+      `$needsAcl = (-not `$ownerOk) -or (-not `$rootAcl.AreAccessRulesProtected) -or `$hasOthers -or `$hasNonAllow -or `$badInherit -or (-not `$hasFull) -or (-not `$agentExact)
+      if (`$needsAcl) {
+        throw "W:\ root is not owned by SYSTEM or Administrators, or its ACL is not exactly FullControl for SYSTEM and Administrators and Modify for `$agentUser (legacy BUILTIN\Users access, extra rights, a foreign owner, or a stale agent SID after a golden.raw rebuild); refusing to start sshd and not modifying W:. There is no in-place repair: run 'sudo sandboxvm-win-reset-work --snapshot <id>' on the host (discards W:; see README)."
       }
     }
   }

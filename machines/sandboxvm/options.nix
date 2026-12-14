@@ -73,17 +73,45 @@
         description = "sops secret holding the matching guest SSH host private key.";
       };
 
+      hostKeyShareDir = mkOption {
+        type = absPathType;
+        internal = true;
+        readOnly = true;
+        default = "/run/${config.id}-ssh-host-key";
+        description = "Host directory where this VM's staged SSH host key is exported read-only.";
+      };
+
       inputDir = mkOption {
         type = absPathType;
-        description = "Host directory shared read-write with the guest as the work input.";
+        description = ''
+          Host directory shared read-write with the guest as the work input.
+          While a Windows VM exists it must be disjoint from every other
+          export, have no symlink components, and not sit on an OverlayFS;
+          see ./share-isolation.nix for the start-up guard.
+        '';
       };
 
       piDir = mkOption {
         type = absPathType;
         description = ''
-          Host directory holding pi's configuration and credentials,
-          shared read-write with the guest. Use a separate directory per
-          VM: concurrent writers from different guests are not supported.
+          Linux guests: host directory holding pi's configuration and
+          credentials, mounted read-write at `~/.pi`. Use a separate
+          directory per VM: concurrent writers from different guests are
+          not supported. Like `inputDir`, while a Windows VM exists it must be
+          disjoint from every other export and have no symlink components.
+
+          Windows guests: host bare Git repository holding pi configuration
+          only (no credentials or runtime state), mounted read-only at `P:`
+          (`/p`) so `/w/.pi` can clone and pull from it. It must be a real
+          directory owned by the operator, distinct from every other VM's
+          `piDir`, with no on-disk symlinks or hard-linked files (create it
+          with `git clone --bare --no-hardlinks` when cloning locally);
+          check it with `sudo sandboxvm-win-check-pi <vm-id> <dest-dir>`.
+          It must also be disjoint from every other read-only share
+          (`gcloudDir`, `hostKeyShareDir`, other VMs' `piDir`) and exclusively
+          owned: its ancestors and every entry of the repository owned by the
+          operator (or root) without group/other write bits. Details:
+          ./share-isolation.nix.
         '';
       };
 
@@ -93,6 +121,9 @@
           Host directory holding gcloud's configuration and credentials,
           shared read-only with the guest. Use a separate directory per
           VM: concurrent writers from different guests are not supported.
+          While a Windows VM exists it must not overlap any guest-writable
+          directory and must have no symlink components; see
+          ./share-isolation.nix.
         '';
       };
 
@@ -159,6 +190,21 @@
             Created sparsely once and preserved across VM restarts so native
             NTFS clones, symlinks and build caches persist while C: stays
             disposable. Set to null to disable the persistent disk.
+          '';
+        };
+
+        piOwnerUid = mkOption {
+          type = types.nullOr types.ints.unsigned;
+          default = null;
+          description = ''
+            UID of the host operator who owns the Windows `piDir`, the trusted
+            bare Git repository the guest clones and pulls from. Required for
+            every Windows VM. The Pi virtiofsd unit passes it as
+            `--require-exclusive-owner` at every start (every ancestor of
+            `piDir` is root- or this UID-owned and not group/other-writable,
+            and so is every entry of the pinned tree), and
+            `sandboxvm-win-check-pi` enforces it and refuses a differing
+            `SUDO_UID`.
           '';
         };
       };

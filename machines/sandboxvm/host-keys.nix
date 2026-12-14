@@ -45,7 +45,8 @@ in {
   # resolve inside the guest, and exporting /run/secrets.d would leak every
   # other host secret.
   systemd.services = lib.mapAttrs' (name: vm: let
-    runtimeDir = "${vm.id}-ssh-host-key";
+    # RuntimeDirectory= is relative to /run; vm.hostKeyShareDir is its path.
+    runtimeDir = lib.removePrefix "/run/" vm.hostKeyShareDir;
     keyFile = "ssh_host_ed25519_key";
   in
     lib.nameValuePair "${vm.id}-ssh-host-key" {

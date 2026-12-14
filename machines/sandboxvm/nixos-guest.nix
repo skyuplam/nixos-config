@@ -55,12 +55,10 @@
     # Flat view with the field names this guest definition has always used.
     settings = {
       inherit name;
-      inherit (vm) tap mac guestAddress vcpu memoryMiB inputDir piDir gcloudDir;
+      inherit (vm) tap mac guestAddress vcpu memoryMiB inputDir piDir gcloudDir hostKeyShareDir;
       inherit (vm.nixos) authorizedKey agentUid agentGid vsockCid varDiskMiB workDiskMiB nixStoreMiB;
       inherit (cfg.network) hostAddress prefixLength;
     };
-    # Staged by ./host-keys.nix.
-    hostKeyShareDir = "/run/${vm.id}-ssh-host-key";
   in {
     pkgs = guestPkgs;
     autostart = false;
@@ -489,6 +487,12 @@
         socket = "control.socket";
         vsock.cid = settings.vsockCid;
 
+        # While a Windows VM exists, pin every export (validate, then
+        # bind-mount and serve that exact directory) instead of trusting the
+        # configured path to stay put between the start-time check and the
+        # daemon opening it. Linux-only hosts keep upstream's virtiofsd.
+        virtiofsd.package = lib.mkIf (cfg.trustedPiDirs != []) (cfg.mkLinuxPinnedVirtiofsd settings);
+
         # Ship only the guest's closure, never the physical host's /nix/store.
         # Newly built/downloaded paths live in the disposable overlay.
         storeOnDisk = true;
@@ -508,7 +512,7 @@
           {
             proto = "virtiofs";
             tag = "pi-ssh-host-key";
-            source = hostKeyShareDir;
+            source = settings.hostKeyShareDir;
             mountPoint = guestHostKeyDir;
             readOnly = true;
             cache = "never";
