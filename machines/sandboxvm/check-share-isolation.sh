@@ -103,13 +103,23 @@
 # gone (PID and start time no longer match). A failure after the lease was
 # written removes it again.
 #
+# --allow-shared-target (--mode writable with exactly one --target; anything
+# else is a usage error) lets several VMs share one and the same inputDir: a
+# running or leased writable virtiofsd whose export is EXACTLY the target
+# (same MAJ:MIN and backing path) is not a conflict. Nothing else is relaxed:
+# the target and each of its ancestors stay fully disjoint from --against,
+# every read-only export and every --writable-peers entry; no running writable
+# daemon may export a strict ancestor of the target or anything below it, and
+# no strict ancestor of the target may lie inside one.
+#
 # usage: sandboxvm-check-share-isolation [--lock-file FILE] --mode trusted|readonly|writable
 #          --target PATH... [--against PATH...] [--writable-peers PATH...]
 #          [--readonly-peers PATH...] [--allow-self-socket SOCKET]
-#          [--require-exclusive-owner UID] [--pin-and-exec MOUNTPOINT -- CMD...]
+#          [--require-exclusive-owner UID] [--allow-shared-target]
+#          [--pin-and-exec MOUNTPOINT -- CMD...]
 
 usage() {
-  echo "usage: sandboxvm-check-share-isolation [--lock-file FILE] --mode trusted|readonly|writable --target PATH... [--against PATH...] [--writable-peers PATH...] [--readonly-peers PATH...] [--allow-self-socket SOCKET] [--require-exclusive-owner UID] [--pin-and-exec MOUNTPOINT -- CMD...]" >&2
+  echo "usage: sandboxvm-check-share-isolation [--lock-file FILE] --mode trusted|readonly|writable --target PATH... [--against PATH...] [--writable-peers PATH...] [--readonly-peers PATH...] [--allow-self-socket SOCKET] [--require-exclusive-owner UID] [--allow-shared-target] [--pin-and-exec MOUNTPOINT -- CMD...]" >&2
   exit 2
 }
 
@@ -164,6 +174,7 @@ writable_peers=()
 readonly_peers=()
 allow_self_socket=""
 req_owner=""
+allow_shared_target=0
 lease_dir=""
 lease_tmp=""
 lease_file=""
@@ -232,6 +243,12 @@ while [ "$#" -gt 0 ]; do
       list=""
       shift 2
       ;;
+    --allow-shared-target)
+      if [ "$allow_shared_target" -eq 1 ]; then usage; fi
+      allow_shared_target=1
+      list=""
+      shift
+      ;;
     --pin-and-exec)
       # MOUNTPOINT -- CMD...: everything after "--" is the command, verbatim.
       if [ "$#" -lt 4 ] || [ -n "$pin_mount" ] || [ "$3" != "--" ]; then usage; fi
@@ -258,7 +275,12 @@ done
 
 # --allow-self-socket and --require-exclusive-owner only apply to --mode
 # trusted; --readonly-peers to trusted and readonly; --writable-peers to
-# writable.
+# writable. --allow-shared-target only applies to --mode writable with exactly
+# one target.
+if [ "$allow_shared_target" -eq 1 ] \
+  && { [ "$mode" != "writable" ] || [ "${#targets[@]}" -ne 1 ]; }; then
+  usage
+fi
 case "$mode" in
   trusted) [ "${#targets[@]}" -eq 1 ] && [ "${#writable_peers[@]}" -eq 0 ] || usage ;;
   readonly) [ "${#targets[@]}" -ge 1 ] && [ "${#writable_peers[@]}" -eq 0 ] \
@@ -1101,6 +1123,11 @@ other_labels=()
 other_pairs=()
 other_starts=()
 other_lens=()
+# other_exact_ok[i] is 1 for an entry of the others list that is a running
+# writable daemon's export, which --allow-shared-target lets be exactly the
+# target (see check_against); every other entry is always strict.
+other_exact_ok=()
+others_exact_ok=0
 declare -A seen=()
 
 # register_other <label> <resolved_path> <pairs>...: add an already loaded path
@@ -1117,6 +1144,7 @@ register_other() {
   other_labels+=("$label")
   other_starts+=("${#other_pairs[@]}")
   other_lens+=("$#")
+  other_exact_ok+=("$others_exact_ok")
   other_pairs+=("$@")
 }
 
@@ -1161,11 +1189,19 @@ check_disjoint() {
 check_against() {
   local i s n
   local -a o_pairs
+  local -n ca_target_pairs="$3"
   for ((i = 0; i < ${#other_paths[@]}; i++)); do
     s="${other_starts[i]}"
     n="${other_lens[i]}"
     o_pairs=("${other_pairs[@]:s:n}")
     [ "${#o_pairs[@]}" -ge 2 ] || return 1
+    # --allow-shared-target: a running writable daemon exporting exactly the
+    # target (same backing filesystem and path) is the sharing VM. Any other
+    # relation (ancestor, descendant, alias) is still checked below.
+    if [ "${other_exact_ok[i]:-0}" -eq 1 ] \
+      && [ "${o_pairs[0]}" = "${ca_target_pairs[0]}" ] && [ "${o_pairs[1]}" = "${ca_target_pairs[1]}" ]; then
+      continue
+    fi
     check_disjoint "$1" "$2" "$3" "${other_labels[i]}" "${other_paths[i]}" o_pairs || return 1
   done
 }
@@ -1177,6 +1213,28 @@ check_opened() {
     echo "$1 $(fmt_path "$2") shares backing storage ($conflict_detail) with the live opened root of a running virtiofsd" >&2
     return 1
   fi
+}
+
+# check_opened_rw <label> <path> <pairs>: check_opened against the live opened
+# roots of running or leased writable virtiofsd daemons. With
+# --allow-shared-target a pair that is exactly the target's own root pair (same
+# MAJ:MIN and backing path) is the sharing VM and is skipped; an ancestor of
+# the target or anything below it still conflicts.
+check_opened_rw() {
+  local cr_i
+  local -a cr_others=()
+  if [ "$allow_shared_target" -ne 1 ]; then
+    check_opened "$1" "$2" "$3" rw_opened
+    return
+  fi
+  for ((cr_i = 0; cr_i + 1 < ${#rw_opened[@]}; cr_i += 2)); do
+    if [ "${rw_opened[cr_i]}" = "${t_pairs[0]}" ] && [ "${rw_opened[cr_i + 1]}" = "${t_pairs[1]}" ]; then
+      continue
+    fi
+    cr_others+=("${rw_opened[cr_i]}" "${rw_opened[cr_i + 1]}")
+  done
+  [ "${#cr_others[@]}" -gt 0 ] || return 0
+  check_opened "$1" "$2" "$3" cr_others
 }
 
 # load_readonly_others: scan the running virtiofsd daemons (and leases) and load
@@ -1211,7 +1269,7 @@ check_target_disjoint() {
   load_pairs "$2" t_pairs || return 1
   load_inodes "$2" || return 1
   check_against "$1" "$2" t_pairs || return 1
-  check_opened "$1" "$2" t_pairs rw_opened || return 1
+  check_opened_rw "$1" "$2" t_pairs || return 1
   if [ "$mode" = "readonly" ]; then
     check_opened "$1" "$2" t_pairs tr_opened || return 1
   else
@@ -1246,9 +1304,12 @@ pair_inside() {
 # directories plus the read-only ones (every other read-only
 # export in --mode trusted, the trusted piDirs in --mode readonly), and every
 # other export (read-only, writable, peers, live roots of both kinds) in --mode
-# writable. Needs the others list and the live opened roots to be loaded.
+# writable. With --allow-shared-target the running writable daemons (their
+# others entries and rw_opened) are only checked against the prefixes strictly
+# above <path>, so one may export <path> itself; everything else is unchanged.
+# Needs the others list and the live opened roots to be loaded.
 check_ancestors_disjoint() {
-  local rest="${1#/}" seg prefix="" cp_i cp_j cp_s cp_n cp_x cp_dev cp_backing
+  local rest="${1#/}" seg prefix="" cp_i cp_j cp_s cp_n cp_x cp_dev cp_backing cp_skip_rw
   local -a prefixes=() existing=() prefix_ids=() self_ids=() o_pairs=()
   reject_symlink_components "$1" || return 1
   while [ -n "$rest" ]; do
@@ -1273,6 +1334,9 @@ check_ancestors_disjoint() {
     for cp_x in "${self_ids[@]}"; do
       for ((cp_j = 0; cp_j < ${#prefix_ids[@]}; cp_j++)); do
         if [ "$cp_x" = "${prefix_ids[cp_j]}" ]; then
+          if [ "${other_exact_ok[cp_i]:-0}" -eq 1 ] && [ "${existing[cp_j]}" = "$1" ]; then
+            continue
+          fi
           echo "ancestor $(fmt_path "${existing[cp_j]}") of $(fmt_path "$1") overlaps ${other_labels[cp_i]} $(fmt_path "${other_paths[cp_i]}"): same directory as, or inside, it (device:inode $cp_x)" >&2
           return 1
         fi
@@ -1282,6 +1346,9 @@ check_ancestors_disjoint() {
   for prefix in "${prefixes[@]}"; do
     backing_id "$prefix" cp_dev cp_backing || return 1
     for ((cp_i = 0; cp_i < ${#other_paths[@]}; cp_i++)); do
+      if [ "${other_exact_ok[cp_i]:-0}" -eq 1 ] && [ "$prefix" = "$1" ]; then
+        continue
+      fi
       cp_s="${other_starts[cp_i]}"
       cp_n="${other_lens[cp_i]}"
       o_pairs=("${other_pairs[@]:cp_s:cp_n}")
@@ -1290,7 +1357,11 @@ check_ancestors_disjoint() {
         return 1
       fi
     done
-    if pair_inside "$cp_dev" "$cp_backing" rw_opened \
+    cp_skip_rw=0
+    if [ "$allow_shared_target" -eq 1 ] && [ "$prefix" = "$1" ]; then
+      cp_skip_rw=1
+    fi
+    if { [ "$cp_skip_rw" -eq 0 ] && pair_inside "$cp_dev" "$cp_backing" rw_opened; } \
       || { [ "$mode" != "readonly" ] && pair_inside "$cp_dev" "$cp_backing" ro_opened; } \
       || { [ "$mode" = "readonly" ] && pair_inside "$cp_dev" "$cp_backing" tr_opened; }; then
       echo "ancestor $(fmt_path "$prefix") of $(fmt_path "$1") shares backing storage ($conflict_detail) with the live opened root of a running virtiofsd" >&2
@@ -1380,8 +1451,18 @@ check_writable_paths() {
   local ti t
   load_all_active || return 1
   add_others "trusted/read-only export" "${against[@]}" "${ro_paths[@]}" || return 1
-  add_others "running writable export" "${rw_paths[@]}" || return 1
-  add_others "configured writable export" "${writable_peers[@]}" || return 1
+  if [ "$allow_shared_target" -eq 1 ]; then
+    # Strict entries first: a running daemon whose path equals a configured
+    # peer is covered by the unrelaxed entry (a duplicate path is registered
+    # once).
+    add_others "configured writable export" "${writable_peers[@]}" || return 1
+    others_exact_ok=1
+    add_others "running writable export" "${rw_paths[@]}" || return 1
+    others_exact_ok=0
+  else
+    add_others "running writable export" "${rw_paths[@]}" || return 1
+    add_others "configured writable export" "${writable_peers[@]}" || return 1
+  fi
   for ((ti = 1; ti <= $#; ti++)); do
     t="${!ti}"
     # No guest-modifiable symlink may exist along an export path, nor may an
@@ -1471,6 +1552,7 @@ load_mounts() {
   other_pairs=()
   other_starts=()
   other_lens=()
+  other_exact_ok=()
   seen=()
   ro_paths=()
   ro_opened=()

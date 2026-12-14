@@ -171,7 +171,9 @@ no sync script is needed. Operator constraints:
 - `piDir` is a real host directory owned by you: no symlink in any path
   component, distinct from every other VM's `piDir`, and disjoint (including
   across symlinks and bind mounts) from every guest-writable directory
-  (`inputDir`, Linux `piDir`) and every other export.
+  (`inputDir`, Linux `piDir`) and every other export. (VMs may share the exact
+  same `inputDir`, never nested; `piDir`, `gcloudDir` and host keys stay
+  isolated.)
 - It holds no on-disk symlinks and no hard-linked files (`st_nlink > 1`). Pushes
   into a bare repo create neither; never populate it with `git clone --local`
   (use `--no-hardlinks`).

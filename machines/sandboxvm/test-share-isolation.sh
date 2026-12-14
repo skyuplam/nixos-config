@@ -200,8 +200,20 @@ test_nix_assertions() (
         ((options.sandboxvm.vms.type.getSubOptions ["sandboxvm" "vms" "<name>"]).windows ? piOwnerUid)
         { windows.piOwnerUid = owner; };
     });
+    withSecondLinux = overrides: evaluateWith {} win {
+      sandboxvm.vms.linux-other = {
+        os = "nixos"; tap = "tap-linux2"; mac = "02:00:00:00:00:04";
+        guestAddress = "10.42.0.4";
+        inherit (linux) vcpu memoryMiB;
+        sshHostPublicKey = "ssh-ed25519 Zml4dHVyZS1saW51eC1vdGhlcg==";
+        inputDir = "${run}/linux2-input"; piDir = "${run}/linux2-pi"; gcloudDir = "${run}/linux2-gcloud";
+        nixos = { inherit (linux) authorizedKey agentUid agentGid varDiskMiB workDiskMiB nixStoreMiB; vsockCid = 4; };
+      } // overrides;
+    };
     failed = cfg: map (v: v.message) (builtins.filter (v: !v.assertion) cfg.assertions);
     good = evaluate {} win;
+    winSharedInput = win // { inputDir = linux.inputDir; };
+    sharedInput = evaluate {} winSharedInput;
     sharedGcloud = evaluate {} (win // { gcloudDir = linux.gcloudDir; });
     prefixSibling = evaluate {} (win // { piDir = "${run}/win-input2"; });
     # The same overlapping writable inputs fail when the Windows guest is
@@ -226,6 +238,12 @@ test_nix_assertions() (
       hasShareIsolationCheck = good.sandboxvm ? mkShareIsolationCheck;
       failedAssertions = failed good;
       sharedGcloudFailedAssertions = failed sharedGcloud;
+      sharedInput = {
+        failedAssertions = failed sharedInput;
+        linuxVirtiofsd = linuxVirtiofsd sharedInput;
+        windowsInput = (shareService sharedInput "input").ExecStart;
+      };
+      twoLinuxDisjoint = failed (withSecondLinux {});
       inherit (good.sandboxvm) guestWritableDirs trustedPiDirs readOnlyShareDirs;
       inherit (good.systemd.tmpfiles) rules;
       guard = {
@@ -277,7 +295,19 @@ test_nix_assertions() (
         duplicatePi = failed (evaluate {} (win // { piDir = linux.piDir; }));
         winUnderLinux = failed (evaluate {} (win // { piDir = "${linux.piDir}/pi"; }));
         winUnderLinuxInput = failed (evaluate {} (win // { piDir = "${linux.inputDir}/pi"; }));
-        duplicateInput = failed (evaluate {} (win // { inputDir = linux.inputDir; }));
+        linuxPiEqualsInput = failed (evaluate { piDir = win.inputDir; } win);
+        linuxPiEqualsSharedInput = failed (evaluate { piDir = linux.inputDir; } winSharedInput);
+        linuxPiUnderSharedInput = failed (evaluate { piDir = "${linux.inputDir}/pi"; } winSharedInput);
+        secondLinuxEqualsPi = failed (withSecondLinux { piDir = linux.piDir; });
+        secondLinuxUnderPi = failed (withSecondLinux { piDir = "${linux.piDir}/nested"; });
+        winPiEqualsSharedInput = failed (evaluate {} (winSharedInput // { piDir = linux.inputDir; }));
+        winPiUnderSharedInput = failed (evaluate {} (winSharedInput // { piDir = "${linux.inputDir}/pi"; }));
+        gcloudEqualsSharedInput = failed (evaluate {} (winSharedInput // { gcloudDir = linux.inputDir; }));
+        gcloudUnderSharedInput = failed (evaluate {} (winSharedInput // { gcloudDir = "${linux.inputDir}/gcloud"; }));
+        hostKeyEqualsSharedInput = failed (evaluate { inputDir = "/run/win-agent-ssh-host-key"; }
+          (win // { inputDir = "/run/win-agent-ssh-host-key"; }));
+        hostKeyContainsSharedInput = failed (evaluate { inputDir = "/run/win-agent-ssh-host-key/input"; }
+          (win // { inputDir = "/run/win-agent-ssh-host-key/input"; }));
         winInputUnderLinuxInput = failed (evaluate {} (win // { inputDir = "${linux.inputDir}/win"; }));
         linuxInputUnderLinuxPi = failed (evaluate { inputDir = "${linux.piDir}/input"; } win);
         linuxGcloudUnderWinPi = failed (evaluate { gcloudDir = "${win.piDir}/gcloud"; } win);
@@ -386,7 +416,43 @@ NIX
                            or . == "sandboxvm: guest-writable directories \($b) and \($a) must not overlap.")
     ' "$tmp/eval.json" > /dev/null || fail "NixOS pairwise writable assertion missing for $1"
   }
-  assert_writable_overlap duplicateInput "$runtime/linux-input" "$runtime/linux-input"
+  assert_shared_input_accepted() {
+    local count
+    count=$(jq -er '.sharedInput.failedAssertions | length' "$tmp/eval.json")
+    if [[ $count != 0 ]]; then
+      if jq -e --arg dir "$runtime/linux-input" '
+        .sharedInput.failedAssertions == ["sandboxvm: guest-writable directories \($dir) and \($dir) must not overlap."]
+      ' "$tmp/eval.json" > /dev/null; then
+        fail 'identical Linux and Windows inputDir rejected by pairwise writable-overlap assertion (expected zero failed assertions)'
+      fi
+      fail "identical Linux and Windows inputDir produced $count failed assertions (expected zero)"
+    fi
+    pass 'identical Linux and Windows inputDir evaluates with zero failed assertions'
+  }
+  assert_windows_shared_input_flag() {
+    # The fixture paths are space-free. Limit the search to guard argv, not
+    # the virtiofsd argv after the pin-and-exec separator.
+    jq -e '
+      (.sharedInput.windowsInput | split(" ") | map(select(length > 0) | gsub("^[\"\u0027]|[\"\u0027]$"; ""))) as $args
+      | ($args | index("--pin-and-exec")) as $stop
+      | $stop != null and ($args[:$stop] | any(. == "--allow-shared-target"))
+    ' "$tmp/eval.json" > /dev/null || fail 'shared Windows input unit does not pass --allow-shared-target to the guard'
+    pass 'shared Windows input unit passes --allow-shared-target to the guard'
+  }
+  check_contract assert_shared_input_accepted
+  check_contract assert_windows_shared_input_flag
+  jq -e '.twoLinuxDisjoint == []' "$tmp/eval.json" > /dev/null || fail 'disjoint configuration with two Linux VMs and one Windows VM has failed assertions'
+  assert_writable_overlap linuxPiEqualsInput "$runtime/win-input" "$runtime/win-input"
+  assert_writable_overlap linuxPiEqualsSharedInput "$runtime/linux-input" "$runtime/linux-input"
+  assert_writable_overlap linuxPiUnderSharedInput "$runtime/linux-input" "$runtime/linux-input/pi"
+  assert_nix_failure secondLinuxEqualsPi 'sandboxvm: each VM needs its own piDir.'
+  assert_writable_overlap secondLinuxUnderPi "$runtime/linux-pi" "$runtime/linux-pi/nested"
+  assert_nix_failure winPiEqualsSharedInput "sandboxvm: Windows piDir $runtime/linux-input overlaps guest-writable directory $runtime/linux-input."
+  assert_nix_failure winPiUnderSharedInput "sandboxvm: Windows piDir $runtime/linux-input/pi overlaps guest-writable directory $runtime/linux-input."
+  assert_nix_failure gcloudEqualsSharedInput "sandboxvm: read-only share $runtime/linux-input overlaps guest-writable directory $runtime/linux-input."
+  assert_nix_failure gcloudUnderSharedInput "sandboxvm: read-only share $runtime/linux-input/gcloud overlaps guest-writable directory $runtime/linux-input."
+  assert_nix_failure hostKeyEqualsSharedInput 'sandboxvm: read-only share /run/win-agent-ssh-host-key overlaps guest-writable directory /run/win-agent-ssh-host-key.'
+  assert_nix_failure hostKeyContainsSharedInput 'sandboxvm: read-only share /run/win-agent-ssh-host-key overlaps guest-writable directory /run/win-agent-ssh-host-key/input.'
   assert_writable_overlap winInputUnderLinuxInput "$runtime/linux-input" "$runtime/linux-input/win"
   assert_writable_overlap linuxInputUnderLinuxPi "$runtime/linux-pi/input" "$runtime/linux-pi"
   local pi_path=$runtime/win-pi-parent/pi
@@ -624,6 +690,11 @@ SH
     assert_guard_usage 'multiple pin targets' --mode writable --target "$pi" "$input" --pin-and-exec "$pin" -- true
     assert_guard_usage 'unknown flag' --mode trusted --target "$pi" --bogus
     assert_guard_usage 'invalid mode' --mode invalid --target "$pi"
+    for mode in trusted readonly; do
+      assert_guard_usage "shared target in $mode mode" --mode "$mode" --target "$pi" --allow-shared-target
+    done
+    assert_guard_usage 'multiple shared targets' --mode writable --target "$input" "$linux_pi" --allow-shared-target
+    pass 'shared-target CLI rejects trusted mode, readonly mode, and multiple targets with usage exit 2'
     assert_guard_usage 'duplicate mode' --mode trusted --mode trusted --target "$pi"
     assert_guard_usage 'two trusted targets' --mode trusted --target "$pi" "$input"
     assert_guard_usage 'writable peers in trusted mode' --mode trusted --target "$pi" --writable-peers /tmp/x
@@ -1029,7 +1100,7 @@ SH
     run_pin() {
       PIN_EVENTS=$events PIN_POST_MOUNTS=$post PIN_CASE=$case_name PIN_SOURCE=$target PIN_OTHER=$other \
         PIN_DIR=$pin PIN_PROC=$fake_proc PIN_LOCK=$T/isolation.lock PIN_REAL_FIND=$real_find SIM_STAT=$shim: \
-        run_sim_guard --mode "$mode" --target "$target" --against "$other" --pin-and-exec "$pin" -- \
+        run_sim_guard --mode "$mode" --target "$target" --against "$other" "$@" --pin-and-exec "$pin" -- \
         "$shim/daemon" "--shared-dir=$pin" 'one argument'
     }
     run_pin_case() {
@@ -1127,6 +1198,81 @@ SH
     done
     pass 'pin-and-exec controls (trusted/readonly remount, writable bind only; lock released before trusted scan; nested mount refused before bind; target mount accepted; symlink and opposing alias refusals detach without exec)'
 
+    # An already-pinned virtiofsd does not name the host target in argv.
+    # Its live mount's (MAJ:MIN, FSROOT) identifies the export instead.
+    run_shared_target_case() (
+      local transport=$1 scenario=$2 status=0 mode=writable case_name=shared-target
+      local target=$runtime/linux-input other=$pi root=/data/shared live_root=/data/shared
+      local live=$fake_proc/1234 daemon=$tmp/shared-virtiofsd/virtiofsd pin_pid
+      local -a opts=(--writable-peers "$linux_pi" --allow-shared-target) readonly_args=()
+      local -a mounts=('0:1' / / ext4 '0:2' "$root" "$target" ext4)
+      reset_paths
+      mkdir -p -- "$live" "${daemon%/*}"
+      : > "$daemon"
+      ln -s -- "$daemon" "$live/exe"
+      trap 'rm -- "$live/exe" "$live/cmdline" "$live/mountinfo"; rmdir -- "$live"' EXIT
+      case $scenario in
+        parent) live_root=/data ;;
+        child) live_root=$root/child ;;
+        readonly) readonly_args=(--readonly) ;;
+        against) other=$target ;;
+        peer-alias) mounts+=('0:2' "$root" "$linux_pi" ext4) ;;
+        no-flag) opts=(--writable-peers "$linux_pi") ;;
+        disjoint) live_root=/data/unrelated; opts=(--writable-peers "$linux_pi") ;;
+      esac
+      printf '%s\0' /bin/virtiofsd "${readonly_args[@]}" "--shared-dir=$pin" > "$live/cmdline"
+      printf '%s\n' '40 1 0:1 / / rw - ext4 /dev/fixture rw' \
+        "41 40 0:2 $live_root $pin rw - ext4 /dev/fixture rw" > "$live/mountinfo"
+      rm -f -- "$events" "$events".{pid,bound,resnapshot}
+      if [[ -d $pin ]]; then
+        rm -f -- "$pin/file"
+        rmdir -- "$pin"
+      fi
+      if [[ $transport == pin-and-exec ]]; then
+        printf 'pinned fixture bytes\n' > "$target/file"
+        write_mounts "${mounts[@]}" '0:2' "$root" "$pin" ext4
+        mv -- "$tmp/sim-mounts" "$post"
+        write_mounts "${mounts[@]}"
+        run_pin "${opts[@]}" > "$tmp/shared-target.log" 2>&1 || status=$?
+        pin_pid=$(< "$events.pid")
+        [[ $pin_pid =~ ^[0-9]+$ ]] || fail 'shared-target pin fixture did not start the guard'
+        rm -- "$fake_proc/$pin_pid/stat"
+        rmdir -- "$fake_proc/$pin_pid"
+        rm -f -- "$T/leases/$pin_pid.lease"
+      else
+        write_mounts "${mounts[@]}"
+        local -a sim_runner=()
+        run_sim_guard --mode writable --target "$target" --against "$other" "${opts[@]}" \
+          > "$tmp/shared-target.log" 2>&1 || status=$?
+      fi
+      if [[ $scenario == exact || $scenario == disjoint ]]; then
+        if [[ $status == 2 ]] && grep -Fq 'usage:' "$tmp/shared-target.log"; then
+          fail "shared input ($transport): guard rejected --allow-shared-target with usage exit 2"
+        fi
+        [[ $status == 0 ]] || fail "shared input ($transport/$scenario): live writable export refused (exit $status)"
+        if [[ $transport == pin-and-exec ]]; then
+          grep -Fxq daemon "$events" || fail 'shared input (pin-and-exec): successful exit without daemon exec'
+        fi
+      else
+        # A usage error (exit 2) is not an isolation denial.
+        [[ $status == 1 ]] || fail "shared input ($transport/$scenario): expected isolation refusal (exit 1), got $status"
+        if [[ $scenario == no-flag ]]; then
+          grep -Fq 'live opened root' "$tmp/shared-target.log" \
+            || fail "shared input ($transport/no-flag): refusal did not identify the live export"
+        fi
+        if [[ -e $events ]] && grep -Fxq daemon "$events"; then
+          fail "shared input ($transport/$scenario): daemon executed despite isolation refusal"
+        fi
+      fi
+      pass "shared input ($transport/$scenario): observed expected guard outcome"
+    )
+    local transport scenario
+    for transport in plain pin-and-exec; do
+      for scenario in disjoint no-flag exact parent child readonly against peer-alias; do
+        check_contract run_shared_target_case "$transport" "$scenario"
+      done
+    done
+
     # Exercise the actual evaluated service command and the built Linux entry
     # point. Only the OS dependencies (mount/unshare/procfs) and daemon are
     # simulated; the wrapper and the guard's decision logic stay in the path.
@@ -1207,7 +1353,7 @@ SH
       rm -f -- "$T/leases/$pid.lease"
     }
     assert_pin_guard() {
-      local dir=$1 expect_mode=$2 i seen_mode=0 seen_target=0 seen_pin=0
+      local dir=$1 expect_mode=$2 expect_shared=${3:-0} i seen_mode=0 seen_target=0 seen_pin=0 seen_shared=0
       local -a args
       [[ -s $events.guard ]] || fail "no guard ran for $case_name"
       mapfile -d '' -t args < "$events.guard"
@@ -1215,12 +1361,14 @@ SH
         case ${args[i]} in
           --mode) [[ ${args[i+1]:-} == "$expect_mode" ]] || fail "wrong guard mode for $case_name"; seen_mode=1 ;;
           --target) [[ ${args[i+1]:-} == "$dir" ]] || fail "wrong guard target for $case_name"; seen_target=1 ;;
+          --allow-shared-target) seen_shared=1 ;;
           --pin-and-exec)
             [[ ${args[i+1]:-} == "$configured_pin" && ${args[i+2]:-} == -- ]] || fail "wrong pin mountpoint or separator for $case_name"
             seen_pin=1; break ;;
         esac
       done
       (( seen_mode && seen_target && seen_pin )) || fail "missing guard mode, target, or pin-and-exec for $case_name"
+      (( seen_shared == expect_shared )) || fail "$case_name: expected --allow-shared-target presence $expect_shared, got $seen_shared"
     }
     assert_daemon_args() {
       local dir=$1 readonly=$2 arg count=0 ro_count=0 socket_count=0 cache_count=0
@@ -1280,9 +1428,11 @@ SH
     }
     run_linux_wrapper_case() {
       local -a args=(--socket-path=/run/test-virtiofs.sock --cache=never)
-      local target= mode= expected_ro=0 status
+      local target= mode= expected_ro=0 expected_shared=0 status
       case $case_name in
         linux-input) target=$runtime/linux-input; mode=writable ;;
+        linux-shared-input) target=$runtime/linux-input; mode=writable; expected_shared=1 ;;
+        linux-shared-pi) target=$linux_pi; mode=writable ;;
         linux-pi) target=$linux_pi; mode=writable ;;
         linux-gcloud) target=$runtime/linux-gcloud; mode=readonly ;;
         linux-hostkey) target=$runtime/linux-hostkey; mode=readonly ;;
@@ -1312,8 +1462,8 @@ SH
             (( status != 0 )) || fail 'Linux swap case exited success without serving the pinned directory'
           fi ;;
         linux-*)
+          assert_pin_guard "$target" "$mode" "$expected_shared"
           [[ $status == 0 && -e $events.namespace ]] || fail "Linux wrapper did not start $case_name in a private mount namespace (exit $status)"
-          assert_pin_guard "$target" "$mode"
           assert_daemon_args "$configured_pin" "$expected_ro"
           [[ $(< "$events.served") == 'pinned fixture bytes' ]] || fail "Linux virtiofsd did not see pinned bytes for $case_name" ;;
         *)
@@ -1321,12 +1471,13 @@ SH
       esac
     }
     test_linux_wrapper() {
-      local drv out exe wrapper=$tmp/linux-wrapper case_name
-      drv=$(jq -er '.linuxVirtiofsd.drv | select(test("^/nix/store/[^ /]+[.]drv$"))' "$eval_json") \
+      local field=$1 drv out exe wrapper=$tmp/linux-wrapper case_name
+      shift
+      drv=$(jq -er "$field.drv | select(test(\"^/nix/store/[^ /]+[.]drv$\"))" "$eval_json") \
         || fail 'cannot identify the evaluated Linux virtiofsd wrapper derivation'
       out=$(nix_test build --no-link --print-out-paths "$drv^out") || fail 'could not build the Linux virtiofsd wrapper'
       exe=$out/bin/virtiofsd
-      [[ -x $exe && $exe == "$(jq -er '.linuxVirtiofsd.executable' "$eval_json")" && $(head -c 2 -- "$exe") == '#!' ]] \
+      [[ -x $exe && $exe == "$(jq -er "$field.executable" "$eval_json")" && $(head -c 2 -- "$exe") == '#!' ]] \
         || fail 'evaluated Linux virtiofsd package does not provide an executable wrapper script'
       # Replace absolute dependency paths as well as supporting PATH lookups.
       # Relocate the staged host key into the unprivileged workspace.
@@ -1336,7 +1487,7 @@ SH
         -e "s|^export PATH=(.*)$|&\nexport PATH=\"$shim:\$PATH\"|" \
         "$exe" > "$wrapper"
       chmod u+x -- "$wrapper"
-      for case_name in linux-input linux-pi linux-gcloud linux-hostkey store unexpected missing duplicate writable-as-readonly readonly-as-writable swap; do
+      for case_name; do
         check_contract run_linux_wrapper_case
       done
     }
@@ -1344,7 +1495,9 @@ SH
     configured_pin=$(jq -er '.pinnedShareDir' "$eval_json")
     check_contract test_windows_pi_exec
     if jq -e '.linuxVirtiofsd.wrapperConfigured' "$eval_json" > /dev/null; then
-      check_contract test_linux_wrapper
+      check_contract test_linux_wrapper .linuxVirtiofsd linux-input linux-pi linux-gcloud linux-hostkey \
+        store unexpected missing duplicate writable-as-readonly readonly-as-writable swap
+      check_contract test_linux_wrapper .sharedInput.linuxVirtiofsd linux-shared-input linux-shared-pi
     else
       skip 'Linux wrapper behavior (the package selection contract above failed; no wrapper exists)'
     fi

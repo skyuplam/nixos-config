@@ -86,8 +86,10 @@
         description = ''
           Host directory shared read-write with the guest as the work input.
           While a Windows VM exists it must be disjoint from every other
-          export, have no symlink components, and not sit on an OverlayFS;
-          see ./share-isolation.nix for the start-up guard.
+          export (`piDir`, `gcloudDir`, host keys), have no symlink
+          components, and not sit on an OverlayFS; see ./share-isolation.nix
+          for the start-up guard. VMs may share the exact same `inputDir`
+          (identical path), but never nested directories.
         '';
       };
 

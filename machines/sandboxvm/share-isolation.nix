@@ -28,12 +28,19 @@
   # "/", ".", or "..", so a prefix test is a sound containment check.
   pathsOverlap = a: b: a == b || lib.hasPrefix "${a}/" b || lib.hasPrefix "${b}/" a;
 
-  # Every guest-writable export, before de-duplication so that two VMs sharing
-  # one directory are caught instead of collapsing into a single entry.
-  rawWritableDirs =
-    map (vm: vm.inputDir) vmList
-    ++ map (vm: vm.piDir) (lib.filter (vm: vm.os == "nixos") vmList);
+  # Every guest-writable export, before de-duplication so that a directory
+  # shared where that is not allowed is caught instead of collapsing into a
+  # single entry. VMs may share the exact same inputDir (never nested, never
+  # with a piDir); every Linux piDir is private.
+  inputDirs = map (vm: vm.inputDir) vmList;
+  linuxPiDirs = map (vm: vm.piDir) (lib.filter (vm: vm.os == "nixos") vmList);
+  rawWritableDirs = inputDirs ++ linuxPiDirs;
   writableIndices = lib.range 0 (lib.length rawWritableDirs - 1);
+
+  # inputDirs configured for more than one VM: their virtiofsd units run with
+  # --allow-shared-target, so a peer's running daemon on the exact same
+  # directory is not refused.
+  sharedInputDirs = lib.unique (lib.filter (d: lib.length (lib.filter (x: x == d) inputDirs) > 1) inputDirs);
 
   trustedPiDirs = lib.unique (map (vm: vm.piDir) windowsVmList);
 
@@ -71,7 +78,9 @@
   # Share-isolation guard arguments for `mode` and `targets`: writable targets
   # are checked against every read-only share directory, read-only targets
   # against every guest-writable directory; writable targets also against
-  # every other configured guest-writable directory (--writable-peers).
+  # every other configured guest-writable directory (--writable-peers). A
+  # single writable target that is a shared inputDir also gets
+  # --allow-shared-target (a Linux piDir never equals an inputDir).
   guardArgs = mode: targets: let
     against =
       if mode == "writable"
@@ -101,7 +110,8 @@
     ++ ["--against"]
     ++ against
     ++ lib.optionals (mode == "writable" && peers != []) (["--writable-peers"] ++ peers)
-    ++ lib.optionals (readonlyPeers != []) (["--readonly-peers"] ++ readonlyPeers);
+    ++ lib.optionals (readonlyPeers != []) (["--readonly-peers"] ++ readonlyPeers)
+    ++ lib.optional (mode == "writable" && lib.length targets == 1 && lib.elem (lib.head targets) sharedInputDirs) "--allow-shared-target";
 
   # `virtiofsd` for one Linux VM's microvm.nix virtiofsd units
   # (`microvm.virtiofsd.package`). microvm.nix runs it with the configured
@@ -212,7 +222,8 @@ in {
       description = ''
         Host directories any guest can write to (every `inputDir` and every
         Linux `piDir`). They must be pairwise disjoint (no symlink
-        components, no overlap), and a Windows `piDir` must stay disjoint
+        components, no overlap), except that VMs may share the exact same
+        `inputDir` (never nested); a Windows `piDir` must stay disjoint
         from all of them.
       '';
     };
@@ -428,8 +439,9 @@ in {
 
     assertions =
       # Only with a Windows VM (a trusted piDir): every VM has its own piDir,
-      # guest-writable directories are pairwise disjoint, so no guest can
-      # write into (or redirect the path of) another guest's export, and no
+      # guest-writable directories are pairwise disjoint (VMs may share the
+      # exact same inputDir, never nested), so no guest can write into (or
+      # redirect the path of) another guest's export, and no
       # read-only export (a Windows piDir trusted as a Git repository,
       # gcloudDir, host keys) can be written into or have a parent replaced
       # by any guest.
@@ -446,7 +458,9 @@ in {
               a = lib.elemAt rawWritableDirs i;
               b = lib.elemAt rawWritableDirs j;
             in {
-              assertion = !(pathsOverlap a b);
+              assertion =
+                !(pathsOverlap a b)
+                || (i < lib.length inputDirs && j < lib.length inputDirs && a == b);
               message = "sandboxvm: guest-writable directories ${a} and ${b} must not overlap.";
             }) (lib.range (i + 1) (lib.length rawWritableDirs - 1))
         )
