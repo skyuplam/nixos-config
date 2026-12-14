@@ -7,7 +7,7 @@ deployed remotely from the MacBook (`macbook-pro-m2`).
 | Piece | Where |
 |---|---|
 | Mac Mini config, nix-darwin | `machines/tlamini.nix`, `darwinConfigurations.tlamini` |
-| MacBook config | `machines/tlamini-host.nix`: pinned host key, `tlamini-ssh`, `tlamini-deploy`, `tlamini-agent` SSH alias |
+| MacBook config | `machines/tlamini-host.nix`: pinned host key, `tlamini-ssh`, `tlamini-deploy`, `tlamini-reset-agent`, `tlamini-agent` SSH alias |
 | Settings | `nix-secrets` → `tlamini` |
 
 ## Architecture
@@ -128,15 +128,54 @@ ssh -o PubkeyAuthentication=no -o HostKeyAlias=tlamini terrencelam@tlamini
 As `terrencelam`: `sudo sshd -T | grep -Ei 'passwordauth|kbdinteractive|authenticationmethods|allowusers|allowtcp'`
 should show the values from `050-tlamini.conf`.
 
+## 6. Resetting `agent`
+
+```sh
+tlamini-reset-agent              # asks you to type reset-agent
+tlamini-reset-agent --yes        # no prompt
+tlamini-reset-agent --yes <host> # override the host
+```
+
+It runs `tlamini-wipe-agent` as root on the Mac Mini over the admin key. The
+wipe refuses to run if `agent` is an administrator, has an unexpected UID or
+home, or if `/Users/agent` is a symlink. It then:
+
+1. Boots out the user's LaunchAgents and kills all `agent` processes. It
+   aborts if any survive.
+2. Removes the crontab and `agent`-owned top-level entries in `/private/tmp`.
+3. Deletes `/Users/agent` and recreates it empty with mode `0700`.
+4. Re-runs the activation, which sets a new random password.
+
+Afterwards, revoke any task-scoped tokens from the old session and enter the
+`pi` credentials again. Run `tlamini-deploy` first if the helper is missing.
+
+## Credential hygiene
+
+- Give `pi` a dedicated LLM API key with a hard spend cap. Keep it under
+  `~agent/.pi/agent/` with mode `0600`.
+- Keep GitHub push credentials off `tlamini`. Push and fetch branches through
+  `tlamini-agent` from the MacBook, and push upstream from the MacBook. If
+  `gh` is unavoidable, use a short-lived fine-grained token limited to the
+  named repositories.
+- Do not copy your personal `~/.config/gcloud`. When the agent needs Google
+  Cloud, use a dedicated sandbox project and a least-privilege service account.
+- Deploy Nix changes only from the MacBook with `tlamini-deploy`, after
+  reviewing the diff.
+
 ## Known gaps and boundaries
 
 - **Not disposable:** unlike the Tart or microVM sandboxes, this is the real
   host. `agent` is non-admin, but everything it writes persists under
   `/Users/agent`, including pi's credentials. Rebuild or wipe the account
   deliberately if it is compromised.
-- **Network:** `agent` has outbound network access (LAN and Internet) unless
-  you filter it, for example with the macOS firewall. Keep nothing sensitive
-  reachable from this machine's LAN.
+- **Network:** `agent` has outbound Internet access. The macOS Application
+  Layer Firewall only filters inbound connections, so it cannot block outbound
+  LAN or IPv6 traffic. Enforce that on the router: put `tlamini` on a dedicated
+  isolated port or VLAN that blocks RFC 1918 ranges, router management, and
+  IPv6. Turn Wi-Fi off on `tlamini` so traffic cannot bypass that port.
+- **Containment level:** upstream network isolation, `tlamini-reset-agent`, and
+  a non-admin `agent` contain trusted, supervised work. This is not a kernel or
+  VM sandbox, so do not run untrusted code here.
 - **Shared host:** `agent` can read world-readable files on the Mac Mini and
   talk to local services. Do not use it for anything else.
 - **Admin key:** `terrencelam` is reachable over SSH with a separate key that

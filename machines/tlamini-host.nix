@@ -3,6 +3,8 @@
 #   * tlamini's SSH host key pinned under the alias "tlamini".
 #   * tlamini-deploy: copy a built darwinConfigurations.tlamini system to the
 #     Mac Mini and activate it.
+#   * tlamini-reset-agent: wipe the agent account's home, processes and
+#     persistence on the Mac Mini (runs tlamini-wipe-agent there).
 #   * tlamini-ssh: connect to the Mac Mini with that pin.
 #   * tlamini-agent: SSH host alias (agent@tlamini, dedicated key, no
 #     forwarding) for Git push/fetch and rsync.
@@ -70,6 +72,58 @@
       '';
     };
 
+  # Full wipe of the agent account via tlamini-wipe-agent on the Mac Mini.
+  tlaminiResetAgent = assert validDefaultHost;
+    pkgs.writeShellApplication {
+      name = "tlamini-reset-agent";
+      runtimeInputs = [pkgs.openssh];
+      text = ''
+        usage() {
+          echo "usage: tlamini-reset-agent [--yes] [host]" >&2
+        }
+        yes=0
+        if [ $# -ge 1 ] && [ "$1" = "--yes" ]; then
+          yes=1
+          shift
+        fi
+        if [ $# -gt 1 ] || { [ $# -eq 1 ] && [[ $1 == --* ]]; }; then
+          usage
+          exit 2
+        fi
+        host=''${1:-${defaultHost}}
+        [[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || { echo "invalid host" >&2; exit 2; }
+
+        if [ "$yes" -ne 1 ]; then
+          if [ ! -t 0 ]; then
+            echo "error: stdin is not a terminal; pass --yes to skip the confirmation" >&2
+            exit 2
+          fi
+          echo "This wipes /Users/agent on $host and kills all agent processes." >&2
+          printf "Type 'reset-agent' to continue: " >&2
+          answer=""
+          IFS= read -r answer || true
+          [ "$answer" = "reset-agent" ] || { echo "aborted" >&2; exit 1; }
+        fi
+
+        ssh_opts=(
+          -o HostKeyAlias=tlamini
+          -o StrictHostKeyChecking=yes
+          -o UserKnownHostsFile=/dev/null
+          -o UpdateHostKeys=no
+          -o CheckHostIP=no
+          -o ForwardAgent=no
+          -o ClearAllForwardings=yes
+        )
+        identity="$HOME/.ssh/tlamini_${adminUser}_ed25519"
+        if [ -f "$identity" ]; then
+          ssh_opts+=(-i "$identity" -o IdentitiesOnly=yes)
+        fi
+
+        ssh -t "''${ssh_opts[@]}" -- "${adminUser}@$host" \
+          "/bin/sh -eu -c 'if [ ! -x /run/current-system/sw/bin/tlamini-wipe-agent ]; then echo \"tlamini-wipe-agent missing; deploy tlamini first with tlamini-deploy\" >&2; exit 1; fi; exec sudo /run/current-system/sw/bin/tlamini-wipe-agent'"
+      '';
+    };
+
   tlaminiSsh = assert validDefaultHost;
     pkgs.writeShellApplication {
       name = "tlamini-ssh";
@@ -114,6 +168,7 @@
 in {
   environment.systemPackages = [
     tlaminiDeploy
+    tlaminiResetAgent
     tlaminiSsh
   ];
 

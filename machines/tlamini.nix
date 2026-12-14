@@ -33,6 +33,104 @@
     name = "git-config";
     path = ../users/terrencelam/config/git;
   };
+
+  # Root-only: full wipe of the agent's home, processes and persistence. Run
+  # it from the MacBook with tlamini-reset-agent (machines/tlamini-host.nix).
+  # Every check fails closed, and nothing is removed while an agent process is
+  # still alive.
+  tlaminiWipeAgent = pkgs.writeShellApplication {
+    name = "tlamini-wipe-agent";
+    runtimeInputs = [pkgs.coreutils];
+    text = ''
+      if [ $# -ne 0 ]; then
+        echo "usage: tlamini-wipe-agent (no arguments; run as root)" >&2
+        exit 2
+      fi
+      euid=$(/usr/bin/id -u) || { echo "error: cannot determine current uid" >&2; exit 1; }
+      [ "$euid" = "0" ] || { echo "error: must run as root" >&2; exit 1; }
+      if /usr/sbin/dseditgroup -o checkmember -m agent admin >/dev/null 2>&1; then
+        echo "error: user 'agent' must not be in the admin group" >&2
+        exit 1
+      fi
+
+      uid=$(/usr/bin/id -u agent 2>/dev/null) || { echo "error: user 'agent' not found" >&2; exit 1; }
+      [[ $uid =~ ^[0-9]+$ ]] && [ "$uid" -ge 501 ] && [ "$uid" -eq ${toString agentUid} ] \
+        || { echo "error: unexpected uid for 'agent'" >&2; exit 1; }
+
+      home_record=$(/usr/bin/dscl . -read /Users/agent NFSHomeDirectory 2>/dev/null) \
+        || { echo "error: cannot read home directory of 'agent'" >&2; exit 1; }
+      [ "$home_record" = "NFSHomeDirectory: /Users/agent" ] \
+        || { echo "error: home directory of 'agent' is not /Users/agent" >&2; exit 1; }
+
+      # Validate /Users and /Users/agent. Called before anything destructive and
+      # again right before the final rm, to narrow the TOCTOU window.
+      check_agent_paths() {
+        if [ -L /Users ] || [ ! -d /Users ]; then
+          echo "error: /Users is not a plain directory" >&2
+          exit 1
+        fi
+        users_real=$(realpath /Users) \
+          || { echo "error: cannot resolve /Users" >&2; exit 1; }
+        [ "$users_real" = /Users ] \
+          || { echo "error: /Users does not resolve to itself" >&2; exit 1; }
+        users_owner=$(/usr/bin/stat -f '%u' /Users) \
+          || { echo "error: cannot stat /Users" >&2; exit 1; }
+        [ "$users_owner" = "0" ] \
+          || { echo "error: /Users is not owned by root" >&2; exit 1; }
+        if [ -e /Users/agent ] || [ -L /Users/agent ]; then
+          if [ -L /Users/agent ] || [ ! -d /Users/agent ]; then
+            echo "error: /Users/agent is not a plain directory" >&2
+            exit 1
+          fi
+          if [ "$(realpath /Users/agent)" != /Users/agent ]; then
+            echo "error: /Users/agent does not resolve to itself" >&2
+            exit 1
+          fi
+          owner=$(/usr/bin/stat -f '%u' /Users/agent) \
+            || { echo "error: cannot stat /Users/agent" >&2; exit 1; }
+          [ "$owner" = "$uid" ] || [ "$owner" = "0" ] \
+            || { echo "error: /Users/agent has an unexpected owner" >&2; exit 1; }
+        fi
+      }
+
+      check_agent_paths
+
+      # Check the activation script before anything destructive happens.
+      [ -x /run/current-system/activate ] \
+        || { echo "error: /run/current-system/activate missing" >&2; exit 1; }
+
+      # Stop persistence and processes. Fail closed if any survive.
+      /bin/launchctl bootout "user/$uid" 2>/dev/null || true
+      /usr/bin/pkill -9 -u "$uid" 2>/dev/null || true
+      sleep 1
+      /usr/bin/pkill -9 -u "$uid" 2>/dev/null || true
+      pgrep_rc=0
+      /usr/bin/pgrep -u "$uid" >/dev/null 2>&1 || pgrep_rc=$?
+      if [ "$pgrep_rc" -eq 0 ]; then
+        echo "error: processes of 'agent' are still running; not wiping" >&2
+        exit 1
+      fi
+      if [ "$pgrep_rc" -ne 1 ]; then
+        echo "error: cannot determine whether processes of 'agent' are running" >&2
+        exit 1
+      fi
+      /usr/bin/crontab -r -u agent 2>/dev/null || true
+      /usr/bin/find /private/tmp -mindepth 1 -maxdepth 1 -user "$uid" -exec /bin/rm -rf -- {} +
+
+      if [ -e /Users/agent ] || [ -L /Users/agent ]; then
+        check_agent_paths
+        /bin/rm -rf -- /Users/agent
+      fi
+      install -d -m 0700 -o "$uid" -g 20 /Users/agent
+
+      # Rotate the unused random password and re-check the invariants.
+      /run/current-system/activate
+
+      echo "agent reset: /Users/agent wiped, processes, LaunchAgents and crontab removed."
+      echo "Revoke any task-scoped tokens issued during the previous session,"
+      echo "then re-configure ~agent/.pi if needed."
+    '';
+  };
 in {
   nixpkgs = {
     hostPlatform = "aarch64-darwin";
@@ -184,6 +282,13 @@ in {
         echo "warning: could not disable IPv6 on network service: $svc" >&2
       fi
     done
+
+    # Home directories stay private, so agent and admin cannot read each other.
+    for home_dir in /Users/agent /Users/terrencelam; do
+      if [ -d "$home_dir" ] && [ ! -L "$home_dir" ]; then
+        /bin/chmod 0700 "$home_dir"
+      fi
+    done
   '';
 
   programs = {
@@ -225,6 +330,7 @@ in {
       pi
       ripgrep
       smartmontools
+      tlaminiWipeAgent
       yarn
       zoxide
     ];
