@@ -362,6 +362,8 @@ in {
     variables = {
       PI_TELEMETRY = "0";
       PI_SKIP_VERSION_CHECK = "1";
+      # Rex sessions have no SSH_CONNECTION; force OSC 52 so pi /copy reaches the client.
+      PI_CLIPBOARD_OSC52 = "1";
       # Nixpkgs Git on Darwin defaults to its store-local gitconfig.
       GIT_CONFIG_SYSTEM = "/etc/gitconfig";
       EDITOR = lib.getExe pkgs.neovim;
