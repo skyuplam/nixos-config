@@ -21,8 +21,8 @@ deployed remotely from the MacBook (`macbook-pro-m2`).
   Home Manager, sops-nix, Homebrew casks or yabai on the runner.
 - Determinate Nix owns the daemon (`nix.enable = false`). Tools mirror
   `machines/sandboxvm/nixos-guest.nix` (pi, node 22, git, rg, fd, gh, gcloud,
-  fish, neovim, …) plus `smartmontools`. Power policy: never sleep, auto
-  restart after power loss, wake on network.
+  fish, neovim, …) plus `rex` and `smartmontools`. Power policy: never
+  sleep, auto restart after power loss, wake on network.
 
 ## 1. One-time bootstrap on tlamini
 
@@ -111,6 +111,30 @@ rsync -a --exclude='.git/' -e ssh ./dir/ tlamini-agent:/Users/agent/dir/
 The alias lives in `/etc/ssh/ssh_config.d/`; a `Host` block in `~/.ssh/config`
 takes precedence over it. Verify with `ssh -G tlamini-agent`: `forwardagent`
 must be `no`.
+
+### Rex server
+
+`rex` runs as `agent` and listens only on a local `0600` Unix socket. There is
+no LaunchDaemon and no new network port. The `tlamini-agent` alias starts the
+server on demand over SSH. From the MacBook, list sessions and register the
+host:
+
+```sh
+rex -S ssh://tlamini-agent ls
+rex hosts add tlamini ssh://tlamini-agent
+```
+
+Activation installs a root-owned Device Policy at
+`/Library/Application Support/rex/device-policy.jsonc`. It disables remote
+access and browser origins, and `agent` cannot change it. Check that the
+server loaded it:
+
+```sh
+tlamini-ssh agent -- rex server device-policy
+```
+
+Do not run `rex forward ssh-agent` against `tlamini`. It forwards your SSH
+agent outside sshd and bypasses `AllowAgentForwarding no`.
 
 If FileVault is on, the Mac Mini waits at the login screen after a reboot.
 Reboot it remotely with `sudo fdesetup authrestart` as `terrencelam`, which

@@ -131,11 +131,22 @@
       echo "then re-configure ~agent/.pi if needed."
     '';
   };
+
+  # Rex Device Policy: local access only, no remote or browser clients.
+  rexDevicePolicy = pkgs.writeText "rex-device-policy.jsonc" (builtins.toJSON {
+    version = 1;
+    managed_by = "tlamini";
+    allow_remote_access = false;
+    websocket_origins = [];
+  });
 in {
   nixpkgs = {
     hostPlatform = "aarch64-darwin";
     overlays = [
-      (_final: prev: {pi = inputs.pi-agent.packages.${prev.stdenv.hostPlatform.system}.default;})
+      (_final: prev: {
+        pi = inputs.pi-agent.packages.${prev.stdenv.hostPlatform.system}.default;
+        rex = inputs.rex.packages.${prev.stdenv.hostPlatform.system}.rex;
+      })
     ];
   };
 
@@ -222,6 +233,9 @@ in {
         process = git-lfs filter-process
     '';
 
+    # Rex client SSH settings; the server auto-starts over SSH.
+    "ssh/ssh_config.d/50-rex.conf".source = "${pkgs.rex}/share/rex/ssh_config.d/50-rex.conf";
+
     # sshd uses the first value it reads and includes sshd_config.d/* in
     # lexical order, so this file must sort before macOS's 100-macos.conf
     # and nix-darwin's 100-/101- files to take precedence.
@@ -267,6 +281,15 @@ in {
     # briefly visible in the process list to root/admin only.)
     /usr/bin/dscl . -passwd /Users/agent "$(/usr/bin/openssl rand -base64 33)"
 
+    # Rex reads a root-owned Device Policy that only the admin can change.
+    # Fail closed on a symlinked directory; install a real file, not a link.
+    if [ -L "/Library/Application Support/rex" ]; then
+      echo "error: /Library/Application Support/rex must not be a symlink" >&2
+      exit 1
+    fi
+    /usr/bin/install -d -m 0755 -o root -g wheel "/Library/Application Support/rex"
+    /usr/bin/install -m 0644 -o root -g wheel ${rexDevicePolicy} "/Library/Application Support/rex/device-policy.jsonc"
+
     # Headless Mac Mini: never sleep (would drop SSH sessions), power back on
     # after a power failure, and wake for network access. pmset works over
     # SSH; nix-darwin's power.sleep uses systemsetup, which needs Full Disk
@@ -308,7 +331,7 @@ in {
 
   environment = {
     shells = [pkgs.fish];
-    pathsToLink = ["/share/fish"];
+    pathsToLink = ["/share/fish" "/share/terminfo"];
 
     systemPackages = with pkgs; [
       cacert
@@ -328,6 +351,7 @@ in {
       neovim
       nodejs
       pi
+      rex
       ripgrep
       smartmontools
       tlaminiWipeAgent
@@ -340,6 +364,8 @@ in {
       PI_SKIP_VERSION_CHECK = "1";
       # Nixpkgs Git on Darwin defaults to its store-local gitconfig.
       GIT_CONFIG_SYSTEM = "/etc/gitconfig";
+      # Trailing colon: ncurses then falls back to the default terminfo paths.
+      TERMINFO_DIRS = "/run/current-system/sw/share/terminfo:";
       EDITOR = lib.getExe pkgs.neovim;
       VISUAL = lib.getExe pkgs.neovim;
     };
