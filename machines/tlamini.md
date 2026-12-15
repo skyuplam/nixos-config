@@ -7,7 +7,7 @@ deployed remotely from the MacBook (`macbook-pro-m2`).
 | Piece | Where |
 |---|---|
 | Mac Mini config, nix-darwin | `machines/tlamini.nix`, `darwinConfigurations.tlamini` |
-| MacBook config | `machines/tlamini-host.nix`: pinned host key, `tlamini-ssh`, `tlamini-deploy`, `tlamini-reset-agent`, `tlamini-agent` SSH alias |
+| MacBook config | `machines/tlamini-host.nix`: pinned host key, `tlamini-ssh`, `tlamini-deploy`, `tlamini-reset-agent`, `tlamini-agent` and `tlamini-rex` SSH aliases |
 | Settings | `nix-secrets` → `tlamini` |
 
 ## Architecture
@@ -115,22 +115,33 @@ must be `no`.
 ### Rex server
 
 `rex` runs as `agent` and listens only on a local `0600` Unix socket. There is
-no LaunchDaemon and no new network port. The `tlamini-agent` alias starts the
+no LaunchDaemon and no new network port. The `tlamini-rex` alias starts the
 server on demand over SSH. From the MacBook, list sessions and register the
 host:
 
 ```sh
-rex -S ssh://tlamini-agent ls
-rex hosts add tlamini ssh://tlamini-agent
+rex -S ssh://tlamini-rex ls
+rex hosts add tlamini ssh://tlamini-rex
 ```
+
+In Rex for Mac, add a Remote Host with the URL `ssh://tlamini-rex`.
+
+Use `tlamini-rex` instead of `tlamini-agent` for Rex. Rex first tries an
+`ssh -L` Unix socket forward. `tlamini-agent` sets `ClearAllForwardings yes`,
+so SSH drops the `-L` option, the connection stays open, and Rex hangs.
+`tlamini-rex` omits that option. `sshd` on `tlamini` refuses the forward
+(`AllowStreamLocalForwarding no`) and Rex falls back to `dial-stdio`. Both
+aliases use the same key, host-key pin, and `ForwardAgent no`.
 
 Activation installs a root-owned Device Policy at
 `/Library/Application Support/rex/device-policy.jsonc`. It disables remote
-access and browser origins, and `agent` cannot change it. Check that the
-server loaded it:
+access and browser origins, and `agent` cannot change it. Rex `1.0.1` does not
+read it yet and has no `rex server device-policy` subcommand. The file is in
+place for a later Rex release. Until then, check that the server listens only
+on the local socket:
 
 ```sh
-tlamini-ssh agent -- rex server device-policy
+tlamini-ssh agent -- rex server status
 ```
 
 Do not run `rex forward ssh-agent` against `tlamini`. It forwards your SSH

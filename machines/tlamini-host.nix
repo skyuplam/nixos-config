@@ -8,6 +8,7 @@
 #   * tlamini-ssh: connect to the Mac Mini with that pin.
 #   * tlamini-agent: SSH host alias (agent@tlamini, dedicated key, no
 #     forwarding) for Git push/fetch and rsync.
+#   * tlamini-rex: same as tlamini-agent but lets Rex's -L probe reach sshd.
 #
 # Settings come from nix-secrets (`tlamini`); everything defaults cleanly so
 # this module evaluates before that attribute exists. See machines/tlamini.md.
@@ -193,6 +194,23 @@ in {
         CheckHostIP no
         ForwardAgent no
         ClearAllForwardings yes
+
+      # Rex probes with `ssh -L`. ClearAllForwardings would strip the -L
+      # client side and Rex would hang instead of getting sshd's
+      # AllowStreamLocalForwarding refusal and falling back to dial-stdio.
+      Host tlamini-rex
+        HostName ${defaultHost}
+        User agent
+        IdentityFile ~/.ssh/tlamini_agent_ed25519
+        IdentitiesOnly yes
+        HostKeyAlias tlamini
+        StrictHostKeyChecking yes
+        UserKnownHostsFile /dev/null
+        UpdateHostKeys no
+        CheckHostIP no
+        ForwardAgent no
+        ForwardX11 no
+        Tunnel no
     '';
   };
 }
