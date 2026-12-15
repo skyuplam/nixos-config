@@ -590,6 +590,78 @@ If the swap was interrupted between the two renames, run
 `mv -- /w/.pi.old /w/.pi` to restore the original, or
 `mv -- /w/.pi.new /w/.pi` to complete the swap.
 
+### Git config on W:
+
+`pi-agent` keeps its global Git config on `W:` so it survives `golden.raw`
+resets. Copy only the three tracked files from `users/terrencelam/config/git/`.
+Do not copy `~/.config/git`: it can hold an untracked `user.gitconfig` and
+credentials. GPG signing keys and Git credentials stay on the host.
+
+Create the directory as `pi-agent`. New directories under `W:\` inherit its private ACL.
+
+```fish
+ssh pi-agent@win-agent 'mkdir -p /w/.config/git'
+```
+
+Copy the files from the host.
+
+```fish
+scp users/terrencelam/config/git/{config,ignore,tokyonight_storm.gitconfig} \
+  'pi-agent@win-agent:W:/.config/git/'
+```
+
+In Git Bash as `pi-agent`, write `W:\.config\git\windows.gitconfig`. It includes
+the copied `config` and overrides the settings that do not work in the guest.
+
+```sh
+cat > /w/.config/git/windows.gitconfig <<'EOF'
+[include]
+  path = ./config
+
+[commit]
+  gpgSign = false
+
+[tag]
+  gpgSign = false
+
+[core]
+  excludesFile = W:/.config/git/ignore
+  pager = less -FRX
+
+[interactive]
+  diffFilter =
+EOF
+```
+
+`core.excludesFile` uses an absolute path with forward slashes. Git resolves a
+relative `core.excludesFile` against the working directory, not the config
+file, and backslashes act as escapes in a Git config file.
+
+Interactive Git Bash shells of `pi-agent` export
+`GIT_CONFIG_GLOBAL='W:\.config\git\windows.gitconfig'` through
+`/etc/profile.d/99-sandboxvm.sh`, and child processes such as `pi` inherit it.
+`provision.ps1` installs this hook, so the export works only on a `golden.raw`
+built with it. The hook exports nothing when `GIT_CONFIG_GLOBAL` is already set,
+when the account is not `pi-agent`, or when `windows.gitconfig` or any parent
+directory is missing or a symlink.
+
+Non-interactive SSH commands, and shells on a `golden.raw` built without the
+hook, do not run the hook. Export the variable yourself:
+
+```fish
+ssh pi-agent@win-agent \
+  "GIT_CONFIG_GLOBAL='W:\\.config\\git\\windows.gitconfig' git config --global --list"
+```
+
+Security boundaries:
+
+- `provision.ps1` does not set `GIT_CONFIG_GLOBAL` at `Machine` scope. `SYSTEM`
+  and `Administrator` must never read files on `W:\` that the guest can write.
+- `provision.ps1` still refuses system-level Git `include` and `includeIf`
+  directives.
+- `pi-agent` can write `W:\.config\git`, so the agent can edit its own global
+  Git config during a session.
+
 ### Mutagen sync
 
 To sync a host repo two-way into `W:` over the existing pinned SSH channel

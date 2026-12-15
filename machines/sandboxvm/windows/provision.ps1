@@ -194,7 +194,10 @@ if ($LASTEXITCODE -ne 0) { throw 'fsreg.bat failed' }
 [Environment]::SetEnvironmentVariable('YARN_CACHE_FOLDER', 'W:\.yarn-cache', 'Machine')
 
 # Interactive Git Bash hook: initialize rustup for the W: CARGO_HOME/RUSTUP_HOME
-# layout and reset stuck ConPTY mouse tracking after TUI exits. Pi config is not
+# layout, export GIT_CONFIG_GLOBAL=W:\.config\git\windows.gitconfig for the agent
+# account only (never at Machine scope, so SYSTEM and Administrators do not read
+# guest-writable files on W:), and reset stuck ConPTY mouse tracking after TUI
+# exits. Pi config is not
 # synced here; update the W:\.pi clone from the P: bare repo with the safe
 # fetch + `merge --ff-only --no-overwrite-ignore` workflow in README.md.
 $gitEtc = Join-Path $env:ProgramFiles 'Git\etc'
@@ -220,6 +223,22 @@ case $- in
       rustup set auto-self-update disable >/dev/null 2>&1 || true
     }
     sandboxvm_init_rustup
+    # Use the persistent W: Git config, but only for the agent account and only
+    # when every path component is a real directory or file (no symlinks).
+    # A caller-supplied GIT_CONFIG_GLOBAL wins.
+    sandboxvm_init_git_config() {
+      local current_user
+      [ -n "${GIT_CONFIG_GLOBAL:-}" ] && return 0
+      current_user=$(id -un 2>/dev/null) || return 0
+      current_user=$(printf '%s' "$current_user" | tr '[:upper:]' '[:lower:]') || return 0
+      [ "$current_user" = '__AGENT_USER__' ] || return 0
+      [ -d /w ] && [ ! -L /w ] || return 0
+      [ -d /w/.config ] && [ ! -L /w/.config ] || return 0
+      [ -d /w/.config/git ] && [ ! -L /w/.config/git ] || return 0
+      [ -f /w/.config/git/windows.gitconfig ] && [ ! -L /w/.config/git/windows.gitconfig ] || return 0
+      export GIT_CONFIG_GLOBAL='W:\.config\git\windows.gitconfig'
+    }
+    sandboxvm_init_git_config
     # Turn off SGR mouse tracking if a TUI exited uncleanly over ConPTY.
     _sandboxvm_reset_tty() {
       printf '\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1004l\033[?2004l'
@@ -232,7 +251,7 @@ case $- in
 esac
 '@
 # Git Bash needs LF line endings; write without a BOM.
-[System.IO.File]::WriteAllText($sandboxShellHook, ($sandboxShellHookContent -replace "`r`n", "`n"), [System.Text.Encoding]::ASCII)
+[System.IO.File]::WriteAllText($sandboxShellHook, ($sandboxShellHookContent -replace "`r`n", "`n" -replace '__AGENT_USER__', $AgentUser), [System.Text.Encoding]::ASCII)
 $gitBashrc = Join-Path $gitEtc 'bash.bashrc'
 $hookSourceLine = '[ -r /etc/profile.d/99-sandboxvm.sh ] && . /etc/profile.d/99-sandboxvm.sh'
 if (Test-Path -LiteralPath $gitBashrc -PathType Leaf) {

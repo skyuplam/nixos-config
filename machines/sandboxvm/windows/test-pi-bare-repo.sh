@@ -27,6 +27,21 @@ test_provision_invariants() (
   grep -Ei '^[[:space:]]*[^#[:space:]][^#]*(--system[^#]*core\.autocrlf|core\.autocrlf[^#]*--system)' "$provision" > "$tmp/autocrlf-hits" || status=$?
   [[ $status == 1 ]] || fail 'found a system core.autocrlf command or could not scan provisioning'
 
+  # Match one call, not the scope of a later environment variable. Accept
+  # multiline arguments, both PowerShell quote styles and enum notation.
+  awk '
+    /^[[:space:]]*#/ { next }
+    { code = code " " tolower($0) }
+    END {
+      q = "[\047\042]"
+      call = "\\[(system\\.)?environment\\] *:: *setenvironmentvariable *\\( *"
+      value = "([^()]|\\([^()]*\\))*"
+      scope = "(" q "machine" q "|\\[(system\\.)?environmentvariabletarget\\] *:: *machine)"
+      gsub(/[[:space:]]+/, " ", code)
+      exit (code ~ call q "git_config_global" q " *," value ", *" scope " *\\)")
+    }
+  ' "$provision" || fail 'provisioning must not set GIT_CONFIG_GLOBAL at Machine scope'
+
   awk '
     /^[[:space:]]*Set-Content[[:space:]]+-LiteralPath[[:space:]]+\$bootScript .* -Value[[:space:]]+@"\r?$/ { starts++; body = 1; next }
     body && /^"@\r?$/ { ends++; body = 0; next }
@@ -237,29 +252,47 @@ PS
 )
 
 test_shell_hook() (
-  local tmp=$T/shell-hook hook=$T/shell-hook/99-sandboxvm.sh
-  mkdir -- "$tmp"
+  local tmp=$T/shell-hook template=$T/shell-hook/template.sh hook=$T/shell-hook/99-sandboxvm.sh
+  local expected_git_config='W:\.config\git\windows.gitconfig' failed=0 status=0
+  mkdir -p -- "$tmp/home" "$tmp/bin"
   awk '
     /^\$sandboxShellHookContent = @\047\r?$/ { starts++; body = 1; next }
     body && /^\047@\r?$/ { ends++; body = 0; next }
     body { sub(/\r$/, ""); print }
     END { if (starts != 1 || ends != 1 || body) exit 1 }
-  ' "$provision" > "$hook" || fail 'cannot extract the Git Bash profile hook'
-  bash -n "$hook"
-  mkdir -- "$tmp/home"
-  clean_bash() { env -i "PATH=$PATH" "HOME=$tmp/home" LC_ALL=C GIT_OPTIONAL_LOCKS=0 bash --noprofile --norc "$@"; }
-  clean_bash -c '
+  ' "$provision" > "$template" || fail 'cannot extract the Git Bash profile hook'
+  # Exercise the actual template with its mount path relocated to each
+  # fixture cwd. Do not rewrite the Windows value asserted below.
+  render_hook() {
+    sed -E -e "s/__AGENT_USER__/$1/g" \
+      -e "s@(^|[[:space:]\"='(])/w([^[:alnum:]_.-]|$)@\1./w\2@g" "$template" > "$hook"
+    bash -n "$hook"
+  }
+  render_hook pi-agent
+  cat > "$tmp/bin/id" <<'SH'
+#!/usr/bin/env bash
+[[ $# == 1 && $1 == -un ]] || exit 98
+printf '%s\n' "$TEST_ID_USER"
+exit "$TEST_ID_STATUS"
+SH
+  chmod u+x -- "$tmp/bin/id"
+  clean_bash() { env -i "PATH=$tmp/bin:$PATH" "HOME=$tmp/home" LC_ALL=C GIT_OPTIONAL_LOCKS=0 "$@"; }
+
+  mkdir -p -- "$tmp/regular/w/.config/git"
+  printf '[core]\n' > "$tmp/regular/w/.config/git/windows.gitconfig"
+  cd -- "$tmp/regular"
+  clean_bash TEST_ID_USER=pi-agent TEST_ID_STATUS=0 bash --noprofile --norc -c '
     source "$1" || exit 10
-    for name in "$2" sandboxvm_init_rustup _sandboxvm_reset_tty; do
+    for name in "$2" sandboxvm_init_rustup _sandboxvm_reset_tty sandboxvm_init_git_config; do
       if declare -F "$name" > /dev/null; then exit 11; fi
     done
-    [[ -z ${PROMPT_COMMAND[*]-} ]] || exit 12
+    [[ -z ${PROMPT_COMMAND[*]-} && ! -v GIT_CONFIG_GLOBAL ]] || exit 12
   ' bash "$hook" "$legacy_fn" > "$tmp/noninteractive.log" 2>&1 || fail 'non-interactive hook state changed'
   [[ ! -s $tmp/noninteractive.log ]] || fail 'non-interactive hook emitted output'
   # -i forces interactive mode even in CI without a TTY. Ignore startup
   # job-control messages; the command checks state through its exit status.
-  clean_bash -ic '
-    source "$1" && source "$1" || exit 10
+  clean_bash TEST_ID_USER=pi-agent TEST_ID_STATUS=0 bash --noprofile --norc -ic '
+    { source "$1" && source "$1"; } > "$3" 2> "$4" || exit 10
     if declare -F "$2" > /dev/null; then exit 11; fi
     declare -F sandboxvm_init_rustup _sandboxvm_reset_tty > /dev/null || exit 12
     count=0
@@ -270,8 +303,108 @@ test_shell_hook() (
       done
     done
     (( count == 1 )) || exit 13
-  ' bash "$hook" "$legacy_fn" > "$tmp/interactive.log" 2>&1 || fail 'interactive hook functions or prompt registration are wrong'
-  pass 'Git Bash hook (syntax, silent non-interactive startup, idempotent interactive startup)'
+    declare -F sandboxvm_init_git_config > /dev/null || exit 14
+    [[ ${GIT_CONFIG_GLOBAL-} == "$5" && $(printenv GIT_CONFIG_GLOBAL) == "$5" ]] || exit 15
+  ' bash "$hook" "$legacy_fn" "$tmp/source.out" "$tmp/source.err" "$expected_git_config" \
+    > "$tmp/interactive.log" 2>&1 || status=$?
+  case $status in
+    0) ;;
+    14) printf '%s\n' 'FAIL: interactive double-sourcing did not define sandboxvm_init_git_config' >&2; failed=1 ;;
+    15) printf '%s\n' 'FAIL: interactive double-sourcing did not retain the exported Git config path' >&2; failed=1 ;;
+    *) fail "interactive hook functions or prompt registration are wrong (exit $status)" ;;
+  esac
+  [[ ! -s $tmp/source.out && ! -s $tmp/source.err ]] || fail 'interactive double-sourcing emitted output'
+
+  check_git_config() (
+    local label=$1 fixture=$2 username=$3 id_status=$4 expected=$5 status=0
+    shift 5
+    cd -- "$fixture" || fail "$label: cannot enter Git config fixture"
+    clean_bash "TEST_ID_USER=$username" "TEST_ID_STATUS=$id_status" "$@" bash --noprofile --norc -ic '
+      source "$1" > "$3" 2> "$4" || exit 10
+      if [[ $2 == unset ]]; then
+        [[ ! -v GIT_CONFIG_GLOBAL ]] || exit 11
+      else
+        [[ ${GIT_CONFIG_GLOBAL-} == "$2" && $(printenv GIT_CONFIG_GLOBAL) == "$2" ]] || exit 12
+      fi
+    ' bash "$hook" "$expected" "$tmp/source.out" "$tmp/source.err" > "$tmp/interactive.log" 2>&1 || status=$?
+    case $status in
+      0) ;;
+      11) fail "$label: GIT_CONFIG_GLOBAL was set but must remain unset" ;;
+      12) fail "$label: GIT_CONFIG_GLOBAL was not exported as $expected" ;;
+      *) fail "$label: interactive hook failed before the Git config assertion (exit $status)" ;;
+    esac
+    if [[ $expected == "$expected_git_config" ]]; then
+      [[ ! -s $tmp/source.out && ! -s $tmp/source.err ]] || fail "$label: interactive hook emitted output"
+    fi
+  )
+  run_git_config_case() { check_git_config "$@" || failed=1; }
+  run_git_config_case 'agent username' "$tmp/regular" pi-agent 0 "$expected_git_config"
+  run_git_config_case 'mixed-case agent username' "$tmp/regular" PI-Agent 0 "$expected_git_config"
+  run_git_config_case 'empty caller value' "$tmp/regular" pi-agent 0 "$expected_git_config" GIT_CONFIG_GLOBAL=
+  run_git_config_case 'caller override' "$tmp/regular" pi-agent 0 /dev/null GIT_CONFIG_GLOBAL=/dev/null
+  run_git_config_case Administrator "$tmp/regular" Administrator 0 unset
+  run_git_config_case SYSTEM "$tmp/regular" SYSTEM 0 unset
+  # Failed identity lookup must not trust an apparent match on stdout.
+  run_git_config_case 'failed id -un' "$tmp/regular" pi-agent 1 unset
+
+  local fixture component label
+  mkdir -p -- "$tmp/missing/w/.config/git" "$tmp/directory/w/.config/git/windows.gitconfig"
+  run_git_config_case 'missing Git config' "$tmp/missing" pi-agent 0 unset
+  run_git_config_case 'Git config is a directory' "$tmp/directory" pi-agent 0 unset
+  for component in w w/.config w/.config/git w/.config/git/windows.gitconfig; do
+    label="symlink at $component"
+    fixture=$tmp/link-${component//\//_}
+    mkdir -p -- "$fixture/w/.config/git"
+    printf '[core]\n' > "$fixture/w/.config/git/windows.gitconfig"
+    # Keep the entire chain readable via the link. A mere -f check still
+    # succeeds, so each case actually exercises that link rejection.
+    mv -- "$fixture/$component" "$fixture/target"
+    ln -s -- "$fixture/target" "$fixture/$component"
+    run_git_config_case "$label" "$fixture" pi-agent 0 unset
+  done
+
+  render_hook custom-agent
+  run_git_config_case 'configured non-default agent' "$tmp/regular" custom-agent 0 "$expected_git_config"
+  run_git_config_case 'default agent not configured' "$tmp/regular" pi-agent 0 unset
+
+  cd -- "$REPO_ROOT"
+  # Verify the provisioning write too: rendering the extracted copy for the
+  # Bash tests would otherwise conceal a missing PowerShell replacement.
+  if ! awk '
+    /^[[:space:]]*#/ { next }
+    /^\$sandboxShellHook[[:space:]]*=[[:space:]]*Join-Path[[:space:]]+\$bashProfileD[[:space:]]+[\047\042]99-sandboxvm\.sh[\047\042][[:space:]]*\r?$/ { target++ }
+    /^\$sandboxShellHookContent = @\047\r?$/ { body = 1; next }
+    body && /^\047@\r?$/ { body = 0; after = 1; next }
+    after && /^\$gitBashrc[[:space:]]*=/ { after = 0 }
+    after { code = code " " $0 }
+    END {
+      gsub(/[[:space:]]+/, " ", code)
+      gsub(/__AGENT_USER__/, "\001", code)
+      code = tolower(code)
+      marker = "[\047\042]\001[\047\042] *, *\\$agentuser"
+      replace = "( +-(i|c)?replace +" marker "| *\\.replace *\\( *" marker " *\\))"
+      template = "\\$sandboxshellhookcontent"
+      normalize = " +-(i|c)?replace +\042`r`n\042 *, *\042`n\042"
+      rendered = "\\(* *" template "(" normalize ")?" replace
+      write = "writealltext *\\( *\\$sandboxshellhook *, *"
+      if (target != 1) exit 1
+      if (code ~ write rendered) exit 0
+      # Also accept replacement in an assignment before writing its result.
+      while (match(code, /\$[a-z_][a-z0-9_]* *= */)) {
+        lhs = substr(code, RSTART, RLENGTH)
+        sub(/ *= *$/, "", lhs)
+        code = substr(code, RSTART + RLENGTH)
+        if (match(code, "^" rendered) &&
+            substr(code, RLENGTH + 1) ~ write "\\(* *\\" lhs "([^a-z0-9_]|$)") exit 0
+      }
+      exit 1
+    }
+  ' "$provision"; then
+    printf '%s\n' 'FAIL: provisioning must replace __AGENT_USER__ with $AgentUser when writing 99-sandboxvm.sh' >&2
+    failed=1
+  fi
+  (( failed == 0 )) || return 1
+  pass 'Git Bash hook (syntax, silent non-interactive startup, idempotent interactive startup, agent-only Git config and symlink refusals)'
 )
 
 test_readme_workflows() (
