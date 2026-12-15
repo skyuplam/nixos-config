@@ -364,8 +364,6 @@ in {
       PI_SKIP_VERSION_CHECK = "1";
       # Nixpkgs Git on Darwin defaults to its store-local gitconfig.
       GIT_CONFIG_SYSTEM = "/etc/gitconfig";
-      # Trailing colon: ncurses then falls back to the default terminfo paths.
-      TERMINFO_DIRS = "/run/current-system/sw/share/terminfo:";
       EDITOR = lib.getExe pkgs.neovim;
       VISUAL = lib.getExe pkgs.neovim;
     };
