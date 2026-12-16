@@ -227,6 +227,10 @@ in {
         gpgSign = false
       [tag]
         gpgSign = false
+      # tlamini has no gnupg or keyring; drop %GK/%G? so log aliases don't spawn gpg.
+      [alias]
+        graph = log --graph --color --pretty=format:"%C(yellow)%H%C(green)%d%C(reset)%n%x20%cd%n%x20%cn%C(blue)%x20(%ce)%C(reset)%n%x20%s%n"
+        l = log --pretty='%C(red)%h %C(green)%cr%C(reset) %s%C(green)%d %C(blue)%aN%C(reset)' --graph -m --simplify-merges --color --date=relative --abbrev-commit
       [core]
         excludesFile = ${sharedGitConfig}/ignore
       [filter "lfs"]
