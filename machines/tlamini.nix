@@ -239,6 +239,27 @@ in {
 
     # Rex client SSH settings; the server auto-starts over SSH.
     "ssh/ssh_config.d/50-rex.conf".source = "${pkgs.rex}/share/rex/ssh_config.d/50-rex.conf";
+    # Read-only (root-owned) Starship config, same settings as the shared
+    # Home Manager config in users/terrencelam/home-manager/common.nix.
+    "starship.toml".text = ''
+      command_timeout = 1000
+
+      [directory]
+      fish_style_pwd_dir_length = 1
+      truncation_length = 2
+
+      [gcloud]
+      disabled = true
+
+      [hostname]
+      style = "bold green"
+
+      [memory_usage]
+      disabled = true
+
+      [username]
+      style_user = "bold blue"
+    '';
 
     # sshd uses the first value it reads and includes sshd_config.d/* in
     # lexical order, so this file must sort before macOS's 100-macos.conf
@@ -329,6 +350,7 @@ in {
       '';
       interactiveShellInit = ''
         ${lib.getExe pkgs.zoxide} init fish | source
+        ${lib.getExe pkgs.starship} init fish | source
       '';
     };
   };
@@ -359,6 +381,7 @@ in {
       ripgrep
       smartmontools
       tlaminiWipeAgent
+      starship
       yarn
       zoxide
     ];
@@ -370,6 +393,7 @@ in {
       PI_CLIPBOARD_OSC52 = "1";
       # Nixpkgs Git on Darwin defaults to its store-local gitconfig.
       GIT_CONFIG_SYSTEM = "/etc/gitconfig";
+      STARSHIP_CONFIG = "/etc/starship.toml";
       EDITOR = lib.getExe pkgs.neovim;
       VISUAL = lib.getExe pkgs.neovim;
     };
