@@ -149,10 +149,12 @@ in {
       fi
     done
 
-    # pi uses its default config dir ~/.pi/agent. Point ~/.pi at the
-    # persistent share (`tart run --dir=pi:...`); without that share the
-    # link dangles and pi state stays out of the VM. Never follow or replace
-    # a real directory the agent may have created there.
+    # PI_CODING_AGENT_DIR points pi straight at ${shareRoot}/pi/agent.
+    # Keep ~/.pi as a symlink to the persistent share
+    # (`tart run --dir=pi:...`) for tools, scripts, and docs that reference
+    # ~/.pi/agent. Without that share both paths are absent and pi state stays
+    # out of the VM. Never follow or replace a real directory the agent may
+    # have created at ~/.pi.
     pi_link=/Users/agent/.pi
     if [ -L "$pi_link" ] || [ ! -e "$pi_link" ]; then
       /bin/ln -sfn "${shareRoot}/pi" "$pi_link"
@@ -238,6 +240,9 @@ in {
     variables = {
       PI_TELEMETRY = "0";
       PI_SKIP_VERSION_CHECK = "1";
+      # Real, symlink-free share path: extensions such as hint-memory refuse
+      # an agent dir reached through the ~/.pi symlink.
+      PI_CODING_AGENT_DIR = "${shareRoot}/pi/agent";
       # Nixpkgs Git on Darwin defaults to its store-local gitconfig.
       GIT_CONFIG_SYSTEM = "/etc/gitconfig";
       EDITOR = lib.getExe pkgs.neovim;

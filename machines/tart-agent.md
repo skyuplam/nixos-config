@@ -102,9 +102,11 @@ tart-agent-ssh tahoe-vanilla            # as agent
 tart-agent-ssh tahoe-vanilla admin      # maintenance
 ```
 
-Inside the VM, `~agent/.pi` is a symlink to `/Volumes/My Shared Files/pi`,
-so pi uses its default config dir `~/.pi/agent` on the share. Without
-`--dir=pi:…` the link dangles and pi cannot save state. Similarly,
+Inside the VM, `PI_CODING_AGENT_DIR` is `/Volumes/My Shared Files/pi/agent`.
+That real path has no symlink, which extensions such as `hint-memory`
+require. `~agent/.pi` stays a symlink to `/Volumes/My Shared Files/pi` for
+tools and scripts that reference `~/.pi/agent`. Without `--dir=pi:…` pi
+cannot save state. Similarly,
 `~agent/.config/gcloud` is a symlink to `/Volumes/My Shared Files/gcloud`;
 mount `~/.config/gcloud` read-only (`:ro`) so the agent cannot modify your
 host gcloud config or credentials (note that the agent can still read any
