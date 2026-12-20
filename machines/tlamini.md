@@ -7,7 +7,7 @@ deployed remotely from the MacBook (`macbook-pro-m2`).
 | Piece | Where |
 |---|---|
 | Mac Mini config, nix-darwin | `machines/tlamini.nix`, `darwinConfigurations.tlamini` |
-| MacBook config | `machines/tlamini-host.nix`: pinned host key, `tlamini-ssh`, `tlamini-deploy`, `tlamini-reset-agent`, `tlamini-agent` and `tlamini-rex` SSH aliases |
+| Client config (MacBook, `tlamws`, `tlamwb`) | `machines/tlamini-host.nix`, imported by `macbook-pro-m2`, `amd-ws` and `amd-wb`: pinned host key, `tlamini-ssh`, `tlamini-deploy`, `tlamini-reset-agent`, `tlamini-agent` and `tlamini-rex` SSH aliases |
 | Settings | `nix-secrets` → `tlamini` |
 
 ## Architecture
@@ -75,10 +75,11 @@ tlamini = {
 ```
 
 `authorizedKey` and `adminAuthorizedKey` must be different `ssh-ed25519` keys.
-`macbook-pro-m2` builds without the `tlamini` attribute; the helpers then
-just lack the pinned host key.
+`macbook-pro-m2`, `tlamws` (`amd-ws`) and `tlamwb` (`amd-wb`) build without
+the `tlamini` attribute; the helpers then just lack the pinned host key.
 
-Then `darwin-rebuild switch --flake .#macbook-pro-m2` on the MacBook.
+Then `darwin-rebuild switch --flake .#macbook-pro-m2` on the MacBook, or
+rebuild `amd-ws` / `amd-wb` (`tlamws` / `tlamwb`) as usual.
 
 ## 3. Deploy from the MacBook
 
@@ -90,6 +91,10 @@ An optional second argument overrides the host. Before the first deploy the
 admin account still accepts its password, so type it when prompted. After
 activation only the admin key works. Re-run whenever `machines/tlamini.nix`
 changes.
+
+On `tlamws` / `tlamwb` (NixOS) the helpers work the same, but building
+`darwinConfigurations.tlamini.system` directly needs an `aarch64-darwin`
+host or remote builder; pass `tlamini-deploy` an already built store path.
 
 ## 4. Use it
 
@@ -108,7 +113,8 @@ git push tlamini HEAD
 rsync -a --exclude='.git/' -e ssh ./dir/ tlamini-agent:/Users/agent/dir/
 ```
 
-The alias lives in `/etc/ssh/ssh_config.d/`; a `Host` block in `~/.ssh/config`
+The alias lives in `/etc/ssh/ssh_config.d/` on nix-darwin and in
+`/etc/ssh/ssh_config` on NixOS; a `Host` block in `~/.ssh/config`
 takes precedence over it. Verify with `ssh -G tlamini-agent`: `forwardagent`
 must be `no`.
 

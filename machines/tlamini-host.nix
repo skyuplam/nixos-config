@@ -1,4 +1,5 @@
-# MacBook side of the tlamini headless Mac Mini agent runner (nix-darwin).
+# Workstation side of the tlamini headless Mac Mini agent runner. Shared by
+# macbook-pro-m2 (nix-darwin) and tlamws/tlamwb (NixOS).
 #
 #   * tlamini's SSH host key pinned under the alias "tlamini".
 #   * tlamini-deploy: copy a built darwinConfigurations.tlamini system to the
