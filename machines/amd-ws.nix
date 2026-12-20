@@ -8,6 +8,7 @@
     ./hardware/amd-ws.nix
     ./linux-shared.nix
     ./disko-config-ws.nix
+    ../modules/services/fleet-hub.nix
     ./tlamini-host.nix
     ./sandboxvm
   ];

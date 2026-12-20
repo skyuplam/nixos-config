@@ -29,8 +29,15 @@
         type = types.enum [
           "nixos"
           "windows"
+          "fleet-nixos"
         ];
-        description = "Guest operating system. Selects the backend module.";
+        description = ''
+          Guest operating system. Selects the backend module. "fleet-nixos"
+          is the dedicated shareless Fleet worker guest (./fleet-nixos-guest.nix):
+          it exports only the read-only host-key directory, so `inputDir`,
+          `piDir` and `gcloudDir` must be null for it (and non-null for every
+          "nixos" and "windows" VM; enforced in ./default.nix).
+        '';
       };
 
       id = mkOption {
@@ -82,7 +89,8 @@
       };
 
       inputDir = mkOption {
-        type = absPathType;
+        type = types.nullOr absPathType;
+        default = null;
         description = ''
           Host directory shared read-write with the guest as the work input.
           While a Windows VM exists it must be disjoint from every other
@@ -94,7 +102,8 @@
       };
 
       piDir = mkOption {
-        type = absPathType;
+        type = types.nullOr absPathType;
+        default = null;
         description = ''
           Linux guests: host directory holding pi's configuration and
           credentials, mounted read-write at `~/.pi`. Use a separate
@@ -118,7 +127,8 @@
       };
 
       gcloudDir = mkOption {
-        type = absPathType;
+        type = types.nullOr absPathType;
+        default = null;
         description = ''
           Host directory holding gcloud's configuration and credentials,
           shared read-only with the guest. Use a separate directory per
@@ -157,6 +167,51 @@
         nixStoreMiB = mkOption {
           type = types.nullOr types.ints.positive;
           default = null;
+        };
+      };
+
+      fleetNixos = {
+        forcedCommandAuthorizedKey = mkOption {
+          type = types.nullOr ed25519PubType;
+          default = null;
+          description = ''
+            Public key of the Fleet hub's per-worker SSH identity. It is the
+            only key accepted by the guest, and only as a forced command
+            (`pi-worker-shim --stdio`) without forwarding or a PTY.
+          '';
+        };
+        agentUid = mkOption {
+          type = types.nullOr types.ints.positive;
+          default = null;
+        };
+        agentGid = mkOption {
+          type = types.nullOr types.ints.positive;
+          default = null;
+        };
+        vsockCid = mkOption {
+          type = types.nullOr (types.ints.between 3 4294967294);
+          default = null;
+        };
+        varDiskMiB = mkOption {
+          type = types.nullOr types.ints.positive;
+          default = null;
+        };
+        workDiskMiB = mkOption {
+          type = types.nullOr types.ints.positive;
+          default = null;
+        };
+        nixStoreMiB = mkOption {
+          type = types.nullOr types.ints.positive;
+          default = null;
+        };
+        fleetRuntimePackage = mkOption {
+          type = types.nullOr types.package;
+          default = null;
+          description = ''
+            Immutable pi-config `fleet-runtime` package installed in the guest
+            (`bin/pi-worker-shim`, fleet-worker extension). Defaults to the
+            `pi-config` flake input's package.
+          '';
         };
       };
 

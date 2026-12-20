@@ -36,6 +36,9 @@
     nix-secrets = {
       url = "git+file:./../nix-secrets?shadow=1&ref=main";
     };
+    pi-config = {
+      url = "git+file:./../pexip/pi-config?shadow=1&ref=main";
+    };
     playwright = {
       url = "github:pietdevries94/playwright-web-flake/1.65.0";
       inputs.nixpkgs.follows = "nixpkgs";

@@ -292,6 +292,22 @@
         "type": "github"
       }
     },
+    "nixpkgs_3": {
+      "locked": {
+        "lastModified": 1797493581,
+        "narHash": "sha256-HMxPvn+E8xe2pPmMSAfY5wTMsLiTMo8adcwFCTZ0T9A=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "1e69be93f90631933f1b6cb823bc985c152d2575",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
     "noctalia": {
       "inputs": {
         "nixpkgs": [
@@ -332,6 +348,25 @@
         "ref": "stable",
         "repo": "pi",
         "type": "github"
+      }
+    },
+    "pi-config": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_3"
+      },
+      "locked": {
+        "lastModified": 1797802476,
+        "narHash": "sha256-WGRXAohrlUbGu5EMkhuFuGahpo1k+lAp4O36IoN+WTA=",
+        "ref": "main",
+        "rev": "66841fe052f030d4d09143cec4987eaa1f7fe10c",
+        "revCount": 166,
+        "type": "git",
+        "url": "file:./../pexip/pi-config?shadow=1"
+      },
+      "original": {
+        "ref": "main",
+        "type": "git",
+        "url": "file:./../pexip/pi-config?shadow=1"
       }
     },
     "playwright": {
@@ -410,6 +445,7 @@
         "nixpkgs-stable": "nixpkgs-stable",
         "noctalia": "noctalia",
         "pi-agent": "pi-agent",
+        "pi-config": "pi-config",
         "playwright": "playwright",
         "rex": "rex",
         "sops-nix": "sops-nix"

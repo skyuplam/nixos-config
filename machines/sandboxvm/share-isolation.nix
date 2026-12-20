@@ -23,6 +23,9 @@
   vmList = lib.attrValues cfg.vms;
   windowsVmList = lib.filter (vm: vm.os == "windows") vmList;
   allUnique = values: lib.length values == lib.length (lib.unique values);
+  # "fleet-nixos" VMs have no inputDir/piDir/gcloudDir (null); they export
+  # only their host-key directory.
+  nonNull = lib.filter (d: d != null);
 
   # Paths are absolute and normalized (options.nix absPathType): no trailing
   # "/", ".", or "..", so a prefix test is a sound containment check.
@@ -32,7 +35,8 @@
   # shared where that is not allowed is caught instead of collapsing into a
   # single entry. VMs may share the exact same inputDir (never nested, never
   # with a piDir); every Linux piDir is private.
-  inputDirs = map (vm: vm.inputDir) vmList;
+  inputDirs = nonNull (map (vm: vm.inputDir) vmList);
+  gcloudDirs = nonNull (map (vm: vm.gcloudDir) vmList);
   linuxPiDirs = map (vm: vm.piDir) (lib.filter (vm: vm.os == "nixos") vmList);
   rawWritableDirs = inputDirs ++ linuxPiDirs;
   writableIndices = lib.range 0 (lib.length rawWritableDirs - 1);
@@ -42,7 +46,7 @@
   # directory is not refused.
   sharedInputDirs = lib.unique (lib.filter (d: lib.length (lib.filter (x: x == d) inputDirs) > 1) inputDirs);
 
-  trustedPiDirs = lib.unique (map (vm: vm.piDir) windowsVmList);
+  trustedPiDirs = lib.unique (nonNull (map (vm: vm.piDir) windowsVmList));
 
   # Fixed mountpoint inside a pinned virtiofsd unit's private mount namespace
   # (substituted into ./check-share-isolation.sh as @pinnedShareDir@).
@@ -61,7 +65,7 @@
   # the piDir is caught: every gcloudDir and hostKeyShareDir, and every other
   # Windows VM's piDir.
   otherReadOnlyDirsFor = win:
-    map (vm: vm.gcloudDir) vmList
+    gcloudDirs
     ++ map (vm: vm.hostKeyShareDir) vmList
     ++ map (vm: vm.piDir) (lib.filter (vm: vm.id != win.id) windowsVmList);
 
@@ -71,7 +75,7 @@
   # exports, so the outcome does not depend on virtiofsd start order.
   readOnlyShareDirs = lib.unique (
     trustedPiDirs
-    ++ map (vm: vm.gcloudDir) vmList
+    ++ gcloudDirs
     ++ map (vm: vm.hostKeyShareDir) vmList
   );
 
@@ -204,8 +208,8 @@
             require_readonly 1
             exec ${lib.escapeShellArg realVirtiofsd} "''${original_args[@]}"
             ;;
-        ${classify "writable" [vm.inputDir vm.piDir]}
-        ${classify "readonly" [vm.gcloudDir vm.hostKeyShareDir]}
+        ${classify "writable" (nonNull [vm.inputDir vm.piDir])}
+        ${classify "readonly" (nonNull [vm.gcloudDir vm.hostKeyShareDir])}
           *)
             printf 'virtiofsd: refusing unexpected --shared-dir %q\n' "$shared" >&2
             exit 1
@@ -448,7 +452,7 @@ in {
       lib.optionals (cfg.trustedPiDirs != []) (
         [
           {
-            assertion = allUnique (map (vm: vm.piDir) vmList);
+            assertion = allUnique (nonNull (map (vm: vm.piDir) vmList));
             message = "sandboxvm: each VM needs its own piDir.";
           }
         ]

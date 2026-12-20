@@ -14,11 +14,17 @@
   # exists; see ./windows/README.md for the expected attributes.
   windows = inputs.nix-secrets.sandboxvmWindows or null;
 
+  # Optional dedicated Fleet worker VM (shareless; ./fleet-nixos-guest.nix).
+  # Absent from nix-secrets until the operator provisions it. Deliberately has
+  # no inputDir, piDir or gcloudDir.
+  fleetLinux = inputs.nix-secrets.sandboxvmFleet or null;
+
   vmList = lib.attrValues cfg.vms;
   allUnique = values: lib.length values == lib.length (lib.unique values);
 in {
   imports = [
     inputs.microvm.nixosModules.host
+    ./fleet-nixos-guest.nix
     ./host-keys.nix
     ./network.nix
     ./nixos-guest.nix
@@ -53,6 +59,15 @@ in {
             // lib.optionalAttrs (windows ? maxPhysBits) {inherit (windows) maxPhysBits;}
             // lib.optionalAttrs (windows ? workDiskGiB) {inherit (windows) workDiskGiB;}
             // lib.optionalAttrs (windows ? piOwnerUid) {inherit (windows) piOwnerUid;};
+        };
+      }
+      // lib.optionalAttrs (fleetLinux != null) {
+        ${fleetLinux.name} = {
+          os = "fleet-nixos";
+          inherit (fleetLinux) id tap mac guestAddress vcpu memoryMiB sshHostPublicKey;
+          fleetNixos = {
+            inherit (fleetLinux) forcedCommandAuthorizedKey agentUid agentGid vsockCid varDiskMiB workDiskMiB nixStoreMiB;
+          };
         };
       };
   };
@@ -94,6 +109,17 @@ in {
         message = "sandboxvm: each VM needs its own SSH host key.";
       }
     ]
+    ++ map (vm: {
+      assertion = vm.os == "fleet-nixos" || (vm.inputDir != null && vm.piDir != null && vm.gcloudDir != null);
+      message = "sandboxvm: ${vm.os} VM ${vm.id} needs inputDir, piDir and gcloudDir.";
+    })
+    vmList
+    ++ map (vm: {
+      # Fail closed: a Fleet VM never receives a host share.
+      assertion = vm.os != "fleet-nixos" || (vm.inputDir == null && vm.piDir == null && vm.gcloudDir == null);
+      message = "sandboxvm: fleet-nixos VM ${vm.id} must not have inputDir, piDir or gcloudDir (it is shareless).";
+    })
+    vmList
     ++ map (vm: {
       assertion = vm.tap != cfg.network.bridge && vm.tap != cfg.network.egressInterface;
       message = "sandboxvm: tap ${vm.tap} collides with the bridge or egress interface.";

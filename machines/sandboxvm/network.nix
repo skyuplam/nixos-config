@@ -21,6 +21,15 @@
       "${port} ether type arp arp saddr ip != ${vm.guestAddress} counter drop comment \"${vm.id}: spoofed ARP sender IP\""
     ])
     vms;
+
+  # Fleet workers are reached only by host-initiated SSH (a local-delivery
+  # path, not forwarded) and need no Internet. Drop everything they would
+  # forward. Empty when no fleet-nixos VM exists, leaving the ruleset for
+  # other guests unchanged.
+  fleetVms = lib.filter (vm: vm.os == "fleet-nixos") vms;
+  # Each rule is preceded by a blank line and indented to match the (already
+  # dedented) chain body it is interpolated into.
+  fleetEgressDropRules = lib.concatMapStrings (vm: "\n\n  iifname \"${settings.bridge}\" ip saddr ${vm.guestAddress} counter drop comment \"Block all forwarded egress from fleet guest ${vm.id}\"") fleetVms;
 in {
   boot.kernel.sysctl."net.ipv4.ip_forward" = 1;
 
@@ -170,7 +179,7 @@ in {
             iifname "${settings.bridge}" \
               meta nfproto ipv6 \
               counter drop \
-              comment "Block IPv6 from Pi bridge"
+              comment "Block IPv6 from Pi bridge"${fleetEgressDropRules}
 
             iifname "${settings.bridge}" \
               ip saddr != ${settings.subnet} \
