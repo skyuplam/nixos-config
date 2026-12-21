@@ -12,8 +12,14 @@
     allowedModels = [
       {
         provider = "anthropic-vertex";
-        modelId = "claude-sonnet-4-5";
-        vertexModelId = "claude-sonnet-4-5@20250929";
+        modelId = "claude-sonnet-5-5";
+        vertexModelId = "claude-sonnet-5-5";
+        maxTokens = 8192;
+      }
+      {
+        provider = "anthropic-vertex";
+        modelId = "claude-opus-5-5";
+        vertexModelId = "claude-opus-5-5";
         maxTokens = 8192;
       }
     ];
