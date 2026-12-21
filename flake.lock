@@ -214,11 +214,11 @@
     },
     "nix-secrets": {
       "locked": {
-        "lastModified": 1797283397,
-        "narHash": "sha256-gXkBkqvZ9W5kHc8cQK5BNcddn1soUqfJ4PaSeZy54GU=",
+        "lastModified": 1797856514,
+        "narHash": "sha256-ITtfPVXyj6HrunoJMnVhs9fQaMYt5M2JboE6msWNCm8=",
         "ref": "main",
-        "rev": "461c39bbf51502680e713f1c8a185597366fd316",
-        "revCount": 46,
+        "rev": "ba8a590fdb4bd47ec4b40e828be82ad76792e7e2",
+        "revCount": 47,
         "type": "git",
         "url": "file:./../nix-secrets?shadow=1"
       },
@@ -355,11 +355,11 @@
         "nixpkgs": "nixpkgs_3"
       },
       "locked": {
-        "lastModified": 1797802476,
-        "narHash": "sha256-WGRXAohrlUbGu5EMkhuFuGahpo1k+lAp4O36IoN+WTA=",
+        "lastModified": 1797852440,
+        "narHash": "sha256-z5bFDjWvaPFsSmLfIHG1dfq2a3FaKAr1qVtOZzg2lbc=",
         "ref": "main",
-        "rev": "66841fe052f030d4d09143cec4987eaa1f7fe10c",
-        "revCount": 166,
+        "rev": "477f75b5eb52332ca7b0d23d8d9c241c3d229084",
+        "revCount": 167,
         "type": "git",
         "url": "file:./../pexip/pi-config?shadow=1"
       },
