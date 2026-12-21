@@ -151,7 +151,7 @@ in {
 
     # Key names must match [A-Za-z0-9_-]{1,64}; string paths (NOT Nix path literals):
     sshKeyFiles = {
-      fleet_linux_ssh = config.sops.secrets.fleet_nixos_worker_key.path;
+      fleet_linux_ssh = config.sops.secrets.fleet-nixos-worker-key.path;
     };
   };
 
