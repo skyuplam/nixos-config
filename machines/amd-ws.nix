@@ -128,7 +128,7 @@ in {
     "fleet-hub" # Access fleet-hub
   ];
 
-  sops.secrets.fleet_nixos_worker_key = {
+  sops.secrets.fleet-nixos-worker-key = {
     owner = "root";
     group = "root";
     mode = "0400";
