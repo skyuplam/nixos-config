@@ -197,7 +197,7 @@ in {
     systemd.services.fleet-llm-proxy = {
       description = "Fleet LLM proxy (Vertex credential holder)";
       wantedBy = ["multi-user.target"];
-      after = ["network-online.target"];
+      after = ["network-online.target" "sops-install-secrets.service"];
       wants = ["network-online.target"];
 
       environment = {
@@ -228,7 +228,7 @@ in {
     systemd.services.fleet-hub = {
       description = "Fleet hub";
       wantedBy = ["multi-user.target"];
-      after = ["fleet-llm-proxy.service" "network-online.target"];
+      after = ["fleet-llm-proxy.service" "network-online.target" "sops-install-secrets.service"];
       requires = ["fleet-llm-proxy.service"];
       wants = ["network-online.target"];
 

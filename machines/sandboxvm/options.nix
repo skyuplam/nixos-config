@@ -17,7 +17,8 @@
   absPathType =
     types.addCheck (types.strMatching "(/[A-Za-z0-9._-]+)+")
     (p: !(lib.any (s: s == "." || s == "..") (lib.splitString "/" p)));
-  ed25519PubType = types.strMatching "ssh-ed25519 [A-Za-z0-9+/=]+( .*)?";
+  # Classic Ed25519 or the hybrid post-quantum ML-DSA-44 + Ed25519 key type.
+  sshPubKeyType = types.strMatching "(ssh-ed25519|ssh-mldsa44-ed25519) [A-Za-z0-9+/=]+( .*)?";
 
   vmModule = {
     name,
@@ -70,7 +71,7 @@
       memoryMiB = mkOption {type = types.ints.between 512 262144;};
 
       sshHostPublicKey = mkOption {
-        type = ed25519PubType;
+        type = sshPubKeyType;
         description = "Pinned guest SSH host public key.";
       };
 
@@ -78,6 +79,17 @@
         type = secretNameType;
         default = "${config.id}-ssh-host-key";
         description = "sops secret holding the matching guest SSH host private key.";
+      };
+
+      sshHostKeyFileName = mkOption {
+        type = types.str;
+        internal = true;
+        readOnly = true;
+        default =
+          if lib.hasPrefix "ssh-mldsa44-ed25519 " config.sshHostPublicKey
+          then "ssh_host_mldsa44_ed25519_key"
+          else "ssh_host_ed25519_key";
+        description = "Filename of this VM's staged SSH host private key.";
       };
 
       hostKeyShareDir = mkOption {
@@ -172,7 +184,7 @@
 
       fleetNixos = {
         forcedCommandAuthorizedKey = mkOption {
-          type = types.nullOr ed25519PubType;
+          type = types.nullOr sshPubKeyType;
           default = null;
           description = ''
             Public key of the Fleet hub's per-worker SSH identity. It is the

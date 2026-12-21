@@ -16,7 +16,6 @@
   cfg = config.sandboxvm;
   fleetVms = lib.filterAttrs (_: vm: vm.os == "fleet-nixos") cfg.vms;
 
-  hostKeyFile = "ssh_host_ed25519_key";
   # Guest-side mount point of the read-only host-key share.
   guestHostKeyDir = "/var/lib/ssh";
 
@@ -32,6 +31,15 @@
   defaultFleetRuntime = inputs.pi-config.packages.x86_64-linux.fleet-runtime;
 
   mkVm = name: vm: let
+    hostKeyFile = vm.sshHostKeyFileName;
+    hostKeyAlg =
+      if lib.hasPrefix "ssh-mldsa44-ed25519 " vm.sshHostPublicKey
+      then "ssh-mldsa44-ed25519"
+      else "ssh-ed25519";
+    authKeyAlg =
+      if lib.hasPrefix "ssh-mldsa44-ed25519 " vm.fleetNixos.forcedCommandAuthorizedKey
+      then "ssh-mldsa44-ed25519"
+      else "ssh-ed25519";
     settings = {
       inherit name;
       inherit (vm) tap mac guestAddress vcpu memoryMiB hostKeyShareDir;
@@ -176,18 +184,17 @@
         # cannot alter it. Never generate a replacement: if the share is
         # missing, sshd must fail rather than present a new identity.
         generateHostKeys = false;
-        hostKeys = [
-          {
-            path = "${guestHostKeyDir}/${hostKeyFile}";
-            type = "ed25519";
-          }
-        ];
+        # Declared via extraConfig (not `hostKeys`) because nixpkgs restricts
+        # `hostKeys.*.type` and has no hybrid post-quantum type.
+        hostKeys = [];
 
         # Only the pinned, root-owned key file is honored: no ~/.ssh lookup.
         authorizedKeysFiles = lib.mkForce ["/etc/ssh/authorized_keys.d/%u"];
 
         # Server-side forced command, independent of the key's options.
         extraConfig = ''
+          HostKey ${guestHostKeyDir}/${hostKeyFile}
+
           Match User agent
             ForceCommand ${settings.fleetRuntime}/bin/pi-worker-shim --stdio
             AllowTcpForwarding no
@@ -204,6 +211,15 @@
           KbdInteractiveAuthentication = false;
           PermitRootLogin = "no";
           AllowUsers = ["agent"];
+
+          # Hybrid post-quantum key exchange only, and only the pinned
+          # host / client key algorithms.
+          KexAlgorithms = [
+            "mlkem768x25519-sha256"
+            "sntrup761x25519-sha512"
+          ];
+          HostKeyAlgorithms = hostKeyAlg;
+          PubkeyAcceptedAlgorithms = authKeyAlg;
 
           AllowAgentForwarding = false;
           AllowTcpForwarding = "no";
@@ -415,16 +431,6 @@ in {
       }
     ])
     fleetVms);
-
-  # ./host-keys.nix names the Windows virtiofsd-hostkey unit as the consumer
-  # of every non-"nixos" VM's staged host key. A Fleet VM's key is served by
-  # microvm.nix's virtiofsd unit, so stage the key before that one.
-  systemd.services = lib.mapAttrs' (name: vm:
-    lib.nameValuePair "${vm.id}-ssh-host-key" {
-      requiredBy = lib.mkForce ["microvm-virtiofsd@${name}.service"];
-      before = lib.mkForce ["microvm-virtiofsd@${name}.service"];
-    })
-  fleetVms;
 
   microvm.vms = lib.mapAttrs mkVm fleetVms;
 }

@@ -68,7 +68,8 @@ in {
           fleetNixos = {
             inherit (fleetLinux) forcedCommandAuthorizedKey agentUid agentGid vsockCid varDiskMiB workDiskMiB nixStoreMiB;
           };
-        };
+        }
+        // lib.optionalAttrs (fleetLinux ? sshHostKeySecret) {inherit (fleetLinux) sshHostKeySecret;};
       };
   };
 
@@ -118,6 +119,13 @@ in {
       # Fail closed: a Fleet VM never receives a host share.
       assertion = vm.os != "fleet-nixos" || (vm.inputDir == null && vm.piDir == null && vm.gcloudDir == null);
       message = "sandboxvm: fleet-nixos VM ${vm.id} must not have inputDir, piDir or gcloudDir (it is shareless).";
+    })
+    vmList
+    ++ map (vm: {
+      # ./nixos-guest.nix and ./windows-guest.nix only handle the classic
+      # Ed25519 host key (`ssh_host_ed25519_key`); fail closed otherwise.
+      assertion = vm.os == "fleet-nixos" || lib.hasPrefix "ssh-ed25519 " vm.sshHostPublicKey;
+      message = "sandboxvm: ${vm.os} VM ${vm.id} must use an ssh-ed25519 host key (only fleet-nixos supports ssh-mldsa44-ed25519).";
     })
     vmList
     ++ map (vm: {

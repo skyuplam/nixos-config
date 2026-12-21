@@ -1,8 +1,48 @@
 {
   pkgs,
   inputs,
+  config,
   ...
-}: {
+}: let
+  fleetKnownHosts = pkgs.writeText "fleet-known-hosts" ''
+    ${inputs.nix-secrets.sandboxvmFleet.guestAddress} ${inputs.nix-secrets.sandboxvmFleet.sshHostPublicKey}
+  '';
+
+  fleetPolicyJson = pkgs.writeText "fleet-llm-policy.json" (builtins.toJSON {
+    allowedModels = [
+      {
+        provider = "anthropic-vertex";
+        modelId = "claude-sonnet-4-5";
+        vertexModelId = "claude-sonnet-4-5@20250929";
+        maxTokens = 8192;
+      }
+    ];
+    maxConcurrentStreams = 4;
+    maxRequestsPerTask = 32;
+    maxInputTokensPerTask = 200000;
+    maxOutputTokensPerTask = 32768;
+    maxContextChars = 400000;
+    maxTrackedTasks = 10000;
+    idleTaskTtlMs = 3600000;
+  });
+
+  fleetWorkersJson = pkgs.writeText "fleet-workers.json" (builtins.toJSON [
+    {
+      workerId = "fleet-linux";
+      agentRole = "worker";
+      ssh = {
+        hostAlias = inputs.nix-secrets.sandboxvmFleet.guestAddress;
+        user = "agent";
+        knownHostsFile = "${fleetKnownHosts}";
+        # Delivered read-only by systemd LoadCredential= from sshKeyFiles below:
+        identityFile = "/run/credentials/fleet-hub.service/fleet_linux_ssh";
+        connectTimeoutSec = 10;
+        # Must match sshd ForceCommand; guest sshd enforces it server-side too:
+        remoteCommand = ["pi-worker-shim" "--stdio"];
+      };
+    }
+  ]);
+in {
   imports = [
     # Include the results of the hardware scan.
     ./hardware/amd-ws.nix
@@ -85,7 +125,35 @@
     "libvirtd"
     # /dev/kvm for sandboxvm-win-install (QEMU without sudo)
     "kvm"
+    "fleet-hub" # Access fleet-hub
   ];
+
+  sops.secrets.fleet_nixos_worker_key = {
+    owner = "root";
+    group = "root";
+    mode = "0400";
+    restartUnits = ["fleet-hub.service"];
+  };
+
+  services.fleetHub = {
+    enable = true;
+
+    # String path (NOT Nix path literal!) delivered via LoadCredential=vertex-sa:
+    vertexCredentialsFile = "/etc/fleet-secrets/vertex-sa.json";
+    vertexProject = inputs.nix-secrets.fleetVertexProject; # e.g. "my-gcp-project-123"
+    vertexRegion = "global";
+
+    allowedModelsJson = fleetPolicyJson;
+    workersJson = fleetWorkersJson;
+
+    # Exact numeric UID of `terrencelam` (check with `id -u terrencelam`):
+    allowedClientUids = [1000];
+
+    # Key names must match [A-Za-z0-9_-]{1,64}; string paths (NOT Nix path literals):
+    sshKeyFiles = {
+      fleet_linux_ssh = config.sops.secrets.fleet_nixos_worker_key.path;
+    };
+  };
 
   # Keep the systemd user manager (and the Rex user server) running across logouts/SSH disconnects
   users.users.terrencelam.linger = true;

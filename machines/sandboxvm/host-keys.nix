@@ -14,7 +14,7 @@
 
   # Unit that serves the staged key to the guest; staging must finish first.
   consumerUnit = name: vm:
-    if vm.os == "nixos"
+    if vm.os == "nixos" || vm.os == "fleet-nixos"
     then "microvm-virtiofsd@${name}.service"
     else "sandboxvm-${vm.id}-virtiofsd-hostkey.service";
 in {
@@ -47,11 +47,11 @@ in {
   systemd.services = lib.mapAttrs' (name: vm: let
     # RuntimeDirectory= is relative to /run; vm.hostKeyShareDir is its path.
     runtimeDir = lib.removePrefix "/run/" vm.hostKeyShareDir;
-    keyFile = "ssh_host_ed25519_key";
+    keyFile = vm.sshHostKeyFileName;
   in
     lib.nameValuePair "${vm.id}-ssh-host-key" {
       description = "Stage SSH host key for ${
-        if vm.os == "nixos"
+        if vm.os == "nixos" || vm.os == "fleet-nixos"
         then "MicroVM"
         else "sandbox VM"
       } ${name}";
