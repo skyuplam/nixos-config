@@ -156,6 +156,8 @@
 
       users = {
         mutableUsers = false;
+        # Intentional: no root or wheel login; access is strictly forced-command SSH as `agent`.
+        allowNoPasswordLogin = true;
 
         users.agent = {
           isNormalUser = true;
