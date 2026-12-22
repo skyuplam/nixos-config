@@ -1,7 +1,7 @@
 # Fleet hub + LLM proxy: two isolated, unprivileged system users.
 #
 #   fleet-llm-proxy  holds the only upstream LLM credentials (Vertex service
-#                    account and/or consumer GitHub Copilot OAuth refresh
+#                    account and/or GitHub Copilot Business OAuth refresh
 #                    token) and nothing else: no SSH keys, no libvirt/kvm.
 #   fleet-hub        holds the per-worker SSH keys and talks to the proxy over
 #                    a Unix socket: no LLM credential, no libvirt/kvm, no root.
@@ -139,7 +139,7 @@ in {
       default = null;
       example = "/run/secrets/fleet-copilot-oauth";
       description = ''
-        Host file with a dedicated consumer GitHub Copilot OAuth refresh
+        Host file with a dedicated GitHub Copilot Business OAuth refresh
         token (a single-line token or `{ "refresh": "..." }` JSON), for
         example a sops-nix secret path. Read as root and handed to
         `fleet-llm-proxy` only through systemd `LoadCredential=copilot-oauth:`;
