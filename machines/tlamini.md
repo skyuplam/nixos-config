@@ -404,10 +404,10 @@ receipt() {
 `<taskId>` is the `taskId` in the printed result of a canary or a dispatch.
 
 `receipt` accepts only the models in the `worker` allowlist of `pi-config`'s
-`agent/settings.json`. The allowlist does not have the Copilot 5.6 models yet.
-For `$copilot`, `receipt` must therefore fail with exactly one error,
-`observed model github-copilot/claude-sonnet-5.6 is not allowed for agent worker`.
-Any other error is a real failure.
+`agent/settings.json`, read from your checkout. If it reports
+`observed model github-copilot/claude-sonnet-5.6 is not allowed for agent worker`,
+the checkout is too old to list the Copilot 5.6 models. Pull `pi-config` and run
+`receipt` again.
 
 ### Acceptance checklist
 
