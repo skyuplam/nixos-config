@@ -155,6 +155,17 @@ in {
     # Exact numeric UID of `terrencelam` (check with `id -u terrencelam`):
     allowedClientUids = [1000];
 
+    # Exact UID of `terrencelam` (same as above): the only principal
+    # authorized for `worker_recycled` and `artifact_release` over control.sock.
+    operatorUids = [1000];
+
+    # Size-bounded (kernel tmpfs) Git bundle staging / verified snapshots.
+    enableArtifacts = true;
+    artifactQuotaSize = "512M";
+    # inputBundleRoot stays null (deny-by-default). To allow `inputBundleHandle`
+    # DAG inputs set an absolute host directory (mounted read-only), e.g.:
+    # inputBundleRoot = "/srv/fleet/input-bundles";
+
     # Key names must match [A-Za-z0-9_-]{1,64}; string paths (NOT Nix path literals):
     sshKeyFiles = {
       fleet_linux_ssh = config.sops.secrets.fleet-nixos-worker-key.path;

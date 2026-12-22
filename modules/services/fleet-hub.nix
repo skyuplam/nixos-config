@@ -30,6 +30,21 @@
   proxySocket = "/run/fleet-llm-proxy/proxy.sock";
   hubSocket = "/run/fleet-hub/control.sock";
   hubStateDir = "/var/lib/fleet-hub";
+  hubArtifactDir = "${hubStateDir}/artifacts";
+
+  # Shared syscall filter: the standard service set minus privileged,
+  # resource-control, mount, reboot, swap, raw-I/O, debug and obsolete calls.
+  syscallFilter = [
+    "@system-service"
+    "~@privileged"
+    "~@resources"
+    "~@mount"
+    "~@reboot"
+    "~@swap"
+    "~@raw-io"
+    "~@debug"
+    "~@obsolete"
+  ];
 
   # Resolve fleet-hub's numeric UID at start so the proxy enforces the exact
   # UID (never a group or a name). Fails closed on anything non-numeric.
@@ -68,6 +83,10 @@
     RestrictRealtime = true;
     RemoveIPC = true;
     SystemCallArchitectures = "native";
+    SystemCallFilter = syscallFilter;
+    SystemCallErrorNumber = "EPERM";
+    RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
+    MemorySwapMax = "0";
     UMask = "0027";
   };
 in {
@@ -150,6 +169,62 @@ in {
         Names must match `[A-Za-z0-9_-]{1,64}`.
       '';
     };
+
+    operatorUids = mkOption {
+      type = types.listOf (types.ints.between 1 4294967294);
+      default = [];
+      description = ''
+        Exact privileged operator UIDs allowed to confirm worker VM recycles
+        (`worker_recycled`) and release verified artifacts
+        (`artifact_release`) over `control.sock` (`FLEET_OPERATOR_UIDS`).
+        Deny-by-default; every entry must also be in `allowedClientUids`.
+      '';
+    };
+
+    enableArtifacts = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Enables `FLEET_ARTIFACT_DIR` (`/var/lib/fleet-hub/artifacts`) backed
+        by a size-bounded `nosuid,nodev,noexec` kernel `tmpfs` mount for Git
+        bundle staging and verified snapshots.
+      '';
+    };
+
+    artifactQuotaSize = mkOption {
+      type = types.strMatching "[1-9][0-9]*[KMG]";
+      default = "512M";
+      description = ''
+        Kernel-enforced `tmpfs` size cap for `/var/lib/fleet-hub/artifacts`
+        (hard OS-level ceiling over the hub's 256 MiB logical staging quota).
+      '';
+    };
+
+    inputBundleRoot = mkOption {
+      type = types.nullOr absPathType;
+      default = null;
+      example = "/srv/fleet/input-bundles";
+      description = ''
+        Optional host directory mounted read-only into `fleet-hub.service`
+        (`ReadOnlyPaths=`) for `inputBundleHandle` DAG inputs
+        (`FLEET_INPUT_BUNDLE_ROOT`). Requires `enableArtifacts = true`.
+      '';
+    };
+
+    hubMemoryMax = mkOption {
+      type = types.strMatching "[1-9][0-9]*[KMG]";
+      default = "1G";
+      description = ''
+        cgroup `MemoryMax=` cap for `fleet-hub.service` (bounds Bun and the
+        concurrent `git index-pack` / `fast-import` subprocesses).
+      '';
+    };
+
+    hubCpuQuota = mkOption {
+      type = types.strMatching "[1-9][0-9]*%";
+      default = "200%";
+      description = "cgroup `CPUQuota=` cap for `fleet-hub.service`.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -165,6 +240,31 @@ in {
       {
         assertion = cfg.allowedClientUids != [] && lib.length cfg.allowedClientUids <= 64;
         message = "services.fleetHub: allowedClientUids must list between 1 and 64 UIDs.";
+      }
+      {
+        assertion = lib.length cfg.operatorUids <= 16;
+        message = "services.fleetHub: operatorUids must list at most 16 UIDs.";
+      }
+      {
+        assertion = lib.all (u: lib.elem u cfg.allowedClientUids) cfg.operatorUids;
+        message = "services.fleetHub: every operatorUids entry must also be in allowedClientUids.";
+      }
+      {
+        assertion = cfg.inputBundleRoot == null || cfg.enableArtifacts;
+        message = "services.fleetHub: inputBundleRoot requires enableArtifacts = true.";
+      }
+    ];
+
+    # Kernel-enforced size bound for artifact staging: a runaway bundle fills
+    # this tmpfs, never the host disk or RAM beyond `artifactQuotaSize`.
+    systemd.mounts = lib.mkIf cfg.enableArtifacts [
+      {
+        description = "Size-bounded tmpfs for Fleet Hub artifact staging and verified snapshots";
+        what = "tmpfs";
+        where = hubArtifactDir;
+        type = "tmpfs";
+        options = "mode=0700,size=${cfg.artifactQuotaSize},nosuid,nodev,noexec";
+        wantedBy = ["local-fs.target"];
       }
     ];
 
@@ -220,6 +320,9 @@ in {
           RuntimeDirectory = "fleet-llm-proxy";
           RuntimeDirectoryMode = "0750";
           LoadCredential = ["vertex-sa:${cfg.vertexCredentialsFile}"];
+          MemoryMax = "512M";
+          TasksMax = 32;
+          LimitNOFILE = 512;
           Restart = "on-failure";
           RestartSec = "5s";
         };
@@ -235,14 +338,29 @@ in {
       # The hub spawns `ssh` to reach workers.
       path = [pkgs.openssh];
 
-      environment = {
-        FLEET_HUB_DB = "${hubStateDir}/hub.sqlite";
-        FLEET_HUB_RECEIPTS_DIR = "${hubStateDir}/receipts";
-        FLEET_HUB_LLM_PROXY_SOCKET = proxySocket;
-        FLEET_HUB_SOCKET = hubSocket;
-        FLEET_HUB_ALLOWED_UIDS = lib.concatMapStringsSep "," toString cfg.allowedClientUids;
-        FLEET_HUB_WORKERS = toString cfg.workersJson;
+      unitConfig = lib.optionalAttrs cfg.enableArtifacts {
+        # Never start the hub without the bounded tmpfs mounted.
+        RequiresMountsFor = [hubArtifactDir];
       };
+
+      environment =
+        {
+          FLEET_HUB_DB = "${hubStateDir}/hub.sqlite";
+          FLEET_HUB_RECEIPTS_DIR = "${hubStateDir}/receipts";
+          FLEET_HUB_LLM_PROXY_SOCKET = proxySocket;
+          FLEET_HUB_SOCKET = hubSocket;
+          FLEET_HUB_ALLOWED_UIDS = lib.concatMapStringsSep "," toString cfg.allowedClientUids;
+          FLEET_HUB_WORKERS = toString cfg.workersJson;
+        }
+        // lib.optionalAttrs cfg.enableArtifacts {
+          FLEET_ARTIFACT_DIR = hubArtifactDir;
+        }
+        // lib.optionalAttrs (cfg.inputBundleRoot != null) {
+          FLEET_INPUT_BUNDLE_ROOT = cfg.inputBundleRoot;
+        }
+        // lib.optionalAttrs (cfg.operatorUids != []) {
+          FLEET_OPERATOR_UIDS = lib.concatMapStringsSep "," toString cfg.operatorUids;
+        };
 
       serviceConfig =
         hardening
@@ -251,8 +369,17 @@ in {
           User = "fleet-hub";
           Group = "fleet-hub";
           SupplementaryGroups = ["fleet-hub-llm"];
-          StateDirectory = ["fleet-hub" "fleet-hub/receipts"];
+          # PID 1 creates/chowns the artifacts dir (the tmpfs mount root) to
+          # fleet-hub:fleet-hub 0700 before the unprivileged hub starts.
+          StateDirectory = ["fleet-hub" "fleet-hub/receipts"] ++ lib.optional cfg.enableArtifacts "fleet-hub/artifacts";
           StateDirectoryMode = "0700";
+          ReadWritePaths = lib.optional cfg.enableArtifacts hubArtifactDir;
+          ReadOnlyPaths = lib.optional (cfg.inputBundleRoot != null) cfg.inputBundleRoot;
+          # Git parser / subprocess isolation (index-pack, fast-import, ssh).
+          MemoryMax = cfg.hubMemoryMax;
+          CPUQuota = cfg.hubCpuQuota;
+          TasksMax = 64;
+          LimitNOFILE = 1024;
           RuntimeDirectory = "fleet-hub";
           RuntimeDirectoryMode = "0750";
           LoadCredential = lib.mapAttrsToList (name: file: "${name}:${file}") cfg.sshKeyFiles;
