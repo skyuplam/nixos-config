@@ -9,13 +9,13 @@
     ${inputs.nix-secrets.sandboxvmFleet.guestAddress} ${inputs.nix-secrets.sandboxvmFleet.sshHostPublicKey}
   '';
 
-  # Default-off Copilot upstream for the Fleet LLM proxy. Draining and the
+  # Default-on Copilot upstream for the Fleet LLM proxy. Draining and the
   # microVM restart after a pi-config update: machines/tlamini.md, section 7.
   # Enable: add a dedicated Copilot OAuth refresh token as `fleet-copilot-oauth`
   # in the nix-secrets sops file, confirm the two model IDs below with the
   # Copilot account, drain, set `true`, rebuild.
   # Roll back: drain, set `false`, rebuild.
-  enableFleetCopilot = false;
+  enableFleetCopilot = true;
 
   # Default-off `tlamini` canary worker: machines/tlamini.md, section 7.
   # Enable it on tlamini first. Independent of `enableFleetCopilot`.
