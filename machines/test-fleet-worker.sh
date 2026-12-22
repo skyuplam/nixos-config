@@ -1,0 +1,1108 @@
+#!/usr/bin/env bash
+# Offline Fleet contract suite (GNU/Linux). If the lock still pins an older
+# pi-config, point FLEET_PI_CONFIG at a newer checkout for runtime checks.
+# No activation, deployment, sudo, credentials, or running sshd/launchd required.
+set -euo pipefail
+export GIT_OPTIONAL_LOCKS=0 LC_ALL=C
+unset BASH_ENV ENV CDPATH NIX_PATH
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+REPO_ROOT=$(pwd -P)
+readonly REPO_ROOT
+# shellcheck source=machines/sandboxvm/test-lib.sh disable=SC1091
+source "$REPO_ROOT/machines/sandboxvm/test-lib.sh"
+require_non_root
+init_test_workspace fleet-worker-test 1
+
+# Keep independent groups running after a failure, and report all skips last.
+checks=0
+failures=0
+check() {
+  local label=$1 child
+  shift
+  checks=$((checks + 1))
+  ( "$@" ) &
+  child=$!
+  if ! wait "$child"; then
+    failures=$((failures + 1))
+    printf 'FAIL: %s\n' "$label" >&2
+  fi
+}
+missing() {
+  skip "$*"
+  if [[ -n ${CI:-} ]]; then
+    failures=$((failures + 1))
+    printf 'FAIL: CI requires %s\n' "$*" >&2
+  fi
+}
+nix_test() {
+  nix --extra-experimental-features 'nix-command flakes' --option accept-flake-config false --option builders "" "$@"
+}
+find_tool() {
+  local name=$1 package=$2 out
+  if type -P "$name"; then return; fi
+  # Only use a locally available output. No builders (including fixed-output
+  # downloaders) may run, and --offline disables substituters.
+  out=$(nix_test build --offline --no-write-lock-file --max-jobs 0 --no-link \
+    --print-out-paths "$nixpkgs_ref#$package" 2>"$T/tool-$name.log") || return 1
+  [[ -x $out/bin/$name ]] && printf '%s\n' "$out/bin/$name"
+}
+need() { command -v "$1" >/dev/null || fail "required harness command missing: $1"; }
+for cmd in nix jq git bash awk realpath stat ssh-keygen timeout; do need "$cmd"; done
+nixpkgs_ref=$(jq -er '
+  .nodes[.nodes[.root].inputs.nixpkgs].locked
+  | select(.type == "github" and .owner == "nixos" and .repo == "nixpkgs"
+    and (.rev | test("^[0-9a-f]{40}$"))) | "github:nixos/nixpkgs/\(.rev)"
+' flake.lock) || fail 'unrecognized nixpkgs lock entry'
+export FLEET_TEST_NIXPKGS
+FLEET_TEST_NIXPKGS=$(nix_test flake metadata --offline --no-write-lock-file \
+  --json "$nixpkgs_ref" | jq -er .path) || fail 'pinned nixpkgs source is not available offline'
+
+# Resolve the local flake input at the *locked* revision, not its working tree.
+# An override can also supply the old revision via its local object database.
+prepare_pi() {
+  local ref pin src base
+  ref=$(jq -er '.nodes[.nodes[.root].inputs["pi-config"]].locked.url' flake.lock) || return 1
+  pin=$(jq -er '.nodes[.nodes[.root].inputs["pi-config"]].locked.rev | select(test("^[0-9a-f]{40}$"))' flake.lock) || return 1
+  [[ $ref =~ ^file:([A-Za-z0-9_./-]+)(\?.*)?$ ]] || return 1
+  base=${BASH_REMATCH[1]}
+  [[ $base == /* ]] || base=$REPO_ROOT/$base
+  for src in "$base" "${FLEET_PI_CONFIG:-}"; do
+    [[ -d $src ]] || continue
+    if git -C "$src" cat-file -e "$pin^{commit}" 2>/dev/null; then
+      git -C "$src" archive --format=tar "$pin" > "$T/pi-locked.tar" || return 1
+      tar -xf "$T/pi-locked.tar" -C "$T/pi-locked" || return 1
+      locked_pi=$T/pi-locked
+      break
+    fi
+  done
+}
+locked_pi="" old_pi="" current_pi=""
+mkdir -- "$T/pi-locked" "$T/no-runtime" "$T/raw"
+prepare_pi || fail 'cannot resolve the pi-config lock entry'
+if [[ -n ${FLEET_PI_CONFIG:-} ]]; then
+  current_pi=$(realpath -e -- "$FLEET_PI_CONFIG") || fail 'FLEET_PI_CONFIG is not a real source directory'
+else
+  current_pi=$locked_pi
+fi
+old_pi=$locked_pi
+if [[ -n $locked_pi && -f $locked_pi/fleet/llm-proxy/io.ts ]]; then
+  # The version-gate fixture only needs to lack the platform-binding file.
+  mkdir -- "$T/pi-synthetic-old"
+  old_pi=$T/pi-synthetic-old
+fi
+if [[ ! -f $current_pi/fleet/llm-proxy/io.ts || ! -f $current_pi/fleet/hub/main.ts ]]; then
+  missing 'current pi-config source (set FLEET_PI_CONFIG; the locked source may be unavailable or older)'
+  current_pi=
+fi
+[[ -n $old_pi ]] || missing 'locked pi-config source (no local Git object)'
+shellcheck_bin=$(find_tool shellcheck shellcheck-minimal) || { shellcheck_bin=; missing ShellCheck; }
+flock_bin=$(find_tool flock flock) || { flock_bin=; missing flock; }
+bun_bin=$(find_tool bun bun) || { bun_bin=; missing 'Bun (hub imports bun:sqlite)'; }
+sshd_bin=$(type -P sshd) || { sshd_bin=; missing sshd; }
+
+# Only copy files needed for Fleet module evaluation. Do not copy real secrets,
+# amend a lock, or instantiate a whole host's system closure.
+fixture=$T/fixture
+mkdir -p -- "$fixture"/{machines,lib,modules/services,users/terrencelam/config/git}
+cp -- machines/{tlamini,tlamini-fleet-worker,amd-ws}.nix "$fixture/machines/"
+cp -- lib/ed25519.nix "$fixture/lib/"
+cp -- modules/services/fleet-hub.nix "$fixture/modules/services/"
+for key in worker agent admin host; do
+  ssh-keygen -q -t ed25519 -N '' -C fixture -f "$T/$key" || fail 'could not generate public key fixture'
+  cp -- "$T/$key.pub" "$fixture/$key.pub"
+  rm -- "$T/$key"
+done
+cat > "$fixture/nix-secrets.nix" <<'NIX'
+caseName: {
+  tlamini = {
+    authorizedKey = builtins.readFile ./agent.pub;
+    adminAuthorizedKey = builtins.readFile ./admin.pub;
+    agentUid = 502;
+    host = if caseName == "bad-alias" then "-fixture"
+      else if caseName == "non-string-alias" then { }
+      else "tlamini-mock.example";
+  } // (if caseName == "missing-worker" then {} else {
+    fleetWorkerAuthorizedKey =
+      if caseName == "invalid-worker" then "not a public key"
+      else if caseName == "reuse" then builtins.readFile ./agent.pub + " alternate comment"
+      else if caseName == "reuse-admin" then builtins.readFile ./admin.pub + " alternate comment"
+      else builtins.readFile ./worker.pub;
+  }) // (if caseName == "missing-host" then {} else {
+    sshHostPublicKey = if caseName == "invalid-host" then "not a public key" else builtins.readFile ./host.pub;
+  }) // (if caseName == "collision" then { fleetWorkerUid = 502; } else {});
+  sandboxvmFleet = { guestAddress = "fleet-guest.fixture"; sshHostPublicKey = builtins.readFile ./host.pub; };
+  fleetVertexProject = "fixture-project";
+}
+NIX
+# Strip *only* ssh-keygen's final newline: multiline keys are forbidden.
+for key in worker agent admin host; do
+  printf '%s' "$(<"$fixture/$key.pub")" > "$fixture/$key.pub"
+done
+cat > "$fixture/eval.nix" <<'NIX'
+{ source, caseName, query }:
+let
+  base = import (builtins.toPath (builtins.getEnv "FLEET_TEST_NIXPKGS")) {};
+  pkgs = base // { pi = base.bash; };
+  inherit (pkgs) lib;
+  inherit (lib) mkOption types;
+  system = pkgs.stdenv.hostPlatform.system;
+  package = pkgs.emptyDirectory; # inert stand-in; never built or executed
+  inputs = {
+    nix-secrets = import ./nix-secrets.nix caseName;
+    pi-config = { __toString = _: source; packages.${system}.fleet-runtime = package; };
+  };
+  eval = modules: (lib.evalModules { inherit modules; specialArgs = { inherit inputs lib pkgs; }; }).config;
+  opt = type: default: mkOption { inherit type default; };
+  attrs = opt (types.lazyAttrsOf types.raw) {};
+  lines = opt types.lines "";
+  assertions = opt (types.listOf types.raw) [];
+  failed = cfg: map (v: v.message) (builtins.filter (v: !v.assertion) cfg.assertions);
+  # Evaluate the real Fleet module via mkIf/mkAfter and read its public outputs.
+  # Isolate its activation fragments from the unrelated agent lifecycle.
+  mac = eval [ ./machines/tlamini-fleet-worker.nix {
+    options = {
+      inherit assertions;
+      users.knownUsers = opt (types.listOf types.str) [];
+      users.users = attrs;
+      environment.etc = attrs;
+      environment.systemPackages = opt (types.listOf types.package) [];
+      system.activationScripts.preActivation.text = lines;
+      system.activationScripts.postActivation.text = lines;
+    };
+    config.users.users.agent.uid = inputs.nix-secrets.tlamini.agentUid;
+  } ];
+  linux = args@{ config, ... }: let
+    host = import ./machines/amd-ws.nix (args // { inherit pkgs lib inputs; });
+    hub = ./modules/services/fleet-hub.nix;
+  in {
+    # Keep the host's actual Fleet definitions and module import. Exclude
+    # unrelated hardware, desktop, personal and microVM configuration.
+    imports = assert builtins.elem hub host.imports; [ hub ];
+    inherit (host) assertions sops;
+    services = { inherit (host.services) fleetHub; };
+  };
+  linuxOptions = {
+    options = {
+      inherit assertions;
+      users.users = attrs;
+      users.groups = attrs;
+      systemd.services = attrs;
+      systemd.mounts = opt (types.listOf types.raw) [];
+      sops.secrets = opt (types.attrsOf (types.submodule ({ name, ... }: {
+        options = {
+          path = opt types.str "/run/secrets/${name}";
+          owner = opt types.str "root";
+          group = opt types.str "root";
+          mode = opt types.str "0400";
+          restartUnits = opt (types.listOf types.str) [];
+        };
+      }))) {};
+    };
+  };
+  ws = eval [ linuxOptions linux ];
+  summary = cfg: let
+    proxy = cfg.systemd.services.fleet-llm-proxy;
+    hub = cfg.systemd.services.fleet-hub;
+  in {
+    errors = failed cfg;
+    env = proxy.environment;
+    credentials = proxy.serviceConfig.LoadCredential;
+    workerCredentials = hub.serviceConfig.LoadCredential;
+    secrets = builtins.attrNames cfg.sops.secrets;
+  };
+  provider = vertexFile: project: oauth: ssh: summary (eval [ linuxOptions ./modules/services/fleet-hub.nix {
+    services.fleetHub = {
+      enable = true;
+      vertexCredentialsFile = vertexFile;
+      vertexProject = project;
+      copilotOAuthFile = oauth;
+      sshKeyFiles = ssh;
+      allowedModelsJson = ./host.pub;
+      workersJson = ./host.pub;
+      allowedClientUids = [ 1000 ];
+    };
+  } ]);
+  enabled = mac.users.users ? fleet-worker;
+  dropins = lib.mapAttrs (_: v: v.text) mac.environment.etc;
+  rawHost = import ./machines/tlamini.nix { inherit inputs lib pkgs; };
+  parse = import ./lib/ed25519.nix;
+  pub = builtins.readFile ./worker.pub;
+  payload = builtins.elemAt (lib.splitString " " pub) 1;
+  length = builtins.stringLength payload;
+in {
+  config = summary ws // {
+    macErrors = failed mac;
+    inherit enabled dropins;
+    knownUsers = mac.users.knownUsers;
+    packages = map lib.getName mac.environment.systemPackages;
+    policy = ws.services.fleetHub.allowedModelsJson.text;
+    workers = ws.services.fleetHub.workersJson.text;
+  };
+  artifacts = let
+    ssh = dropins."ssh/sshd_config.d/900-fleet-worker.conf";
+    forceLine = lib.findFirst (lib.hasPrefix "ForceCommand ") (throw "ForceCommand missing")
+      (map lib.trim (lib.splitString "\n" ssh));
+    cmd = lib.removePrefix "ForceCommand " forceLine;
+    reset = lib.findFirst (p: lib.getName p == "fleet-worker-reset") (throw "reset package missing")
+      mac.environment.systemPackages;
+  in {
+    shimDrv = let drvs = builtins.attrNames (builtins.getContext ssh);
+      in assert builtins.length drvs == 1; builtins.head drvs;
+    shimPath = cmd;
+    authorizedKeys = mac.users.users.fleet-worker.openssh.authorizedKeys.keys;
+    workerRefs = builtins.attrNames (builtins.getContext ws.services.fleetHub.workersJson.text);
+    workers = ws.services.fleetHub.workersJson.text;
+    reset = reset.text;
+    pre = mac.system.activationScripts.preActivation.text;
+    post = mac.system.activationScripts.postActivation.text;
+    proxy = ws.systemd.services.fleet-llm-proxy.serviceConfig.ExecStart.text;
+    ssh = dropins // {
+      "ssh/sshd_config.d/050-tlamini.conf" = rawHost.environment.etc."ssh/sshd_config.d/050-tlamini.conf".text;
+    };
+  };
+  providers = {
+    vertex = provider "/fixture/vertex" "fixture-project" null {};
+    copilot = provider null null "/fixture/oauth" {};
+    both = provider "/fixture/vertex" "fixture-project" "/fixture/oauth" {};
+    neither = { errors = (provider null null null {}).errors; };
+    halfFile = { errors = (provider "/fixture/vertex" null "/fixture/oauth" {}).errors; };
+    halfProject = { errors = (provider null "fixture-project" null {}).errors; };
+  };
+  credentialPath = let
+    paths = {
+      etc = "/etc/fleet-fixture/key";
+      run = "/run/secrets/fleet-fixture/key";
+      sibling = "/nix/store-credentials/fleet-fixture/key";
+      root = "/nix/store";
+      store = "/nix/store/fixture/key";
+      context = builtins.appendContext paths.run (builtins.getContext "${package}");
+    };
+    select = name: fallback: let parts = lib.splitString ":" caseName; in
+      if builtins.head parts == name then paths.${builtins.elemAt parts 1} else fallback;
+    cfg = provider (select "vertexCredentialsFile" paths.etc) "fixture-project"
+      (select "copilotOAuthFile" paths.etc) { fixture = select "sshKeyFiles" paths.etc; };
+  in {
+    inherit (cfg) credentials workerCredentials;
+  };
+  keys = {
+    inherit payload;
+    plain = parse ("ssh-ed25519 " + payload);
+    comment = parse pub;
+    nullKey = parse null;
+    rsa = parse ("ssh-rsa " + payload);
+    multiline = parse (pub + "\nsecond");
+    options = parse ("restrict " + pub);
+    short = parse ("ssh-ed25519 " + builtins.substring 0 (length - 1) payload);
+    long = parse ("ssh-ed25519 " + payload + "A");
+    badChar = parse ("ssh-ed25519 " + builtins.substring 0 25 payload + "!" + builtins.substring 26 (length - 26) payload);
+  };
+}.${query}
+NIX
+
+evaluate() {
+  FLEET_SOURCE=$2 FLEET_CASE=$3 FLEET_QUERY=$4 \
+    nix_test eval --offline --impure --json --file "$1/eval.nix" --apply 'f: f {
+      source = builtins.getEnv "FLEET_SOURCE"; caseName = builtins.getEnv "FLEET_CASE";
+      query = builtins.getEnv "FLEET_QUERY";
+    }'
+}
+force_toggle() {
+  local file=$1 option=$2 value=false
+  if (( $3 )); then value=true; fi
+  awk -v opt="$option" -v value="$value" '
+    $0 ~ ("^[[:space:]]*" opt " = (true|false);$") { sub(/(true|false);$/, value ";"); hits++ }
+    { print }
+    END { if (hits != 1) exit 1 }
+  ' "$file" > "$file.next" || fail "expected exactly one boolean toggle: $option"
+  mv -- "$file.next" "$file"
+}
+# Complete 2^3 matrix; no mutable shared toggle files between states.
+for worker in 0 1; do for remote in 0 1; do for copilot in 0 1; do
+  state=$T/f$worker$remote$copilot
+  cp -R -- "$fixture" "$state"
+  force_toggle "$state/machines/tlamini-fleet-worker.nix" enableFleetWorker "$worker"
+  force_toggle "$state/machines/amd-ws.nix" enableFleetTlamini "$remote"
+  force_toggle "$state/machines/amd-ws.nix" enableFleetCopilot "$copilot"
+done; done; done
+
+artifacts() {
+  local cfg=$T/raw/artifacts.json name drv
+  evaluate "$T/f111" "${current_pi:-$T/no-runtime}" good artifacts > "$cfg" || fail 'Fleet script evaluation'
+  drv=$(jq -er '.shimDrv | select(test("^/nix/store/[a-z0-9]+-[A-Za-z0-9._+-]+\\.drv$"))' "$cfg")
+  nix_test derivation show --offline "$drv" | jq -erj '
+    (.derivations // .) | to_entries | if length != 1 then error("expected one shim derivation") else .[0].value end
+    | .structuredAttrs.text // .env.text // (.env.__json | fromjson | .text) | select(type == "string" and length > 0)
+  ' > "$T/raw/shim" || fail 'cannot extract generated forced command'
+  for name in reset proxy; do jq -erj --arg name "$name" '.[$name]' "$cfg" > "$T/raw/$name"; done
+  for name in pre post; do
+    { printf '#!/usr/bin/env bash\n'; jq -erj --arg name "$name" '.[$name]' "$cfg"; } > "$T/raw/$name"
+  done
+}
+
+# Closed-world relocation: the table has exact counts by path family (including
+# comments and PATH entries), longest prefixes first. Any new path or syntax
+# needs review before the harness can execute the artifact. Never run raw text.
+scan_relocated() {
+  awk -v root="$2" '
+    NR == 1 && /^#!(\/usr\/bin\/env bash|\/nix\/store\/[a-z0-9]+-[A-Za-z0-9._+-]+\/bin\/bash)$/ { next }
+    {
+      s = $0
+      if (s ~ /(^|\/)\.\.([\/"\047[:space:]]|$)/) bad = 1
+      while (i = index(s, root "/")) {
+        a = substr(s, 1, i - 1); b = substr(s, i + length(root) + 1)
+        sub(/^[A-Za-z0-9_.\/-]*/, "", b); s = a "@" b
+      }
+      gsub(/\/dev\/null([^A-Za-z0-9_.\/-]|$)/, "@", s)
+      # These are suffixes of validated fixture paths or the launchd domain,
+      # not filesystem roots. Do not ignore arbitrary variable-prefixed paths.
+      gsub(/\$home\/(\.ipc|\.tmp)/, "@", s)
+      gsub(/\$point\//, "@", s)
+      gsub(/user\/\$uid/, "@", s)
+      if (s ~ /\//) bad = 1
+      if (bad) { printf "unrelocated or unsafe path at line %d\n", NR > "/dev/stderr"; exit 1 }
+    }
+  ' "$1"
+}
+relocate() {
+  local name=$1 root=$2 run=$3 counts
+  case $name in
+    # store tools (not shebang), Data prefix, Users, var/db, var/empty,
+    # usr/bin, usr/sbin, bin, sbin, literal mount root
+    reset) counts='2 1 18 2 0 17 3 5 1 1' ;;
+    shim)  counts='2 0 5 1 2 9 1 2 1 0' ;;
+    pre)   counts='0 0 3 0 0 4 0 0 0 0' ;;
+    post)  counts='0 0 9 2 0 5 4 1 0 0' ;;
+    *) fail 'no relocation profile' ;;
+  esac
+  awk -v root="$root" -v counts="$counts" -v name="$name" '
+    BEGIN { split(counts, expected) }
+    NR == 1 && /^#!/ { print; next }
+    {
+      # A sentinel avoids re-replacing the /bin component of /usr/bin or
+      # of an interpolated Nix store package. Process every match on a line.
+      if (index($0, "@FLEET@")) exit 2
+      n[1] += gsub(/\/nix\/store\/[a-z0-9]+-empty-directory\/bin\/pi-worker-shim/, "@FLEET@/runtime/pi-worker-shim")
+      n[1] += gsub(/\/nix\/store\/[a-z0-9]+-bash-[A-Za-z0-9._+-]+\/bin:/, "@FLEET@/pi~bin:")
+      n[1] += gsub(/\/nix\/store\/[a-z0-9]+-(coreutils|flock)-[A-Za-z0-9._+-]+\/bin:/, "@FLEET@/path:")
+      n[2] += gsub(/\/System\/Volumes\/Data/, "@FLEET@/System/Volumes/Data")
+      n[3] += gsub(/\/Users/, "@FLEET@/Users")
+      n[4] += gsub(/\/var\/db/, "@FLEET@/var/db")
+      n[5] += gsub(/\/var\/empty/, "@FLEET@/var/empty")
+      n[6] += gsub(/\/usr\/bin/, "@FLEET@~usr~bin")
+      n[7] += gsub(/\/usr\/sbin/, "@FLEET@~usr~sbin")
+      n[8] += gsub(/\/bin/, "@FLEET@/bin")
+      n[9] += gsub(/\/sbin/, "@FLEET@/sbin")
+      n[10] += gsub(/ on \/ \(/, " on @FLEET@/ (")
+      gsub(/~usr~sbin/, "/usr/sbin"); gsub(/~usr~bin/, "/usr/bin")
+      gsub(/~bin/, "/bin")
+      gsub(/@FLEET@/, root)
+      print
+    }
+    END {
+      for (i = 1; i <= 10; i++) if (n[i]+0 != expected[i]) {
+        printf "%s: relocation count %d got %d expected %d\n", name, i, n[i], expected[i] > "/dev/stderr"
+        err = 1
+      }
+      if (err) exit 1
+    }
+  ' "$T/raw/$name" > "$root/$name.$run.ready" || fail "relocation count changed: $name"
+  scan_relocated "$root/$name.$run.ready" "$root" || fail "refusing to execute $name"
+}
+
+guard_test() {
+  local path
+  for path in /etc/passwd /usr/bin/kill /dev/null/extra / /tmp/other; do
+    printf '#!/usr/bin/env bash\nprintf "%%s" "%s"\n' "$path" > "$T/unrelocated"
+    if scan_relocated "$T/unrelocated" "$T/example" 2>"$T/guard.err"; then
+      fail 'relocation guard accepted an unrelocated path'
+    fi
+    grep -Fxq 'unrelocated or unsafe path at line 2' "$T/guard.err" || fail 'guard failed for wrong reason'
+  done
+  pass 'relocation guard rejects unrelocated paths before execution'
+}
+
+# One recording dispatcher for the macOS interfaces. Only the harness calls
+# real Linux rm/chmod/install, on fixed canonical fixture paths. No live
+# process, Directory Services, launchd, mount, ownership or sudo operations.
+make_dispatcher() {
+  local command
+  {
+    printf '#!%s\n' "$BASH"
+    printf 'export PATH=%q\n' "$PATH"
+    cat <<'STUB'
+set -euo pipefail
+(( EUID != 0 )) || exit 99
+home=$R/Users/fleet-worker
+marker=$R/var/db/fleet-worker-resetting
+name=${0##*/}
+log=$R/log.$RUN
+bad() { printf 'unexpected stub usage: %s\n' "$name" >> "$R/invalid"; exit 99; }
+match() { [[ $* == "$want" ]] || bad; }
+mark() {
+  local marker_state=absent
+  [[ ! -f $marker || -L $marker ]] || marker_state=present
+  printf '%s %s\n' "$marker_state" "$*" >> "$log"
+}
+plain() { [[ -O $1 && ! -L $1 && $(realpath -e -- "$1") == "$1" ]]; }
+worker_uid=503; [[ $CASE != wrong-uid ]] || worker_uid=504
+case $name in
+  id)
+    case $* in
+      '-u fleet-worker') echo "$worker_uid" ;;
+      '-u terrencelam') if [[ $CASE == admin-uid ]]; then echo 503; else echo 501; fi ;;
+      '-u')
+        if [[ $ROLE == reset ]]; then
+          if [[ $CASE == non-root ]]; then echo 1000; else echo 0; fi
+        else echo "$worker_uid"; fi ;;
+      '-un') if [[ $CASE == wrong-user ]]; then echo outsider; else echo fleet-worker; fi ;;
+      '-Gn fleet-worker')
+        case $CASE in admin-listed) echo 'staff admin';; empty-groups) :;; group-error) exit 2;; *) echo staff;; esac ;;
+      *) bad ;;
+    esac ;;
+  dscl)
+    case $* in
+      ". -list $R/Users UniqueID")
+        printf 'agent 502\nterrencelam 501\n'
+        [[ $CASE == no-account || $CASE == other-owner ]] || printf 'fleet-worker %s\n' "$worker_uid"
+        if [[ $CASE == shared-uid || $CASE == other-owner ]]; then echo 'outsider 503'; fi ;;
+      ". -read $home NFSHomeDirectory")
+        if [[ $CASE == wrong-home ]]; then printf 'NFSHomeDirectory: %s/elsewhere\n' "$R"
+        else printf 'NFSHomeDirectory: %s\n' "$home"; fi ;;
+      ". -passwd $home fixture-only") mark passwd ;;
+      *) bad ;;
+    esac ;;
+  dseditgroup) case $* in
+    '-o checkmember -m fleet-worker admin') [[ $CASE == admin ]] ;;
+    '-o read com.apple.access_ssh') [[ -f $R/access-group ]] ;;
+    '-o checkmember -m fleet-worker com.apple.access_ssh') [[ -f $R/access-member ]] ;;
+    '-o edit -a fleet-worker -t user com.apple.access_ssh')
+      [[ -f $R/access-group ]] || bad
+      mark ssh-grant; : > "$R/access-member" ;;
+    *) bad ;;
+  esac ;;
+  openssl) want='rand -base64 33'; match "$@"; echo fixture-only ;;
+  stat)
+    [[ $# == 3 && $1 == -f ]] || bad
+    case $2:$3 in
+      "%u:$R/Users"|"%u:$R/var/db/fleet-worker-reset.lock"|"%u:$marker") echo 0 ;;
+      "%u:$home") if [[ -f $R/root-owned ]]; then echo 0; else echo "$worker_uid"; fi ;;
+      "%u %Lp:$home"|"%u %Lp:$home/.ipc"|"%u %Lp:$home/.tmp")
+        printf '%s %s\n' "$worker_uid" "$(stat -c '%a' -- "$3")" ;;
+      *) bad ;;
+    esac ;;
+  ls)
+    want="-lde $home"; match "$@"
+    echo 'drwx------ fleet-worker staff home'
+    if [[ $CASE == acl ]]; then echo ' 0: fixture ACL entry'; fi ;;
+  crontab)
+    case $* in
+      '-r -u fleet-worker')
+        mark cron-remove
+        if [[ $CASE == pause ]]; then
+          : > "$R/paused"
+          released=0
+          for ((i=0; i<200 && ! released; i++)); do
+            if [[ -f $R/release ]]; then released=1; else sleep .025; fi
+          done
+          (( released )) || bad
+        fi ;;
+      '-l -u fleet-worker')
+        case $CASE in
+          crontab-present) echo fixture-crontab ;;
+          crontab-error) echo 'crontab: permission denied' >&2; exit 1 ;;
+          cron-late)
+            if grep -Fq ' no-processes' "$log" && [[ $(grep -c ' cron-remove$' "$log") -lt 3 ]]; then
+              mark cron-reappeared; echo fixture-crontab; exit 0
+            fi ;;
+        esac
+        mark cron-absent; echo 'crontab: no crontab for fleet-worker' >&2; exit 1 ;;
+      *) bad ;;
+    esac ;;
+  launchctl)
+    case $* in
+      'bootout user/503') mark bootout; : > "$R/launch-poll.$RUN" ;;
+      'print user/503')
+        case $CASE in
+          launch-present) exit 0 ;;
+          launch-error) exit 5 ;;
+          launch-late)
+            if grep -Fq ' no-processes' "$log" && [[ $(grep -c ' bootout$' "$log") -lt 3 ]]; then
+              mark launch-reappeared; exit 0
+            fi ;;
+          launch-delayed)
+            if [[ ! -s $R/launch-poll.$RUN ]]; then
+              mark launch-not-yet-gone; echo seen > "$R/launch-poll.$RUN"; exit 0
+            fi ;;
+        esac
+        mark launch-absent; exit 112 ;;
+      *) bad ;;
+    esac ;;
+  pkill) want='-9 -u 503'; match "$@"; mark pkill ;;
+  kill) mark kill; bad ;;
+  pgrep)
+    want='-u 503'; match "$@"
+    case $CASE in
+      process-present) exit 0 ;;
+      process-error) exit 2 ;;
+      process-late)
+        if [[ $(grep -c ' cron-absent$' "$log") -ge 2 && $(grep -c ' launch-absent$' "$log") -ge 2 ]]; then
+          mark process-reappeared; exit 0
+        fi ;;
+    esac
+    mark no-processes; exit 1 ;;
+  mount)
+    [[ $# == 0 ]] || bad
+    printf 'fixture-root on %s/ (apfs, local)\n' "$R"
+    case $CASE in
+      mount-exact) printf 'fixture-home on %s (apfs, local)\n' "$home" ;;
+      mount-users) printf 'fixture-child on %s/child (apfs, local)\n' "$home" ;;
+      mount-data) printf 'fixture-child on %s/System/Volumes/Data%s/child (apfs, local)\n' "$R" "$home" ;;
+    esac ;;
+  chown)
+    plain "$home" || bad
+    case $* in
+      "-h root:wheel $home") mark root-own; : > "$R/root-owned" ;;
+      "-h 503:20 $home") mark worker-own; rm -- "$R/root-owned" ;;
+      *) bad ;;
+    esac ;;
+  chmod)
+    plain "$home" || bad
+    case $* in "-h 0700 $home"|"0700 $home") mark chmod-home; chmod 0700 -- "$home";; *) bad;; esac ;;
+  rm)
+    case $* in
+      "-rfx -- $home") plain "$home" || bad; mark delete-home; rm -rf --one-file-system -- "$home" ;;
+      "-f -- $marker") [[ ! -L $marker ]] || bad; mark clear-marker; rm -f -- "$marker" ;;
+      *) bad ;;
+    esac ;;
+  install|sudo)
+    plain "$R/Users" || bad
+    case $name:$* in
+      "install:-d -m 0700 -o root -g wheel $home")
+        [[ ! -e $home && ! -L $home ]] || bad
+        mark create-home; install -d -m 0700 -- "$home"; : > "$R/root-owned" ;;
+      "install:-d -m 0700 -o 503 -g 20 $home/.ipc $home/.tmp")
+        plain "$home" && [[ ! -L $home/.ipc && ! -L $home/.tmp ]] || bad
+        mark create-private; install -d -m 0700 -- "$home/.ipc" "$home/.tmp" ;;
+      "sudo:-n -u fleet-worker -- $R/usr/bin/install -d -m 0700 $home/".ipc|\
+      "sudo:-n -u fleet-worker -- $R/usr/bin/install -d -m 0700 $home/".tmp)
+        plain "$home" && [[ ! -L ${!#} ]] || bad
+        mark prepare-private; install -d -m 0700 -- "${!#}" ;;
+      *) bad ;;
+    esac ;;
+  sleep) case $* in 0.5|1) :;; *) bad;; esac ;;
+  *) bad ;;
+esac
+STUB
+  } > "$T/dispatch"
+  chmod 0700 -- "$T/dispatch"
+  for command in env awk realpath; do ln -s -- "$(type -P "$command")" "$T/host-$command"; done
+  cat > "$T/shim.body" <<'STUB'
+set -eu
+# Linux exposes the exact inherited env, not Bash's synthesized shell env.
+# Write observations beside the relocated cwd even when the env was cleared.
+printf '%s\n' "$PWD" > ../../shim.cwd
+printf '%s\0' "$@" > ../../shim.argv
+while IFS= read -r -d '' entry; do printf '%s\n' "$entry"; done < "/proc/$$/environ" > ../../shim.env
+STUB
+}
+
+sandbox() {
+  R=$(mktemp -d -- "$T/mac.XXXXXX")
+  H=$R/Users/fleet-worker M=$R/var/db/fleet-worker-resetting L=$R/var/db/fleet-worker-reset.lock
+  mkdir -p -- "$H"/{.ipc,.tmp} "$R"/{bin,sbin,usr/bin,usr/sbin,path,runtime,pi/bin,var/db,var/empty}
+  printf 'old data\n' > "$H/old"
+  printf 'ipc sentinel\n' > "$H/.ipc/old"
+  printf 'tmp sentinel\n' > "$H/.tmp/old"
+  local cmd
+  for cmd in usr/bin/{id,dscl,stat,pgrep,pkill,kill,crontab,install,sudo,openssl} \
+    usr/sbin/{dseditgroup,chown} bin/{ls,launchctl,chmod,rm,kill} sbin/mount path/sleep; do
+    ln -s -- "$T/dispatch" "$R/$cmd"
+  done
+  for cmd in env awk; do ln -s -- "$T/host-$cmd" "$R/usr/bin/$cmd"; done
+  ln -s -- "$T/host-realpath" "$R/path/realpath"
+  if [[ -n $flock_bin ]]; then ln -s -- "$flock_bin" "$R/path/flock"; fi
+  { printf '#!%s\n' "$BASH"; cat -- "$T/shim.body"; } > "$R/runtime/pi-worker-shim"
+  chmod 0700 -- "$R/runtime/pi-worker-shim"
+}
+invoke() {
+  local script=$1 scenario=$2 run=$3 status=0
+  shift 3
+  require_non_root
+  relocate "$script" "$R" "$run"
+  # The recording shim's cwd must be selected by the wrapper, not the test.
+  (
+    cd -- "$R"
+    "$R/usr/bin/env" -i LC_ALL=C PATH="$R/path" R="$R" ROLE="$script" CASE="$scenario" RUN="$run" \
+      SSH_ORIGINAL_COMMAND='inert test input' FLEET_TEST_INJECTED='inert test input' \
+      "$BASH" -euo pipefail "$R/$script.$run.ready" "$@"
+  ) > "$R/out.$run" 2> "$R/err.$run" || status=$?
+  [[ ! -e $R/invalid ]] || fail "stub contract violated by $script/$scenario"
+  return "$status"
+}
+# Every expected refusal must take its own error path, not an overlapping guard.
+refusal() {
+  local script=$1 scenario=$2 status=$3 run=${4:-main} reason
+  case $script/$scenario in
+    reset/non-root) reason='must run as root' ;;
+    reset/arguments) reason='usage: fleet-worker-reset' ;;
+    reset/lock-symlink) reason='missing or is not a regular file' ;;
+    reset/wrong-uid) reason='unexpected uid' ;;
+    reset/admin-uid) reason='shares its uid with the admin account' ;;
+    reset/shared-uid) reason='and no other account' ;;
+    reset/wrong-home) reason="home directory of 'fleet-worker' is not" ;;
+    reset/home-symlink|shim/home-symlink) reason='/fleet-worker is not a plain directory' ;;
+    reset/process-*) reason='are still running, or pgrep failed' ;;
+    reset/crontab-*|reset/cron-late) reason="crontab of 'fleet-worker' could not be removed or verified" ;;
+    reset/launch-*) reason='launchd did not report the user domain as gone' ;;
+    reset/mount-*) reason='mounted at or below' ;;
+    reset/concurrent) reason='another fleet-worker-reset is probably running' ;;
+    shim/arguments) reason='no arguments are accepted' ;;
+    shim/marker*) reason='a reset is running or has failed' ;;
+    shim/wrong-user) reason='must run as fleet-worker' ;;
+    shim/wrong-uid) reason='unexpected uid' ;;
+    shim/shared-uid) reason='must belong to exactly one account' ;;
+    shim/home-mode) reason='/fleet-worker must be owned by this user with mode 0700' ;;
+    shim/acl) reason='has an access control list' ;;
+    shim/ipc-missing|shim/ipc-symlink) reason='/.ipc is not a plain directory' ;;
+    shim/tmp-missing|shim/tmp-symlink) reason='/.tmp is not a plain directory' ;;
+    shim/ipc-mode) reason='/.ipc must be owned by this user with mode 0700' ;;
+    shim/tmp-mode) reason='/.tmp must be owned by this user with mode 0700' ;;
+    pre/other-owner) reason='another account already has uid' ;;
+    pre/wrong-uid) reason='does not have uid' ;;
+    pre/home-symlink|post/home-symlink) reason='must not be a symlink' ;;
+    */admin|*/admin-listed) reason='must not be in the admin group' ;;
+    */empty-groups|*/group-error) reason='cannot determine the groups' ;;
+    *) fail "missing refusal expectation for $script/$scenario" ;;
+  esac
+  if [[ $script/$scenario == reset/arguments ]]; then
+    [[ $status == 2 ]] || fail "$script/$scenario did not refuse (status $status)"
+  else
+    [[ $status == 1 ]] || fail "$script/$scenario did not refuse (status $status)"
+  fi
+  grep -Fq -- "$reason" "$R/err.$run" || fail "$script/$scenario stderr omitted: $reason"
+}
+expect() {
+  local wanted=$1 script=$2 scenario=$3 status=0
+  shift 3
+  invoke "$script" "$scenario" main "$@" || status=$?
+  if [[ $wanted == refuse ]]; then
+    refusal "$script" "$scenario" "$status"
+  else
+    [[ $status == 0 ]] || fail "$script/$scenario did not succeed (status $status)"
+  fi
+}
+snapshot() {
+  ( cd -- "$R"; find "$@" -printf '%p %y %m %i %l\n' | sort
+    find "$@" -type f -print0 | sort -z | xargs -0r sha256sum -- )
+}
+arrange() {
+  case $1 in
+    arguments) argv=(unexpected) ;;
+    lock-symlink) ln -s -- "$R/missing" "$L" ;;
+    home-symlink) mv -- "$H" "$R/original"; ln -s -- "$R/original" "$H" ;;
+    marker) : > "$M" ;;
+    marker-dangling) ln -s -- "$R/missing" "$M" ;;
+    home-mode) chmod 0755 -- "$H" ;;
+    ipc-missing|tmp-missing) mv -- "$H/.${1%-*}" "$R/saved" ;;
+    ipc-symlink|tmp-symlink)
+      mv -- "$H/.${1%-*}" "$R/saved"; ln -s -- "$R/saved" "$H/.${1%-*}" ;;
+    ipc-mode|tmp-mode) chmod 0755 -- "$H/.${1%-*}" ;;
+  esac
+}
+reset_refusals() {
+  local scenario before
+  local -a argv=()
+  for scenario in non-root arguments lock-symlink wrong-uid shared-uid admin-uid admin admin-listed \
+    empty-groups group-error wrong-home home-symlink; do
+    sandbox
+    argv=()
+    [[ $scenario == lock-symlink ]] || : > "$L"
+    arrange "$scenario"
+    before=$(snapshot Users var/db)
+    expect refuse reset "$scenario" "${argv[@]}"
+    [[ $(snapshot Users var/db) == "$before" && ! -s $R/log.main ]] || fail "reset/$scenario changed state"
+  done
+  pass 'reset: identity, group and home refusals leave home, lock and marker untouched'
+}
+reset_failures() {
+  local scenario before
+  for scenario in process-present process-error crontab-present crontab-error launch-present launch-error mount-exact mount-users mount-data; do
+    sandbox
+    before=$(snapshot Users)
+    expect refuse reset "$scenario"
+    [[ -f $M && ! -L $M && $(snapshot Users) == "$before" ]] || fail "reset/$scenario lost marker or changed home"
+    ! grep -Eq 'delete-home|clear-marker' "$R/log.main" || fail "reset/$scenario attempted deletion"
+  done
+  pass 'reset: nine failed verification paths retain the reset marker and old home'
+}
+assert_reset_result() {
+  local run=$1 actions
+  [[ ! -e $M && ! -L $M && -f $L && ! -L $L ]] || fail 'reset did not clear marker and retain lock'
+  [[ $(find "$H" -printf '%P:%y:%m\n' | sort) == $'.ipc:d:700\n.tmp:d:700\n:d:700' ]] \
+    || fail 'reset did not recreate exactly three empty 0700 directories'
+  # Verify both observed removals and absence checks before killing, and again
+  # after quiescence. Poll counts and crontab-vs-launchd order are incidental.
+  awk '
+    $2 == "cron-remove" { cr = NR }
+    $2 == "bootout" { lr = NR }
+    $2 == "cron-absent" { cv = NR }
+    $2 == "launch-absent" { lv = NR }
+    $2 == "pkill" {
+      if (!killed && !(cr && lr && cv > cr && lv > lr)) exit 1
+      killed = 1
+      quiet = final = 0
+    }
+    $2 == "no-processes" && killed {
+      if (!quiet) quiet = NR
+      final = NR
+    }
+    END { if (!(quiet && cr > quiet && lr > quiet && cv > cr && lv > lr && final > cv && final > lv)) exit 1 }
+  ' "$R/log.$run" || fail 'reset scheduler removal/verification and process-check ordering'
+  # These are observed effects, not private helper calls. All modifications
+  # must see the marker, and ownership handover follows child creation.
+  if grep -q '^absent ' "$R/log.$run"; then fail 'reset modified the fixture with no marker'; fi
+  actions=$(grep -E ' (root-own|delete-home|create-home|create-private|worker-own|clear-marker)$' "$R/log.$run")
+  [[ $actions == $'present root-own\npresent delete-home\npresent create-home\npresent create-private\npresent worker-own\npresent clear-marker' \
+    && $(tail -n1 -- "$R/log.$run") == 'present clear-marker' ]] || fail 'reset ownership, deletion, or final marker ordering'
+}
+reset_success() {
+  sandbox
+  expect ok reset good
+  assert_reset_result main
+  sandbox
+  expect ok reset launch-delayed
+  grep -Fxq 'present launch-not-yet-gone' "$R/log.main" || fail 'delayed launchd fixture did not require a retry'
+  assert_reset_result main
+  sandbox
+  expect refuse reset process-error
+  [[ -f $M ]] || fail 'rerun setup did not leave the marker'
+  local lock_id
+  lock_id=$(stat -c '%d:%i' -- "$L")
+  expect ok reset good
+  assert_reset_result main
+  [[ $(stat -c '%d:%i' -- "$L") == "$lock_id" ]] || fail 'successful rerun replaced the lock inode'
+  pass 'reset: clean success, delayed launchd polling and recovery; marker removed last'
+}
+reset_rechecks() {
+  local scenario event status
+  for scenario in cron-late launch-late process-late; do
+    sandbox
+    status=0
+    invoke reset "$scenario" main || status=$?
+    case $scenario in
+      cron-late) event=cron-reappeared ;;
+      launch-late) event=launch-reappeared ;;
+      process-late) event=process-reappeared ;;
+    esac
+    grep -Fxq "present $event" "$R/log.main" || fail "reset/$scenario never detected the late state"
+    if [[ $status == 0 && $scenario != process-late ]]; then
+      assert_reset_result main
+    else
+      refusal reset "$scenario" "$status"
+      if [[ ! -f $M || -L $M ]] || grep -q ' clear-marker$' "$R/log.main"; then
+        fail "reset/$scenario cleared the marker after failed verification"
+      fi
+    fi
+  done
+  pass 'reset: detects late crontab, launchd domain and process reappearance'
+}
+concurrency() {
+  local child i second=0 first=0 before after
+  sandbox
+  invoke reset pause first &
+  child=$!
+  for ((i=0; i<200; i++)); do
+    [[ ! -f $R/paused ]] || break
+    sleep .025
+  done
+  [[ -f $R/paused && -f $M ]] || { : > "$R/release"; wait "$child" || :; fail 'first reset did not reach the gate'; }
+  before=$(snapshot Users var/db)
+  invoke reset good second || second=$?
+  after=$(snapshot Users var/db)
+  : > "$R/release"
+  wait "$child" || first=$?
+  refusal reset concurrent "$second" second
+  [[ $before == "$after" && ! -s $R/log.second ]] \
+    || fail 'concurrent reset did not reject without disturbing first reset marker/home'
+  [[ $first == 0 ]] || fail 'first concurrent reset did not finish'
+  assert_reset_result first
+  pass 'reset: two processes contend on the real flock; only first modifies state'
+}
+wrapper() {
+  local scenario
+  local -a argv=()
+  for scenario in arguments marker marker-dangling wrong-user wrong-uid shared-uid admin-listed empty-groups group-error \
+    home-symlink home-mode acl ipc-missing ipc-symlink ipc-mode tmp-missing tmp-symlink tmp-mode; do
+    sandbox
+    argv=()
+    arrange "$scenario"
+    expect refuse shim "$scenario" "${argv[@]}"
+    [[ ! -s $R/out.main && ! -e $R/shim.argv ]] || fail "wrapper/$scenario spoke on stdout or entered shim"
+  done
+  sandbox
+  expect ok shim good
+  [[ ! -s $R/out.main && $(<"$R/shim.cwd") == "$R/var/empty" ]] || fail 'wrapper success: protocol stdout or cwd'
+  printf '%s\0' --stdio --ipc-base-dir "$H/.ipc" | cmp -s -- - "$R/shim.argv" || fail 'wrapper passed wrong argv'
+  printf '%s\n' "HOME=$H" USER=fleet-worker LOGNAME=fleet-worker LC_ALL=C "TMPDIR=$H/.tmp" \
+    PI_TELEMETRY=0 PI_SKIP_VERSION_CHECK=1 "PATH=$R/pi/bin:$R/usr/bin:$R/bin:$R/usr/sbin:$R/sbin" \
+    | sort | cmp -s -- - <(sort -- "$R/shim.env") || fail 'wrapper passed an incorrect or unsanitized environment'
+  pass 'wrapper: 18 silent refusals and exact exec argv, environment and cwd'
+}
+activation() {
+  local scenario before
+  for scenario in other-owner wrong-uid admin-listed empty-groups group-error home-symlink; do
+    sandbox; arrange "$scenario"
+    expect refuse pre "$scenario"
+  done
+  sandbox; expect ok pre no-account
+  sandbox; expect ok pre good
+  for scenario in admin admin-listed empty-groups group-error home-symlink; do
+    sandbox; arrange "$scenario"; : > "$R/access-group"
+    expect refuse post "$scenario"
+    if [[ -e $R/access-member ]] || { [[ -e $R/log.main ]] && grep -Eq ' (ssh-grant|passwd)$' "$R/log.main"; }; then
+      fail "post/$scenario granted access_ssh or changed the password"
+    fi
+  done
+  sandbox; arrange marker
+  chmod 0755 -- "$H/.ipc" "$H/.tmp"
+  before=$(snapshot Users/fleet-worker/.ipc Users/fleet-worker/.tmp)
+  expect ok post good
+  [[ $(snapshot Users/fleet-worker/.ipc Users/fleet-worker/.tmp) == "$before" && -f $M ]] \
+    || fail 'postActivation touched private dirs or marker during reset'
+  sandbox
+  chmod 0755 -- "$H/.ipc" "$H/.tmp"
+  expect ok post good
+  [[ $(stat -c '%a' -- "$H/.ipc" "$H/.tmp") == $'700\n700' ]] || fail 'postActivation did not normally prepare dirs'
+  [[ ! -e $R/access-member ]] || fail 'postActivation granted membership in an absent group'
+  sandbox; : > "$R/access-group"
+  expect ok post good
+  [[ -f $R/access-member && $(grep -c ' ssh-grant$' "$R/log.main") == 1 ]] \
+    || fail 'postActivation did not grant access_ssh exactly once'
+  invoke post good member || fail 'postActivation failed for a current access_ssh member'
+  ! grep -q ' ssh-grant$' "$R/log.member" || fail 'postActivation re-added a current access_ssh member'
+  pass 'activation: account preflight, fail-closed postflight, idempotent SSH grant, and private-dir reset gate'
+}
+
+nix_keys() {
+  evaluate "$fixture" "$T/no-runtime" good keys | jq -e '
+    .plain == .payload and .comment == .payload and
+    ([.nullKey,.rsa,.multiline,.options,.short,.long,.badChar] == [null,null,null,null,null,null,null])
+  ' >/dev/null || fail 'Ed25519 parser accept/reject matrix'
+  pass 'Ed25519 parser accepts plain/commented keys and rejects seven malformed inputs'
+}
+provider_config() {
+  evaluate "$fixture" "$T/no-runtime" good providers | jq -e '
+    def vertex: {GOOGLE_APPLICATION_CREDENTIALS:"%d/vertex-sa",
+                 ANTHROPIC_VERTEX_PROJECT_ID:"fixture-project", CLOUD_ML_REGION:"global"};
+    def copilot: {FLEET_COPILOT_OAUTH_FILE:"%d/copilot-oauth"};
+    def env: .env | del(.FLEET_LLM_PROXY_POLICY,.FLEET_LLM_PROXY_SOCKET);
+    def good($env; $creds): .errors == [] and env == $env and .credentials == $creds;
+    def half: .errors == ["services.fleetHub: vertexCredentialsFile and vertexProject must both be set when Vertex is enabled."];
+    (.vertex | good(vertex; ["vertex-sa:/fixture/vertex"])) and
+    (.copilot | good(copilot; ["copilot-oauth:/fixture/oauth"])) and
+    (.both | good(vertex + copilot; ["vertex-sa:/fixture/vertex","copilot-oauth:/fixture/oauth"])) and
+    (.neither.errors == ["services.fleetHub: at least one provider must be configured (vertexCredentialsFile + vertexProject, and/or copilotOAuthFile)."]) and
+    (.halfFile | half) and (.halfProject | half)
+  ' >/dev/null || fail 'fleet-hub upstream option/credential/environment matrix'
+  pass 'hub: Vertex-only, Copilot-only, dual, neither and both half-configurations'
+}
+credential_paths() {
+  local option kind prefix stderr=$T/credential.err
+  for option in vertexCredentialsFile copilotOAuthFile sshKeyFiles; do
+    for kind in etc run sibling store root context; do
+      case $kind in
+        etc|run|sibling)
+          case $kind in etc) prefix=/etc;; run) prefix=/run/secrets;; sibling) prefix=/nix/store-credentials;; esac
+          evaluate "$fixture" "$T/no-runtime" "$option:$kind" credentialPath | \
+            jq -e --arg option "$option" --arg path "$prefix/fleet-fixture/key" '
+              def pick($name): if $name == $option then $path else "/etc/fleet-fixture/key" end;
+              .credentials == ["vertex-sa:" + pick("vertexCredentialsFile"), "copilot-oauth:" + pick("copilotOAuthFile")] and
+              .workerCredentials == ["fixture:" + pick("sshKeyFiles")]
+            ' >/dev/null || fail "$option rejected or rewrote the $kind credential path" ;;
+        store|root|context)
+          if evaluate "$fixture" "$T/no-runtime" "$option:$kind" credentialPath >/dev/null 2>"$stderr"; then
+            fail "$option accepted the $kind credential path"
+          fi
+          grep -F 'not of type' "$stderr" | grep -Fq "services.fleetHub.$option" \
+            || fail "$option/$kind did not produce the expected Nix option type error" ;;
+      esac
+    done
+  done
+  pass 'hub: all three credential options accept external paths, reject the store root, descendants and context'
+}
+config_state() {
+  local w=$1 r=$2 c=$3 state=$1$2$3 cfg=$T/config-$1$2$3.json src old=false
+  src=${current_pi:-${old_pi:-$T/no-runtime}}
+  [[ -n $current_pi ]] || old=true
+  evaluate "$T/f$state" "$src" good config > "$cfg" || fail "cannot evaluate state $state"
+  jq -e --argjson w "$w" --argjson r "$r" --argjson c "$c" --argjson old "$old" '
+    def enabled($n; $v): if $n == 1 then [$v] else [] end;
+    (.errors | length) == (if $old then $r + $c else 0 end) and
+    (.macErrors | length) == (if $old then $w else 0 end) and
+    .enabled == ($w == 1) and .knownUsers == enabled($w; "fleet-worker") and
+    .packages == enabled($w; "fleet-worker-reset") and
+    (.dropins | length) == ($w * 2) and
+    .secrets == (["fleet-nixos-worker-key"] + enabled($r; "fleet-tlamini-worker-key") + enabled($c; "fleet-copilot-oauth") | sort) and
+    .workerCredentials == (["fleet_linux_ssh:/run/secrets/fleet-nixos-worker-key"] + enabled($r; "fleet_tlamini_ssh:/run/secrets/fleet-tlamini-worker-key")) and
+    .credentials == (["vertex-sa:/etc/fleet-secrets/vertex-sa.json"] + enabled($c; "copilot-oauth:/run/secrets/fleet-copilot-oauth")) and
+    .env == ({FLEET_LLM_PROXY_SOCKET:"/run/fleet-llm-proxy/proxy.sock", FLEET_LLM_PROXY_POLICY:.env.FLEET_LLM_PROXY_POLICY,
+      GOOGLE_APPLICATION_CREDENTIALS:"%d/vertex-sa", ANTHROPIC_VERTEX_PROJECT_ID:"fixture-project", CLOUD_ML_REGION:"global"}
+      + if $c == 1 then {FLEET_COPILOT_OAUTH_FILE:"%d/copilot-oauth"} else {} end) and
+    (.workers | fromjson | map(.workerId)) == (["fleet-linux"] + enabled($r; "tlamini")) and
+    (.policy | fromjson | .allowedModels | map(.provider + "/" + .modelId) | sort) ==
+      (["anthropic-vertex/claude-opus-5-5","anthropic-vertex/claude-sonnet-5-5"]
+        + enabled($c; "github-copilot/claude-opus-5.6") + enabled($c; "github-copilot/claude-sonnet-5.6")) and
+    (.policy | fromjson | .allowedModels | map(select(.provider == "github-copilot") | [.modelId, .upstreamModelId]) | sort) ==
+      (enabled($c; ["claude-opus-5.6","claude-opus-5.6"]) + enabled($c; ["claude-sonnet-5.6","claude-sonnet-5.6"])) and
+    (.workers | fromjson | map(select(.workerId == "tlamini") | .ssh | del(.knownHostsFile))) ==
+      enabled($r; {hostAlias:"tlamini-mock.example", user:"fleet-worker",
+        identityFile:"/run/credentials/fleet-hub.service/fleet_tlamini_ssh", connectTimeoutSec:3,
+        remoteCommand:["pi-worker-shim","--stdio"]})
+  ' "$cfg" >/dev/null || fail "toggle outputs for state $state"
+  pass "Fleet toggles (worker/hub/Copilot): $state"
+}
+assertions() {
+  local case_name mac hub src=${current_pi:-${old_pi:-$T/no-runtime}}
+  local key='tlamini.fleetWorkerAuthorizedKey must be a valid single-line ssh-ed25519 public key.'
+  local host='tlamini.sshHostPublicKey must be a valid single-line ssh-ed25519 public key.'
+  for case_name in missing-worker invalid-worker missing-host invalid-host reuse reuse-admin collision bad-alias non-string-alias; do
+    mac="" hub=""
+    case $case_name in
+      missing-worker|invalid-worker) mac=$key ;;
+      missing-host|invalid-host) hub=$host ;;
+      reuse|reuse-admin) mac='tlamini: the fleet-worker key must differ from the agent and admin keys.' ;;
+      bad-alias|non-string-alias) hub="tlamini.host must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}, the hub's host alias grammar." ;;
+      collision) mac='tlamini.fleetWorkerUid must be an integer >= 501 that differs from agentUid.' ;;
+    esac
+    evaluate "$T/f111" "$src" "$case_name" config | jq -e --arg mac "$mac" --arg hub "$hub" '
+      def list($s): if $s == "" then [] else [$s] end;
+      def no_version: map(select(contains("needs a pi-config input") | not));
+      (.macErrors | no_version) == list($mac) and (.errors | no_version) == list($hub)
+    ' >/dev/null || fail "expected exact assertion message for $case_name"
+  done
+  pass 'host assertions: missing/invalid keys, agent/admin key reuse, colliding UID, malformed/non-string alias'
+}
+old_assertions() {
+  local state=$1 w=${1:0:1} r=${1:1:1} c=${1:2:1}
+  evaluate "$T/f$state" "$old_pi" good config | jq -e --arg w "$w" --arg r "$r" --arg c "$c" '
+    def gated($n; $msg): if $n == "1" then [$msg + " needs a pi-config input at 8a6ee9e or newer."] else [] end;
+    .macErrors == gated($w; "tlamini: enableFleetWorker") and
+    (.errors | sort) == (gated($r; "amd-ws: enableFleetTlamini") + gated($c; "amd-ws: enableFleetCopilot") | sort)
+  ' >/dev/null || fail "old pi-config assertion(s) missing or incorrect for state $state"
+  pass "old pi-config gates (worker/hub/Copilot): $state"
+}
+parse_runtime() {
+  cat > "$T/parse.ts" <<'TS'
+import { strict as assert } from 'node:assert';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const [, , source, ...configs] = process.argv;
+const { parseWorkerConfigs } = await import(pathToFileURL(join(source, 'fleet/hub/main.ts')).href);
+const { parseProxyPolicyConfig } = await import(pathToFileURL(join(source, 'fleet/llm-proxy/policy.ts')).href);
+for (const file of configs) {
+  const state = /config-([01]{3})\.json$/.exec(file)?.[1];
+  assert.ok(state);
+  const cfg = JSON.parse(readFileSync(file, 'utf8'));
+  const workers = parseWorkerConfigs(JSON.parse(cfg.workers));
+  assert.deepEqual(workers.map(({workerId, isolationProfile}: {workerId: string; isolationProfile: string}) =>
+    [workerId, isolationProfile]), [['fleet-linux', 'shareless-vm'], ...(state[1] === '1' ? [['tlamini', 'darwin-canary-user']] : [])]);
+  const policy = parseProxyPolicyConfig(JSON.parse(cfg.policy));
+  assert.equal(policy.allowedModels.length, state[2] === '1' ? 4 : 2);
+}
+TS
+  timeout 30 "$bun_bin" "$T/parse.ts" "$current_pi" "$T"/config-{000,001,010,011,100,101,110,111}.json \
+    || fail 'current pi-config rejected a generated JSON document or isolation profile'
+  pass 'real pi-config parsers accept both artifacts for all eight toggle states and apply exact isolation profiles'
+}
+static_scripts() {
+  local name
+  for name in reset shim pre post proxy; do "$BASH" -n "$T/raw/$name" || fail "bash -n: $name"; done
+  pass 'bash -n: five generated Fleet script artifacts'
+}
+check_shellcheck() {
+  "$shellcheck_bin" "$T/raw/"{reset,shim,pre,post,proxy} || fail 'ShellCheck warning or error'
+  pass 'ShellCheck: no warnings or errors across five generated Fleet scripts'
+}
+worker_keys() {
+  local cfg=$T/raw/artifacts.json shim key known drv
+  shim=$(jq -er .shimPath "$cfg")
+  # The fixture key's algorithm and blob are authorized; comments are not part of the key.
+  key=$(awk '{ print $1 " " $2 }' "$fixture/worker.pub")
+  jq -e --arg line "restrict,command=\"$shim\" $key" '.authorizedKeys == [$line]' "$cfg" >/dev/null \
+    || fail 'worker authorized_keys line differs from the exact restricted wrapper command and key'
+
+  known=$(jq -er '.workers | fromjson | .[] | select(.workerId == "tlamini") | .ssh.knownHostsFile
+    | select(test("^/nix/store/[a-z0-9]+-[A-Za-z0-9._+-]+$"))' "$cfg")
+  # Read the derivation that produces the exact path passed to SSH; do not
+  # build it or assume its name. Other referenced outputs (e.g. the VM pin)
+  # cannot satisfy the comparison.
+  while IFS= read -r drv; do
+    [[ $drv =~ ^/nix/store/[a-z0-9]+-[A-Za-z0-9._+-]+\.drv$ ]] || fail 'unexpected worker reference'
+    nix_test derivation show --offline "$drv" || fail 'cannot inspect worker reference'
+  done < <(jq -er '.workerRefs[]' "$cfg") | jq -se --arg output "$known" \
+    --arg alias 'tlamini-mock.example' --arg key "$(<"$fixture/host.pub")" '
+      def fields: [scan("[^ \t]+")] | .[:3];
+      [.[] | (.derivations // .)[]
+        | select(.outputs.out.path == $output or .outputs.out.path == ($output | split("/") | last))
+        | (.structuredAttrs.text // .env.text // (.env.__json | fromjson | .text))
+        | sub("\n$"; "") | split("\n") | map(fields)] == [[[$alias] + ($key | fields | .[:2])]]
+    ' >/dev/null || fail 'tlamini worker known-hosts file did not pin the exact mock key under its alias'
+  pass 'worker SSH keys: exact authorized_keys restrictions and alias-pinned known-hosts file'
+}
+ssh_config() {
+  local cfg=$T/raw/artifacts.json sshroot=$T/ssh name user shim
+  mkdir -p -- "$sshroot/on" "$sshroot/off"
+  for name in 050-tlamini 051-fleet-worker 900-fleet-worker; do
+    jq -erj --arg path "ssh/sshd_config.d/$name.conf" '.ssh[$path]' "$cfg" > "$sshroot/on/$name.conf"
+  done
+  cp -- "$sshroot/on/050-tlamini.conf" "$sshroot/off/"
+  ssh-keygen -q -t ed25519 -N '' -C fixture -f "$sshroot/key"
+  for name in on off; do printf 'HostKey %s/key\nInclude %s/%s/*.conf\n' "$sshroot" "$sshroot" "$name" > "$sshroot/$name.conf"; done
+  for user in fleet-worker agent terrencelam; do
+    "$sshd_bin" -T -f "$sshroot/on.conf" -C "user=$user,host=fixture,addr=192.0.2.1" > "$sshroot/$user.on"
+    [[ $(awk 'tolower($1)=="allowusers"{for(i=2;i<=NF;i++) print $i}' "$sshroot/$user.on" | sort) == $'agent\nfleet-worker\nterrencelam' ]] \
+      || fail "sshd AllowUsers for $user"
+    if [[ $user == fleet-worker ]]; then
+      shim=$(jq -er .shimPath "$cfg")
+      for name in "forcecommand $shim" 'permittty no' 'disableforwarding yes' 'permituserrc no' 'maxsessions 1'; do
+        grep -Fixq -- "$name" "$sshroot/$user.on" || fail "sshd worker effective setting: ${name%% *}"
+      done
+    else
+      "$sshd_bin" -T -f "$sshroot/off.conf" -C "user=$user,host=fixture,addr=192.0.2.1" > "$sshroot/$user.off"
+      cmp -s -- <(grep -iv '^allowusers ' "$sshroot/$user.on") <(grep -iv '^allowusers ' "$sshroot/$user.off") \
+        || fail "worker Match leaked settings to $user"
+    fi
+  done
+  pass 'sshd -T: exact AllowUsers and worker restrictions, other users unchanged'
+}
+
+check 'path guard' guard_test
+check 'Ed25519 grammar' nix_keys
+check 'hub providers' provider_config
+check 'hub credential paths' credential_paths
+check 'host assertions' assertions
+for state in 000 001 010 011 100 101 110 111; do
+  check "toggle state $state" config_state "${state:0:1}" "${state:1:1}" "${state:2:1}"
+  if [[ -n $old_pi ]]; then check "old input state $state" old_assertions "$state"; fi
+done
+if [[ -n $bun_bin && -n $current_pi ]]; then check 'runtime parsers' parse_runtime; fi
+artifacts
+check 'worker SSH keys' worker_keys
+make_dispatcher
+check 'bash syntax' static_scripts
+if [[ -n $shellcheck_bin ]]; then check ShellCheck check_shellcheck; fi
+if [[ -n $sshd_bin ]]; then check sshd ssh_config; fi
+if [[ -n $flock_bin ]]; then
+  check 'concurrent reset' concurrency
+  check 'reset refusals' reset_refusals
+  check 'reset failures' reset_failures
+  check 'reset late rechecks' reset_rechecks
+  check 'reset success and rerun' reset_success
+fi
+check 'forced wrapper' wrapper
+check 'activation' activation
+report_skips
+printf 'Fleet: %d check groups, %d failures, %d skips, %ds\n' \
+  "$checks" "$failures" "$(if [[ -f $T/skipped ]]; then wc -l < "$T/skipped"; else echo 0; fi)" "$SECONDS"
+(( failures == 0 ))

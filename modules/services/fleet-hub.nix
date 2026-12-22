@@ -1,13 +1,20 @@
 # Fleet hub + LLM proxy: two isolated, unprivileged system users.
 #
-#   fleet-llm-proxy  holds the only LLM (Vertex) credential and nothing else:
-#                    no SSH keys, no libvirt/kvm.
+#   fleet-llm-proxy  holds the only upstream LLM credentials (Vertex service
+#                    account and/or consumer GitHub Copilot OAuth refresh
+#                    token) and nothing else: no SSH keys, no libvirt/kvm.
 #   fleet-hub        holds the per-worker SSH keys and talks to the proxy over
 #                    a Unix socket: no LLM credential, no libvirt/kvm, no root.
 #
 # The proxy accepts exactly the hub's UID (SO_PEERCRED); the hub accepts
 # exactly `allowedClientUids` on its control socket. Both daemons are the
 # immutable /nix/store wrappers of pi-config's `fleet-runtime` package.
+#
+# NOTE: `fleet-hub.service` has `requires = ["fleet-llm-proxy.service"]`, so
+# restarting `fleet-llm-proxy` (credential rotation or rollback) also restarts
+# `fleet-hub` and interrupts active workers. Drain active workers first, and
+# keep `restartUnits = []` on the sops secrets feeding the proxy so a secret
+# change never restarts it mid-task.
 #
 # Opt-in: nothing is created or started unless `services.fleetHub.enable`.
 {
@@ -20,11 +27,25 @@
   inherit (lib) mkOption types;
   cfg = config.services.fleetHub;
 
+  hasVertex = cfg.vertexCredentialsFile != null || cfg.vertexProject != null;
+  hasCopilot = cfg.copilotOAuthFile != null;
+
   # Absolute path without `..` segments, whitespace, `:` or `%` (systemd
   # specifiers), so it is safe inside LoadCredential= and Environment=.
   absPathType =
     types.addCheck (types.strMatching "(/[A-Za-z0-9._-]+)+")
     (p: !(lib.any (s: s == "." || s == "..") (lib.splitString "/" p)));
+  # A secret in the Nix store is world-readable. The context check also
+  # rejects strings built from derivations or store sources.
+  credentialPathType = lib.mkOptionType {
+    name = "credentialPath";
+    description = "absolute path string of a credential file outside the world-readable Nix store, without Nix store context";
+    check = p:
+      absPathType.check p
+      && !(lib.hasPrefix "${builtins.storeDir}/" "${p}/")
+      && !(builtins.hasContext p);
+    merge = lib.mergeEqualOption;
+  };
   credentialNameType = types.strMatching "[A-Za-z0-9_-]{1,64}";
 
   proxySocket = "/run/fleet-llm-proxy/proxy.sock";
@@ -101,7 +122,7 @@ in {
     };
 
     vertexCredentialsFile = mkOption {
-      type = types.nullOr absPathType;
+      type = types.nullOr credentialPathType;
       default = null;
       example = "/run/secrets/fleet-vertex-sa";
       description = ''
@@ -110,6 +131,21 @@ in {
         through systemd `LoadCredential=vertex-sa:`; never copied to the Nix
         store, never visible to `fleet-hub`. It is a string on purpose: a Nix
         path literal would be copied into the world-readable store.
+      '';
+    };
+
+    copilotOAuthFile = mkOption {
+      type = types.nullOr credentialPathType;
+      default = null;
+      example = "/run/secrets/fleet-copilot-oauth";
+      description = ''
+        Host file with a dedicated consumer GitHub Copilot OAuth refresh
+        token (a single-line token or `{ "refresh": "..." }` JSON), for
+        example a sops-nix secret path. Read as root and handed to
+        `fleet-llm-proxy` only through systemd `LoadCredential=copilot-oauth:`;
+        never copied to the Nix store, never visible to `fleet-hub`. It is a
+        string on purpose: a Nix path literal would be copied into the
+        world-readable store.
       '';
     };
 
@@ -159,7 +195,7 @@ in {
 
     sshKeyFiles = mkOption {
       type =
-        types.addCheck (types.attrsOf absPathType)
+        types.addCheck (types.attrsOf credentialPathType)
         (keys: lib.all credentialNameType.check (lib.attrNames keys));
       default = {};
       example = {worker-a = "/run/secrets/fleet-worker-a-ssh";};
@@ -175,8 +211,9 @@ in {
       default = [];
       description = ''
         Exact privileged operator UIDs allowed to confirm worker VM recycles
-        (`worker_recycled`) and release verified artifacts
-        (`artifact_release`) over `control.sock` (`FLEET_OPERATOR_UIDS`).
+        (`worker_recycled`), release verified artifacts (`artifact_release`),
+        dispatch canaries (`canary_dispatch`) and read worker claim status
+        (`worker_claim_status`) over `control.sock` (`FLEET_OPERATOR_UIDS`).
         Deny-by-default; every entry must also be in `allowedClientUids`.
       '';
     };
@@ -230,8 +267,12 @@ in {
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.vertexCredentialsFile != null && cfg.vertexProject != null;
-        message = "services.fleetHub: vertexCredentialsFile and vertexProject are required.";
+        assertion = hasVertex || hasCopilot;
+        message = "services.fleetHub: at least one provider must be configured (vertexCredentialsFile + vertexProject, and/or copilotOAuthFile).";
+      }
+      {
+        assertion = !hasVertex || (cfg.vertexCredentialsFile != null && cfg.vertexProject != null);
+        message = "services.fleetHub: vertexCredentialsFile and vertexProject must both be set when Vertex is enabled.";
       }
       {
         assertion = cfg.allowedModelsJson != null && cfg.workersJson != null;
@@ -300,13 +341,19 @@ in {
       after = ["network-online.target" "sops-install-secrets.service"];
       wants = ["network-online.target"];
 
-      environment = {
-        FLEET_LLM_PROXY_SOCKET = proxySocket;
-        FLEET_LLM_PROXY_POLICY = toString cfg.allowedModelsJson;
-        GOOGLE_APPLICATION_CREDENTIALS = "%d/vertex-sa";
-        ANTHROPIC_VERTEX_PROJECT_ID = cfg.vertexProject;
-        CLOUD_ML_REGION = cfg.vertexRegion;
-      };
+      environment =
+        {
+          FLEET_LLM_PROXY_SOCKET = proxySocket;
+          FLEET_LLM_PROXY_POLICY = toString cfg.allowedModelsJson;
+        }
+        // lib.optionalAttrs hasVertex {
+          GOOGLE_APPLICATION_CREDENTIALS = "%d/vertex-sa";
+          ANTHROPIC_VERTEX_PROJECT_ID = cfg.vertexProject;
+          CLOUD_ML_REGION = cfg.vertexRegion;
+        }
+        // lib.optionalAttrs hasCopilot {
+          FLEET_COPILOT_OAUTH_FILE = "%d/copilot-oauth";
+        };
 
       serviceConfig =
         hardening
@@ -319,7 +366,9 @@ in {
           Group = "fleet-hub-llm";
           RuntimeDirectory = "fleet-llm-proxy";
           RuntimeDirectoryMode = "0750";
-          LoadCredential = ["vertex-sa:${cfg.vertexCredentialsFile}"];
+          LoadCredential =
+            lib.optional hasVertex "vertex-sa:${cfg.vertexCredentialsFile}"
+            ++ lib.optional hasCopilot "copilot-oauth:${cfg.copilotOAuthFile}";
           MemoryMax = "512M";
           TasksMax = 32;
           LimitNOFILE = 512;

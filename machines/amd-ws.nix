@@ -2,27 +2,63 @@
   pkgs,
   inputs,
   config,
+  lib,
   ...
 }: let
   fleetKnownHosts = pkgs.writeText "fleet-known-hosts" ''
     ${inputs.nix-secrets.sandboxvmFleet.guestAddress} ${inputs.nix-secrets.sandboxvmFleet.sshHostPublicKey}
   '';
 
+  # Default-off Copilot upstream for the Fleet LLM proxy. Draining and the
+  # microVM restart after a pi-config update: machines/tlamini.md, section 7.
+  # Enable: add a dedicated Copilot OAuth refresh token as `fleet-copilot-oauth`
+  # in the nix-secrets sops file, confirm the two model IDs below with the
+  # Copilot account, drain, set `true`, rebuild.
+  # Roll back: drain, set `false`, rebuild.
+  enableFleetCopilot = false;
+
+  # Default-off `tlamini` canary worker: machines/tlamini.md, section 7.
+  # Enable it on tlamini first. Independent of `enableFleetCopilot`.
+  enableFleetTlamini = false;
+  fleetTlaminiHost = inputs.nix-secrets.tlamini.host or "tlamini";
+  # The hub's host alias grammar (pi-config fleet/transport-ssh/ssh-argv.ts). A
+  # value outside it stops the shared hub at startup.
+  fleetTlaminiHostValid =
+    builtins.isString fleetTlaminiHost
+    && builtins.match "[A-Za-z0-9][A-Za-z0-9._-]{0,127}" fleetTlaminiHost != null;
+  # Never interpolate an invalid value: a non-string would abort evaluation
+  # before the assertion below can report it.
+  fleetTlaminiKnownHosts = pkgs.writeText "fleet-tlamini-known-hosts" ''
+    ${lib.optionalString fleetTlaminiHostValid "${fleetTlaminiHost} ${inputs.nix-secrets.tlamini.sshHostPublicKey or ""}"}
+  '';
+  ed25519KeyData = import ../lib/ed25519.nix;
+  # First in the pi-config revision that has the hub's platform binding and the
+  # reviewed Copilot upstream.
+  piConfigSupported = builtins.pathExists "${inputs.pi-config}/fleet/llm-proxy/io.ts";
+
   fleetPolicyJson = pkgs.writeText "fleet-llm-policy.json" (builtins.toJSON {
-    allowedModels = [
-      {
-        provider = "anthropic-vertex";
-        modelId = "claude-sonnet-5-5";
-        vertexModelId = "claude-sonnet-5-5";
+    allowedModels =
+      [
+        {
+          provider = "anthropic-vertex";
+          modelId = "claude-sonnet-5-5";
+          vertexModelId = "claude-sonnet-5-5";
+          maxTokens = 8192;
+        }
+        {
+          provider = "anthropic-vertex";
+          modelId = "claude-opus-5-5";
+          vertexModelId = "claude-opus-5-5";
+          maxTokens = 8192;
+        }
+      ]
+      ++ lib.optionals enableFleetCopilot (map (id: {
+        provider = "github-copilot";
+        wireApi = "anthropic-messages";
+        modelId = id;
+        upstreamModelId = id;
         maxTokens = 8192;
-      }
-      {
-        provider = "anthropic-vertex";
-        modelId = "claude-opus-5-5";
-        vertexModelId = "claude-opus-5-5";
-        maxTokens = 8192;
-      }
-    ];
+      }) ["claude-opus-5.6" "claude-sonnet-5.6"]);
     maxConcurrentStreams = 4;
     maxRequestsPerTask = 32;
     maxInputTokensPerTask = 200000;
@@ -32,22 +68,36 @@
     idleTaskTtlMs = 3600000;
   });
 
-  fleetWorkersJson = pkgs.writeText "fleet-workers.json" (builtins.toJSON [
-    {
-      workerId = "fleet-linux";
+  fleetWorkersJson = pkgs.writeText "fleet-workers.json" (builtins.toJSON ([
+      {
+        workerId = "fleet-linux";
+        agentRole = "worker";
+        ssh = {
+          hostAlias = inputs.nix-secrets.sandboxvmFleet.guestAddress;
+          user = "agent";
+          knownHostsFile = "${fleetKnownHosts}";
+          # Delivered read-only by systemd LoadCredential= from sshKeyFiles below:
+          identityFile = "/run/credentials/fleet-hub.service/fleet_linux_ssh";
+          connectTimeoutSec = 10;
+          # Must match sshd ForceCommand; guest sshd enforces it server-side too:
+          remoteCommand = ["pi-worker-shim" "--stdio"];
+        };
+      }
+    ]
+    ++ lib.optional enableFleetTlamini {
+      workerId = "tlamini";
       agentRole = "worker";
+      isolationProfile = "darwin-canary-user";
       ssh = {
-        hostAlias = inputs.nix-secrets.sandboxvmFleet.guestAddress;
-        user = "agent";
-        knownHostsFile = "${fleetKnownHosts}";
-        # Delivered read-only by systemd LoadCredential= from sshKeyFiles below:
-        identityFile = "/run/credentials/fleet-hub.service/fleet_linux_ssh";
-        connectTimeoutSec = 10;
-        # Must match sshd ForceCommand; guest sshd enforces it server-side too:
+        hostAlias = fleetTlaminiHost;
+        user = "fleet-worker";
+        knownHostsFile = "${fleetTlaminiKnownHosts}";
+        identityFile = "/run/credentials/fleet-hub.service/fleet_tlamini_ssh";
+        # Below the hub's 5 s limit for worker readiness.
+        connectTimeoutSec = 3;
         remoteCommand = ["pi-worker-shim" "--stdio"];
       };
-    }
-  ]);
+    }));
 in {
   imports = [
     # Include the results of the hardware scan.
@@ -141,6 +191,47 @@ in {
     restartUnits = ["fleet-hub.service"];
   };
 
+  # No auto-restart: drain active tasks, then restart `fleet-hub` by hand.
+  sops.secrets.fleet-tlamini-worker-key = lib.mkIf enableFleetTlamini {
+    owner = "root";
+    group = "root";
+    mode = "0400";
+    restartUnits = [];
+  };
+
+  assertions =
+    lib.optionals enableFleetCopilot [
+      {
+        assertion = piConfigSupported;
+        message = "amd-ws: enableFleetCopilot needs a pi-config input at 8a6ee9e or newer.";
+      }
+    ]
+    ++ lib.optionals enableFleetTlamini [
+      {
+        # An older hub ignores `isolationProfile` and would treat tlamini as an
+        # ordinary worker.
+        assertion = piConfigSupported;
+        message = "amd-ws: enableFleetTlamini needs a pi-config input at 8a6ee9e or newer.";
+      }
+      {
+        assertion = ed25519KeyData (inputs.nix-secrets.tlamini.sshHostPublicKey or null) != null;
+        message = "tlamini.sshHostPublicKey must be a valid single-line ssh-ed25519 public key.";
+      }
+      {
+        assertion = fleetTlaminiHostValid;
+        message = "tlamini.host must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}, the hub's host alias grammar.";
+      }
+    ];
+
+  # Manual preflight + drain + restart of `fleet-llm-proxy`; NEVER auto-restart
+  # mid-task (the restart cascades to `fleet-hub` via `Requires=`).
+  sops.secrets.fleet-copilot-oauth = lib.mkIf enableFleetCopilot {
+    owner = "root";
+    group = "root";
+    mode = "0400";
+    restartUnits = [];
+  };
+
   services.fleetHub = {
     enable = true;
 
@@ -149,6 +240,12 @@ in {
     vertexProject = inputs.nix-secrets.fleetVertexProject; # e.g. "my-gcp-project-123"
     vertexRegion = "global";
 
+    # String path (NOT Nix path literal!) delivered via LoadCredential=copilot-oauth:
+    copilotOAuthFile =
+      if enableFleetCopilot
+      then config.sops.secrets.fleet-copilot-oauth.path
+      else null;
+
     allowedModelsJson = fleetPolicyJson;
     workersJson = fleetWorkersJson;
 
@@ -156,7 +253,8 @@ in {
     allowedClientUids = [1000];
 
     # Exact UID of `terrencelam` (same as above): the only principal
-    # authorized for `worker_recycled` and `artifact_release` over control.sock.
+    # authorized for `worker_recycled`, `artifact_release`, `canary_dispatch`
+    # and `worker_claim_status` over control.sock.
     operatorUids = [1000];
 
     # Size-bounded (kernel tmpfs) Git bundle staging / verified snapshots.
@@ -167,9 +265,13 @@ in {
     # inputBundleRoot = "/srv/fleet/input-bundles";
 
     # Key names must match [A-Za-z0-9_-]{1,64}; string paths (NOT Nix path literals):
-    sshKeyFiles = {
-      fleet_linux_ssh = config.sops.secrets.fleet-nixos-worker-key.path;
-    };
+    sshKeyFiles =
+      {
+        fleet_linux_ssh = config.sops.secrets.fleet-nixos-worker-key.path;
+      }
+      // lib.optionalAttrs enableFleetTlamini {
+        fleet_tlamini_ssh = config.sops.secrets.fleet-tlamini-worker-key.path;
+      };
   };
 
   # Keep the systemd user manager (and the Rex user server) running across logouts/SSH disconnects

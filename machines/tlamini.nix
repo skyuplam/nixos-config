@@ -140,6 +140,8 @@
     websocket_origins = [];
   });
 in {
+  imports = [./tlamini-fleet-worker.nix];
+
   nixpkgs = {
     hostPlatform = "aarch64-darwin";
     overlays = [
