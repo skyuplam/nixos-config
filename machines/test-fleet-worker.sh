@@ -436,6 +436,7 @@ home=$R/Users/fleet-worker
 marker=$R/var/db/fleet-worker-resetting
 name=${0##*/}
 log=$R/log.$RUN
+domain=$R/domain.$RUN
 bad() { printf 'unexpected stub usage: %s\n' "$name" >> "$R/invalid"; exit 99; }
 match() { [[ $* == "$want" ]] || bad; }
 mark() {
@@ -520,33 +521,69 @@ case $name in
     esac ;;
   launchctl)
     case $* in
-      'bootout user/503') mark bootout; : > "$R/launch-poll.$RUN" ;;
+      'bootout user/503') mark bootout; rm -f -- "$domain" ;;
       'print user/503')
+        # Printing an absent user domain on macOS creates it and starts
+        # distnoted. The creator belongs to this print's exec'd PID.
+        outcome=created euid=0 rc=0
+        old_creator="launchctl[$(($$ + 1))]"
         case $CASE in
-          launch-present) exit 0 ;;
-          launch-error) exit 5 ;;
-          launch-late)
-            if grep -Fq ' no-processes' "$log" && [[ $(grep -c ' bootout$' "$log") -lt 3 ]]; then
-              mark launch-reappeared; exit 0
-            fi ;;
+          launch-112)
+            mark print absent
+            echo 'com.apple.fixture-launchctl-private: no domain' >&2
+            exit 112 ;;
           launch-delayed)
-            if [[ ! -s $R/launch-poll.$RUN ]]; then
-              mark launch-not-yet-gone; echo seen > "$R/launch-poll.$RUN"; exit 0
+            if ! grep -q ' print ' "$log"; then
+              printf '%s\n' "$old_creator" > "$domain"; outcome=delayed
             fi ;;
+          launch-late)
+            if grep -q ' worker-own$' "$log" && ! grep -q ' print late$' "$log"; then
+              printf '%s\n' "$old_creator" > "$domain"; outcome=late
+            fi ;;
+          launch-other-pid) printf '%s\n' "$old_creator" > "$domain" ;;
+          launch-other-creator) printf 'fixture[%s]\n' "$$" > "$domain" ;;
+          launch-nonroot) euid=503 ;;
+          launch-error) rc=5 ;;
         esac
-        mark launch-absent; exit 112 ;;
+        if [[ ! -f $domain ]]; then
+          printf 'launchctl[%s]\n' "$$" > "$domain"
+        elif [[ $outcome == created ]]; then
+          outcome=existing
+        fi
+        mark print "$outcome"
+        creator=$(<"$domain")
+        printf 'user/503 = {\n'
+        case $CASE in
+          launch-no-creator|launch-creator-after-services) : ;;
+          launch-duplicate-creator) printf '\tcreator = %s\n\tcreator = %s\n' "$creator" "$creator" ;;
+          *) printf '\tcreator = %s\n' "$creator" ;;
+        esac
+        case $CASE in
+          launch-no-euid) : ;;
+          launch-duplicate-euid) printf '\tcreator euid = %s\n\tcreator euid = %s\n' "$euid" "$euid" ;;
+          *) printf '\tcreator euid = %s\n' "$euid" ;;
+        esac
+        printf '\tservices = {\n'
+        if [[ $CASE == launch-creator-after-services ]]; then printf '\t\tcreator = %s\n' "$creator"; fi
+        printf '\t\t0 com.apple.fixture-launchctl-private\n\t}\n}\n'
+        echo 'com.apple.fixture-launchctl-private: print diagnostic' >&2
+        exit "$rc" ;;
       *) bad ;;
     esac ;;
   pkill) want='-9 -u 503'; match "$@"; mark pkill ;;
   kill) mark kill; bad ;;
   pgrep)
     want='-u 503'; match "$@"
+    if [[ -f $domain ]]; then mark domain-process; exit 0; fi
     case $CASE in
-      process-present) exit 0 ;;
-      process-error) exit 2 ;;
-      process-late)
-        if [[ $(grep -c ' cron-absent$' "$log") -ge 2 && $(grep -c ' launch-absent$' "$log") -ge 2 ]]; then
-          mark process-reappeared; exit 0
+      process-present) mark process-present; exit 0 ;;
+      process-error) mark process-error; exit 2 ;;
+      process-late|process-delayed)
+        if [[ $(grep -c ' print created$' "$log") -ge 2 ]]; then
+          # The transient process is still visible on the first 19 polls.
+          if [[ $CASE == process-late || $(grep -c ' process-reappeared$' "$log") -lt 19 ]]; then
+            mark process-reappeared; exit 0
+          fi
         fi ;;
     esac
     mark no-processes; exit 1 ;;
@@ -637,6 +674,9 @@ invoke() {
       "$BASH" -euo pipefail "$R/$script.$run.ready" "$@"
   ) > "$R/out.$run" 2> "$R/err.$run" || status=$?
   [[ ! -e $R/invalid ]] || fail "stub contract violated by $script/$scenario"
+  if [[ $script == reset ]] && grep -Fq 'com.apple.fixture-launchctl-private' "$R/out.$run" "$R/err.$run"; then
+    fail "reset/$scenario leaked launchctl print output"
+  fi
   return "$status"
 }
 # Every expected refusal must take its own error path, not an overlapping guard.
@@ -653,7 +693,7 @@ refusal() {
     reset/home-symlink|shim/home-symlink) reason='/fleet-worker is not a plain directory' ;;
     reset/process-*) reason='are still running, or pgrep failed' ;;
     reset/crontab-*|reset/cron-late) reason="crontab of 'fleet-worker' could not be removed or verified" ;;
-    reset/launch-*) reason='launchd did not report the user domain as gone' ;;
+    reset/launch-*) reason='cannot prove that the old user domain' ;;
     reset/mount-*) reason='mounted at or below' ;;
     reset/concurrent) reason='another fleet-worker-reset is probably running' ;;
     shim/arguments) reason='no arguments are accepted' ;;
@@ -724,40 +764,79 @@ reset_refusals() {
   done
   pass 'reset: identity, group and home refusals leave home, lock and marker untouched'
 }
+assert_old_home_kept() {
+  local scenario=$1 before=$2
+  [[ -f $M && ! -L $M && $(snapshot Users) == "$before" ]] || fail "reset/$scenario lost marker or changed home"
+  ! grep -Eq 'delete-home|clear-marker' "$R/log.main" || fail "reset/$scenario attempted deletion"
+}
 reset_failures() {
   local scenario before
-  for scenario in process-present process-error crontab-present crontab-error launch-present launch-error mount-exact mount-users mount-data; do
+  for scenario in process-present process-error crontab-present crontab-error mount-exact mount-users mount-data; do
     sandbox
     before=$(snapshot Users)
     expect refuse reset "$scenario"
-    [[ -f $M && ! -L $M && $(snapshot Users) == "$before" ]] || fail "reset/$scenario lost marker or changed home"
-    ! grep -Eq 'delete-home|clear-marker' "$R/log.main" || fail "reset/$scenario attempted deletion"
+    assert_old_home_kept "$scenario" "$before"
+    case $scenario in
+      process-present)
+        [[ $(grep -c ' process-present$' "$R/log.main") == 20 ]] || fail 'reset did not stop after 20 positive process polls' ;;
+      process-error)
+        [[ $(grep -Ec ' (process-error|no-processes|domain-process)$' "$R/log.main") == 1 ]] || fail 'reset polled again after a pgrep error' ;;
+    esac
   done
-  pass 'reset: nine failed verification paths retain the reset marker and old home'
+  pass 'reset: process timeout, immediate pgrep error and five other refusals retain marker and old home'
+}
+reset_launch_proof_failures() {
+  local scenario before
+  for scenario in launch-no-creator launch-other-pid launch-other-creator launch-nonroot launch-duplicate-creator \
+    launch-creator-after-services launch-no-euid launch-duplicate-euid launch-error; do
+    sandbox
+    before=$(snapshot Users)
+    expect refuse reset "$scenario"
+    assert_old_home_kept "$scenario" "$before"
+    awk '
+      $2 == "bootout" || $2 == "print" {
+        if ($2 != (n % 2 == 0 ? "bootout" : "print")) exit 1
+        n++
+      }
+      END { if (n != 40) exit 1 }
+    ' "$R/log.main" || fail "reset/$scenario did not stop after 20 bootout/print attempts"
+  done
+  pass 'reset: nine unproven launchd domains refuse after 20 attempts, with no raw print output'
 }
 assert_reset_result() {
   local run=$1 actions
   [[ ! -e $M && ! -L $M && -f $L && ! -L $L ]] || fail 'reset did not clear marker and retain lock'
   [[ $(find "$H" -printf '%P:%y:%m\n' | sort) == $'.ipc:d:700\n.tmp:d:700\n:d:700' ]] \
     || fail 'reset did not recreate exactly three empty 0700 directories'
-  # Verify both observed removals and absence checks before killing, and again
-  # after quiescence. Poll counts and crontab-vs-launchd order are incidental.
+  # Both removals must prove absence, boot out once more, and leave the domain
+  # gone: never print after that last bootout. Recheck after home and quiescence.
   awk '
+    $2 == "worker-own" { home = NR }
+    home && !recheck && ($2 == "bootout" || $2 == "cron-remove") { recheck = NR }
     $2 == "cron-remove" { cr = NR }
-    $2 == "bootout" { lr = NR }
     $2 == "cron-absent" { cv = NR }
-    $2 == "launch-absent" { lv = NR }
-    $2 == "pkill" {
-      if (!killed && !(cr && lr && cv > cr && lv > lr)) exit 1
-      killed = 1
-      quiet = final = 0
+    $2 == "bootout" {
+      if (proof && lr > proof) exit 1
+      lr = NR; last_launch = $2
+    }
+    $2 == "print" {
+      if (last_launch != "bootout" || proof) exit 1
+      last_launch = $2
+      if ($3 == "created" || $3 == "absent") proof = NR
+    }
+    $2 == "pkill" && !killed {
+      if (!(cr && cv > cr && proof && lr > proof && last_launch == "bootout")) exit 1
+      killed = 1; proof = 0
     }
     $2 == "no-processes" && killed {
-      if (!quiet) quiet = NR
+      if (home && !recheck) quiet = NR
       final = NR
     }
-    END { if (!(quiet && cr > quiet && lr > quiet && cv > cr && lv > lr && final > cv && final > lv)) exit 1 }
-  ' "$R/log.$run" || fail 'reset scheduler removal/verification and process-check ordering'
+    END {
+      if (!(home && quiet > home && recheck > quiet && cr >= recheck && cv > cr &&
+            proof > quiet && lr > proof && last_launch == "bootout" && final > cv && final > lr)) exit 1
+    }
+  ' "$R/log.$run" || fail 'reset scheduler removal/proof, final bootout or process-check ordering'
   # These are observed effects, not private helper calls. All modifications
   # must see the marker, and ownership handover follows child creation.
   if grep -q '^absent ' "$R/log.$run"; then fail 'reset modified the fixture with no marker'; fi
@@ -766,22 +845,26 @@ assert_reset_result() {
     && $(tail -n1 -- "$R/log.$run") == 'present clear-marker' ]] || fail 'reset ownership, deletion, or final marker ordering'
 }
 reset_success() {
-  sandbox
-  expect ok reset good
-  assert_reset_result main
-  sandbox
-  expect ok reset launch-delayed
-  grep -Fxq 'present launch-not-yet-gone' "$R/log.main" || fail 'delayed launchd fixture did not require a retry'
-  assert_reset_result main
+  local scenario lock_id
+  for scenario in good launch-112 launch-delayed process-delayed; do
+    sandbox
+    expect ok reset "$scenario"
+    assert_reset_result main
+    case $scenario in
+      launch-delayed)
+        grep -Fxq 'present print delayed' "$R/log.main" || fail 'delayed launchd fixture did not require a retry' ;;
+      process-delayed)
+        [[ $(grep -c ' process-reappeared$' "$R/log.main") == 19 ]] || fail 'reset did not keep polling until the process exited' ;;
+    esac
+  done
   sandbox
   expect refuse reset process-error
   [[ -f $M ]] || fail 'rerun setup did not leave the marker'
-  local lock_id
   lock_id=$(stat -c '%d:%i' -- "$L")
-  expect ok reset good
-  assert_reset_result main
+  invoke reset good retry || fail 'reset did not recover from a failed run'
+  assert_reset_result retry
   [[ $(stat -c '%d:%i' -- "$L") == "$lock_id" ]] || fail 'successful rerun replaced the lock inode'
-  pass 'reset: clean success, delayed launchd polling and recovery; marker removed last'
+  pass 'reset: macOS recreation, status 112, delayed launchd and process polls, and recovery; marker removed last'
 }
 reset_rechecks() {
   local scenario event status
@@ -791,20 +874,24 @@ reset_rechecks() {
     invoke reset "$scenario" main || status=$?
     case $scenario in
       cron-late) event=cron-reappeared ;;
-      launch-late) event=launch-reappeared ;;
+      launch-late) event='print late' ;;
       process-late) event=process-reappeared ;;
     esac
     grep -Fxq "present $event" "$R/log.main" || fail "reset/$scenario never detected the late state"
-    if [[ $status == 0 && $scenario != process-late ]]; then
+    if [[ $scenario == launch-late || ( $status == 0 && $scenario != process-late ) ]]; then
+      [[ $status == 0 ]] || fail "reset/$scenario did not succeed after retry (status $status)"
       assert_reset_result main
     else
       refusal reset "$scenario" "$status"
       if [[ ! -f $M || -L $M ]] || grep -q ' clear-marker$' "$R/log.main"; then
         fail "reset/$scenario cleared the marker after failed verification"
       fi
+      if [[ $scenario == process-late ]]; then
+        [[ $(grep -c ' process-reappeared$' "$R/log.main") == 20 ]] || fail 'reset did not stop after 20 late process polls'
+      fi
     fi
   done
-  pass 'reset: detects late crontab, launchd domain and process reappearance'
+  pass 'reset: detects late crontab, retries a reappearing launchd domain, and refuses after 20 late process polls'
 }
 concurrency() {
   local child i second=0 first=0 before after
@@ -1097,6 +1184,7 @@ if [[ -n $flock_bin ]]; then
   check 'concurrent reset' concurrency
   check 'reset refusals' reset_refusals
   check 'reset failures' reset_failures
+  check 'reset launchd proof refusals' reset_launch_proof_failures
   check 'reset late rechecks' reset_rechecks
   check 'reset success and rerun' reset_success
 fi

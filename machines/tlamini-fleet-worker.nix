@@ -178,9 +178,17 @@
         fi
       }
 
+      # With an argument, look up to that many times, 0.5 s apart, while a
+      # process is found, because bootout ends processes asynchronously.
       require_no_processes() {
-        pgrep_rc=0
-        /usr/bin/pgrep -u "$uid" >/dev/null 2>&1 || pgrep_rc=$?
+        checks_left=''${1:-1}
+        while :; do
+          pgrep_rc=0
+          /usr/bin/pgrep -u "$uid" >/dev/null 2>&1 || pgrep_rc=$?
+          checks_left=$((checks_left - 1))
+          if [ "$pgrep_rc" -ne 0 ] || [ "$checks_left" -le 0 ]; then break; fi
+          sleep 0.5
+        done
         [ "$pgrep_rc" -eq 1 ] \
           || fail "processes of 'fleet-worker' are still running, or pgrep failed (status $pgrep_rc)"
       }
@@ -221,22 +229,53 @@
         fi
       }
 
-      remove_launchd_domain() {
-        # Not verified off a Mac: that `launchctl print` exits 112 ("Could not
-        # find specified domain") once the domain is gone. Every other status
-        # counts as "present or unknown", so a wrong assumption fails closed.
+      bootout_domain() {
         bootout_rc=0
         /bin/launchctl bootout "user/$uid" </dev/null || bootout_rc=$?
-        [ "$bootout_rc" -eq 0 ] || echo "note: launchctl bootout exited $bootout_rc; checking the domain" >&2
-        # 20 polls, about 10 seconds.
-        for ((attempt = 0; attempt < 20; attempt++)); do
+        [ "$bootout_rc" -eq 0 ] || echo "note: launchctl bootout exited $bootout_rc; later checks decide" >&2
+      }
+
+      remove_launchd_domain() {
+        # `launchctl print` makes an empty user domain again when there is none,
+        # so the domain may never be seen as gone. The old one is proven gone if
+        # print finds none (status 112), or shows one that this very print made:
+        # its creator is root's launchctl with the probe's PID. Service labels
+        # prove nothing, because the account chooses them. The output is never
+        # printed, because the account can influence it.
+        for ((attempt = 1; ; attempt++)); do
+          bootout_domain
           print_rc=0
-          print_error=$(/bin/launchctl print "user/$uid" </dev/null 2>&1 >/dev/null) || print_rc=$?
+          # exec keeps the PID, so the first line is the PID of launchctl.
+          probe=$(echo "$BASHPID"; exec /bin/launchctl print "user/$uid" </dev/null 2>&1) || print_rc=$?
           [ "$print_rc" -ne 112 ] || break
+          creator_lines=
+          euid_lines=
+          {
+            IFS= read -r probe_pid
+            while IFS= read -r line; do
+              line=''${line#"''${line%%[![:space:]]*}"}
+              case $line in
+                "services = {") break ;;
+                "creator = "*) creator_lines+="$line;" ;;
+                "creator euid = "*) euid_lines+="$line;" ;;
+              esac
+            done
+          } <<<"$probe"
+          if [ "$print_rc" -eq 0 ] \
+            && [ "$creator_lines" = "creator = launchctl[$probe_pid];" ] \
+            && [ "$euid_lines" = "creator euid = 0;" ]; then
+            break
+          fi
+          if [ "$attempt" -ge 20 ]; then
+            reason="last launchctl print status $print_rc"
+            [ "$print_rc" -ne 0 ] || reason="$reason, and the domain was not created by the probe"
+            fail "cannot prove that the old user domain of 'fleet-worker' is gone ($reason)"
+          fi
           sleep 0.5
         done
-        [ "$print_rc" -eq 112 ] \
-          || fail "launchd did not report the user domain as gone (launchctl print status $print_rc) $print_error"
+        # Remove the domain that the probe made. Do not print after this, which
+        # would make it again. The process check that follows judges the result.
+        bootout_domain
       }
 
       check_home_paths
@@ -263,7 +302,7 @@
       kill_processes
       sleep 1
       kill_processes
-      require_no_processes
+      require_no_processes 20
 
       check_home_paths
       require_no_mounts
@@ -291,7 +330,7 @@
       # check the processes again.
       remove_crontab
       remove_launchd_domain
-      require_no_processes
+      require_no_processes 20
 
       /bin/rm -f -- "$marker"
       reset_done=1
