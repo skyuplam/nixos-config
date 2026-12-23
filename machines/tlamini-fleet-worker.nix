@@ -229,19 +229,23 @@
         fi
       }
 
+      # Adds the PID of its launchctl to the list of remove_launchd_domain.
       bootout_domain() {
         bootout_rc=0
-        /bin/launchctl bootout "user/$uid" </dev/null || bootout_rc=$?
+        /bin/launchctl bootout "user/$uid" </dev/null &
+        launchctl_pids+="$! "
+        wait "$!" || bootout_rc=$?
         [ "$bootout_rc" -eq 0 ] || echo "note: launchctl bootout exited $bootout_rc; later checks decide" >&2
       }
 
       remove_launchd_domain() {
-        # `launchctl print` makes an empty user domain again when there is none,
-        # so the domain may never be seen as gone. The old one is proven gone if
-        # print finds none (status 112), or shows one that this very print made:
-        # its creator is root's launchctl with the probe's PID. Service labels
-        # prove nothing, because the account chooses them. The output is never
-        # printed, because the account can influence it.
+        # bootout returns before the removal finishes, and both bootout and print
+        # make an empty user domain when there is none, so the domain may never
+        # be seen as gone. The old one is proven gone if print finds none (status
+        # 112), or shows one made by root's launchctl with a PID that this call
+        # started. Service labels prove nothing, because the account chooses
+        # them. The output is never printed, because the account can influence it.
+        launchctl_pids=" "
         for ((attempt = 1; ; attempt++)); do
           bootout_domain
           print_rc=0
@@ -261,20 +265,22 @@
               esac
             done
           } <<<"$probe"
+          launchctl_pids+="$probe_pid "
           if [ "$print_rc" -eq 0 ] \
-            && [ "$creator_lines" = "creator = launchctl[$probe_pid];" ] \
+            && [[ $creator_lines =~ ^"creator = launchctl["([0-9]+)"];"$ ]] \
+            && [[ $launchctl_pids == *" ''${BASH_REMATCH[1]} "* ]] \
             && [ "$euid_lines" = "creator euid = 0;" ]; then
             break
           fi
           if [ "$attempt" -ge 20 ]; then
             reason="last launchctl print status $print_rc"
-            [ "$print_rc" -ne 0 ] || reason="$reason, and the domain was not created by the probe"
+            [ "$print_rc" -ne 0 ] || reason="$reason, and the domain was not proven to be created by this removal"
             fail "cannot prove that the old user domain of 'fleet-worker' is gone ($reason)"
           fi
           sleep 0.5
         done
-        # Remove the domain that the probe made. Do not print after this, which
-        # would make it again. The process check that follows judges the result.
+        # Remove the new domain. Do not print after this, which would make it
+        # again. The process check that follows judges the result.
         bootout_domain
       }
 

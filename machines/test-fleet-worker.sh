@@ -437,6 +437,7 @@ marker=$R/var/db/fleet-worker-resetting
 name=${0##*/}
 log=$R/log.$RUN
 domain=$R/domain.$RUN
+dying=$domain.dying
 bad() { printf 'unexpected stub usage: %s\n' "$name" >> "$R/invalid"; exit 99; }
 match() { [[ $* == "$want" ]] || bad; }
 mark() {
@@ -445,6 +446,45 @@ mark() {
   printf '%s %s\n' "$marker_state" "$*" >> "$log"
 }
 plain() { [[ -O $1 && ! -L $1 && $(realpath -e -- "$1") == "$1" ]]; }
+# A dying domain still answers print and still has a process until a time
+# tick. Both launchctl verbs can create the domain when it is absent.
+create_domain() { printf 'launchctl[%s] %s\n' "$1" "$2" > "$domain"; }
+finish_teardown() {
+  if [[ -f $dying ]]; then rm -f -- "$domain" "$dying"; fi
+}
+bootout() {
+  local phase=first seed pid outcome
+  if grep -Fxq 'present worker-own' "$log"; then phase=second; fi
+  seed=$domain.seed.$phase
+  if [[ ! -f $seed ]]; then
+    : > "$seed"
+    # PPID belongs to the reset shell, not a launchctl started by either call.
+    # Seed late arrivals only once the next bootout is issued, after quiescence.
+    case $CASE:$phase in
+      good:*|launch-fast:*|launch-delayed:first) create_domain "$PPID" existing ;;
+      launch-late:second) create_domain "$PPID" late ;;
+      launch-other-pid:first) create_domain "$PPID" unrelated ;;
+      launch-pid-prefix:first)
+        pid=$$
+        [[ ${#pid} -gt 1 ]] || bad
+        create_domain "${pid%?}" prefix ;;
+      launch-pid-extension:first) create_domain "${BASHPID}0" extension ;;
+      launch-stale-pid:second)
+        [[ -s $domain.first-pid ]] || bad
+        create_domain "$(<"$domain.first-pid")" stale ;;
+      launch-bootout-error:first) return 5 ;;
+    esac
+  fi
+  if [[ ! -f $domain ]]; then
+    create_domain "$$" bootout-created
+    if [[ $CASE:$phase == launch-stale-pid:first && ! -f $domain.first-pid ]]; then
+      printf '%s\n' "$$" > "$domain.first-pid"
+    fi
+  fi
+  read -r _ outcome < "$domain"
+  case $outcome in unrelated|prefix|extension|stale) return 0 ;; esac
+  : > "$dying"
+}
 worker_uid=503; [[ $CASE != wrong-uid ]] || worker_uid=504
 case $name in
   id)
@@ -521,37 +561,23 @@ case $name in
     esac ;;
   launchctl)
     case $* in
-      'bootout user/503') mark bootout; rm -f -- "$domain" ;;
+      'bootout user/503') mark bootout; bootout ;;
       'print user/503')
-        # Printing an absent user domain on macOS creates it and starts
-        # distnoted. The creator belongs to this print's exec'd PID.
-        outcome=created euid=0 rc=0
-        old_creator="launchctl[$(($$ + 1))]"
+        euid=0 rc=0
         case $CASE in
           launch-112)
+            finish_teardown
             mark print absent
             echo 'com.apple.fixture-launchctl-private: no domain' >&2
             exit 112 ;;
-          launch-delayed)
-            if ! grep -q ' print ' "$log"; then
-              printf '%s\n' "$old_creator" > "$domain"; outcome=delayed
-            fi ;;
-          launch-late)
-            if grep -q ' worker-own$' "$log" && ! grep -q ' print late$' "$log"; then
-              printf '%s\n' "$old_creator" > "$domain"; outcome=late
-            fi ;;
-          launch-other-pid) printf '%s\n' "$old_creator" > "$domain" ;;
-          launch-other-creator) printf 'fixture[%s]\n' "$$" > "$domain" ;;
+          launch-fast) finish_teardown ;;
           launch-nonroot) euid=503 ;;
           launch-error) rc=5 ;;
         esac
-        if [[ ! -f $domain ]]; then
-          printf 'launchctl[%s]\n' "$$" > "$domain"
-        elif [[ $outcome == created ]]; then
-          outcome=existing
-        fi
+        [[ -f $domain ]] || create_domain "$$" created
+        read -r creator outcome < "$domain"
+        if [[ $CASE == launch-other-creator ]]; then creator="fixture[$$]"; fi
         mark print "$outcome"
-        creator=$(<"$domain")
         printf 'user/503 = {\n'
         case $CASE in
           launch-no-creator|launch-creator-after-services) : ;;
@@ -574,12 +600,13 @@ case $name in
   kill) mark kill; bad ;;
   pgrep)
     want='-u 503'; match "$@"
+    finish_teardown
     if [[ -f $domain ]]; then mark domain-process; exit 0; fi
     case $CASE in
       process-present) mark process-present; exit 0 ;;
       process-error) mark process-error; exit 2 ;;
       process-late|process-delayed)
-        if [[ $(grep -c ' print created$' "$log") -ge 2 ]]; then
+        if [[ $(grep -Ec ' print (bootout-created|created)$' "$log") -ge 2 ]]; then
           # The transient process is still visible on the first 19 polls.
           if [[ $CASE == process-late || $(grep -c ' process-reappeared$' "$log") -lt 19 ]]; then
             mark process-reappeared; exit 0
@@ -626,7 +653,17 @@ case $name in
         mark prepare-private; install -d -m 0700 -- "${!#}" ;;
       *) bad ;;
     esac ;;
-  sleep) case $* in 0.5|1) :;; *) bad;; esac ;;
+  sleep)
+    case $* in
+      0.5)
+        if [[ $CASE == launch-delayed && ! -f $domain.delay-elapsed ]]; then
+          : > "$domain.delay-elapsed"
+        else
+          finish_teardown
+        fi ;;
+      1) finish_teardown ;;
+      *) bad ;;
+    esac ;;
   *) bad ;;
 esac
 STUB
@@ -785,29 +822,46 @@ reset_failures() {
   done
   pass 'reset: process timeout, immediate pgrep error and five other refusals retain marker and old home'
 }
+assert_launch_refusal_attempts() {
+  local scenario=$1 phase=$2
+  awk -v phase="$phase" '
+    $2 == "worker-own" { second = 1 }
+    ($2 == "bootout" || $2 == "print") && (phase == "second" ? second : !second) {
+      if ($2 != (n % 2 == 0 ? "bootout" : "print")) exit 1
+      if ($2 == "print" && $3 == "stale") stale++
+      n++
+    }
+    END { if (n != 40 || (phase == "second" ? stale != 20 : second)) exit 1 }
+  ' "$R/log.main" || fail "reset/$scenario did not refuse after 20 bootout/print attempts in the $phase removal"
+}
+assert_recreated_home() {
+  [[ $(find "$H" -printf '%P:%y:%m\n' | sort) == $'.ipc:d:700\n.tmp:d:700\n:d:700' ]] \
+    || fail 'reset did not recreate exactly three empty 0700 directories'
+}
 reset_launch_proof_failures() {
   local scenario before
-  for scenario in launch-no-creator launch-other-pid launch-other-creator launch-nonroot launch-duplicate-creator \
-    launch-creator-after-services launch-no-euid launch-duplicate-euid launch-error; do
+  for scenario in launch-other-pid launch-pid-prefix launch-pid-extension launch-no-creator launch-other-creator \
+    launch-nonroot launch-duplicate-creator launch-creator-after-services launch-no-euid launch-duplicate-euid launch-error; do
     sandbox
     before=$(snapshot Users)
     expect refuse reset "$scenario"
     assert_old_home_kept "$scenario" "$before"
-    awk '
-      $2 == "bootout" || $2 == "print" {
-        if ($2 != (n % 2 == 0 ? "bootout" : "print")) exit 1
-        n++
-      }
-      END { if (n != 40) exit 1 }
-    ' "$R/log.main" || fail "reset/$scenario did not stop after 20 bootout/print attempts"
+    assert_launch_refusal_attempts "$scenario" first
   done
-  pass 'reset: nine unproven launchd domains refuse after 20 attempts, with no raw print output'
+  sandbox
+  expect refuse reset launch-stale-pid
+  assert_launch_refusal_attempts launch-stale-pid second
+  # By the second proof the original home has already been replaced. Refusing
+  # now must preserve the recreated home and keep the reset gate in place.
+  [[ -f $M && ! -L $M ]] || fail 'reset/launch-stale-pid lost marker'
+  ! grep -q ' clear-marker$' "$R/log.main" || fail 'reset/launch-stale-pid attempted to clear the marker'
+  assert_recreated_home
+  pass 'reset: eleven first-removal refusals and a second-removal stale PID refuse after 20 attempts without leaking print output'
 }
 assert_reset_result() {
   local run=$1 actions
   [[ ! -e $M && ! -L $M && -f $L && ! -L $L ]] || fail 'reset did not clear marker and retain lock'
-  [[ $(find "$H" -printf '%P:%y:%m\n' | sort) == $'.ipc:d:700\n.tmp:d:700\n:d:700' ]] \
-    || fail 'reset did not recreate exactly three empty 0700 directories'
+  assert_recreated_home
   # Both removals must prove absence, boot out once more, and leave the domain
   # gone: never print after that last bootout. Recheck after home and quiescence.
   awk '
@@ -822,7 +876,7 @@ assert_reset_result() {
     $2 == "print" {
       if (last_launch != "bootout" || proof) exit 1
       last_launch = $2
-      if ($3 == "created" || $3 == "absent") proof = NR
+      if ($3 == "created" || $3 == "bootout-created" || $3 == "absent") proof = NR
     }
     $2 == "pkill" && !killed {
       if (!(cr && cv > cr && proof && lr > proof && last_launch == "bootout")) exit 1
@@ -845,14 +899,25 @@ assert_reset_result() {
     && $(tail -n1 -- "$R/log.$run") == 'present clear-marker' ]] || fail 'reset ownership, deletion, or final marker ordering'
 }
 reset_success() {
-  local scenario lock_id
-  for scenario in good launch-112 launch-delayed process-delayed; do
+  local scenario lock_id outcome
+  for scenario in good launch-fast launch-no-domain launch-112 launch-delayed launch-bootout-error process-delayed; do
     sandbox
     expect ok reset "$scenario"
     assert_reset_result main
     case $scenario in
+      good)
+        [[ $(awk '$2 == "print" { print $3 }' "$R/log.main") == $'existing\nbootout-created\nexisting\nbootout-created' ]] \
+          || fail 'reset/good did not retry past the unrelated creator and prove the bootout creator in both removals' ;;
+      launch-fast|launch-no-domain)
+        outcome=created
+        if [[ $scenario == launch-no-domain ]]; then outcome=bootout-created; fi
+        [[ $(awk '$2 == "print" { print $3 }' "$R/log.main") == "$outcome"$'\n'"$outcome" ]] \
+          || fail "reset/$scenario did not prove the expected creator on the first attempt of both removals" ;;
       launch-delayed)
-        grep -Fxq 'present print delayed' "$R/log.main" || fail 'delayed launchd fixture did not require a retry' ;;
+        [[ $(grep -c '^present print existing$' "$R/log.main") == 2 ]] || fail 'delayed launchd fixture did not require the extra retry' ;;
+      launch-bootout-error)
+        grep -Fxq 'note: launchctl bootout exited 5; later checks decide' "$R/err.main" \
+          || fail 'reset did not report bootout status 5 as a note' ;;
       process-delayed)
         [[ $(grep -c ' process-reappeared$' "$R/log.main") == 19 ]] || fail 'reset did not keep polling until the process exited' ;;
     esac
@@ -864,7 +929,7 @@ reset_success() {
   invoke reset good retry || fail 'reset did not recover from a failed run'
   assert_reset_result retry
   [[ $(stat -c '%d:%i' -- "$L") == "$lock_id" ]] || fail 'successful rerun replaced the lock inode'
-  pass 'reset: macOS recreation, status 112, delayed launchd and process polls, and recovery; marker removed last'
+  pass 'reset: async and fast teardown, initially absent domain, status 112, bootout note, delayed polls and recovery; marker removed last'
 }
 reset_rechecks() {
   local scenario event status
