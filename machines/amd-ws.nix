@@ -19,7 +19,7 @@
 
   # Default-off `tlamini` canary worker: machines/tlamini.md, section 7.
   # Enable it on tlamini first. Independent of `enableFleetCopilot`.
-  enableFleetTlamini = false;
+  enableFleetTlamini = true;
   fleetTlaminiHost = inputs.nix-secrets.tlamini.host or "tlamini";
   # The hub's host alias grammar (pi-config fleet/transport-ssh/ssh-argv.ts). A
   # value outside it stops the shared hub at startup.
