@@ -257,12 +257,9 @@ in {
     # and `worker_claim_status` over control.sock.
     operatorUids = [1000];
 
-    # Size-bounded (kernel tmpfs) Git bundle staging / verified snapshots.
-    enableArtifacts = true;
-    artifactQuotaSize = "512M";
-    # inputBundleRoot stays null (deny-by-default). To allow `inputBundleHandle`
-    # DAG inputs set an absolute host directory (mounted read-only), e.g.:
-    # inputBundleRoot = "/srv/fleet/input-bundles";
+    # Keep off: the hub would run Git on worker-supplied bundles next to its
+    # SSH keys and database. pi-config ADR 0008 lists what must exist first.
+    enableArtifacts = false;
 
     # Key names must match [A-Za-z0-9_-]{1,64}; string paths (NOT Nix path literals):
     sshKeyFiles =

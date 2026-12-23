@@ -220,11 +220,15 @@ in {
 
     enableArtifacts = mkOption {
       type = types.bool;
-      default = true;
+      default = false;
       description = ''
         Enables `FLEET_ARTIFACT_DIR` (`/var/lib/fleet-hub/artifacts`) backed
         by a size-bounded `nosuid,nodev,noexec` kernel `tmpfs` mount for Git
         bundle staging and verified snapshots.
+
+        The hub then runs Git on worker-supplied bundles as its own user, with
+        access to the network, worker SSH keys and database. Leave this off
+        until Git runs in a separate, isolated service (pi-config ADR 0008).
       '';
     };
 
