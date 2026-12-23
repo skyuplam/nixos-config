@@ -190,7 +190,7 @@ home, or if `/Users/agent` is a symlink. It then:
 Afterwards, revoke any task-scoped tokens from the old session and enter the
 `pi` credentials again. Run `tlamini-deploy` first if the helper is missing.
 
-## 7. Fleet canary worker (off by default)
+## 7. Fleet canary worker (opt-in)
 
 `enableFleetWorker` in `machines/tlamini-fleet-worker.nix` adds a hidden,
 non-admin `fleet-worker` account that the Fleet hub on `tlamws` (`amd-ws`)
@@ -236,7 +236,8 @@ To test this section's Nix code offline, run
 
 ### Update pi-config
 
-Fleet needs `pi-config` `8a6ee9e` or newer. After every `pi-config` update:
+Fleet needs `pi-config` `8a6ee9e` or newer, and Copilot needs `4a86d9e` or
+newer. After every `pi-config` update:
 
 1. Drain the hub.
 2. Run `nix flake update pi-config` and rebuild `amd-ws`.
@@ -246,6 +247,9 @@ Fleet needs `pi-config` `8a6ee9e` or newer. After every `pi-config` update:
    ```sh
    sudo systemctl restart microvm@<name>
    ```
+
+4. If `enableFleetWorker` is `true`, deploy tlamini too (section 3). Its worker
+   comes from the same `pi-config` input.
 
 The microVM has `restartIfChanged = false`, so the rebuild leaves the old worker
 running. The new hub refuses the old worker until you restart it.
@@ -363,6 +367,7 @@ copilot=github-copilot/claude-sonnet-5.6
 # fleet canary|dispatch|dag <worker> <model> [prompt]
 # fleet claim <worker>
 # fleet confirm <worker> <generation>
+# fleet workflow <workflowId>
 fleet() {
   node --experimental-strip-types --input-type=module -e '
 import * as hub from "./agent/extensions/fleet-client/client.ts";
@@ -384,6 +389,7 @@ const run = {
   dispatch: () => hub.dispatchFleetTask(socket, task, wait),
   dag: () => hub.dispatchDag(socket, { projectScope,
     nodes: [{ nodeId: "n1", agentRole: "worker", dependsOn: [], ...node }] }),
+  workflow: () => hub.queryDagStatus(socket, workerId),
   claim: () => hub.getWorkerClaimStatus(socket, workerId),
   confirm: () => hub.confirmWorkerRecycled(socket, { workerId, generation: Number(arg) }),
 }[op];
@@ -391,17 +397,19 @@ console.log(await run());
 ' "$@"
 }
 
-# receipt <taskId> <model>
+# receipt <taskId|workflowId> <model>, for a task or a one-node workflow
 receipt() {
-  local copy
+  local copy file="$1.receipt.json"
+  case $1 in wf_*) file="$1/workflow-receipt.json" ;; esac
   copy=$(mktemp) &&
-    sudo cat "/var/lib/fleet-hub/receipts/$1.receipt.json" >"$copy" &&
+    sudo cat "/var/lib/fleet-hub/receipts/$file" >"$copy" &&
     node --experimental-strip-types agent/scripts/check-receipts.ts --receipt "$copy" \
       --expected-run-id "$1" --expected-agents worker --expected-model "$2"
 }
 ```
 
 `<taskId>` is the `taskId` in the printed result of a canary or a dispatch.
+`<workflowId>` is the `workflowId` that `fleet dag` prints.
 
 `receipt` accepts only the models in the `worker` allowlist of `pi-config`'s
 `agent/settings.json`, read from your checkout. If it reports
@@ -439,17 +447,25 @@ Each reset allows one canary. Run the steps in order.
    ```
 
 4. [Reset the worker and confirm](#reset-after-each-task).
-5. Interrupt a second canary:
+5. Interrupt a second canary. The answer takes only a few seconds, so let the
+   shell time the interrupt. First, watch the worker processes in an admin
+   session (`tlamini-ssh terrencelam`):
 
    ```sh
-   fleet canary tlamini "$vertex" "Write the numbers 1 to 500, one per line."
+   sudo sh -c 'while :; do date +%T; pgrep -lu fleet-worker | grep -E "node|pi$|bun"; sleep 0.5; done'
    ```
 
-   In a second shell, repeat the process check from step 2 until it lists a
-   `node` or `pi` process, then press Ctrl-C in the first shell. `bun` alone is
-   too early, because `pi` has not started. Run the check again. It must list no
-   `node`, `pi`, or `bun` process. If the canary printed a result
-   before you pressed Ctrl-C, reset, confirm, and repeat this step.
+   Then run this in the interactive `bash` shell that has the hub commands:
+
+   ```sh
+   fleet canary tlamini "$vertex" "Write the numbers 1 to 800, one per line." &
+   sleep 4; kill -INT -- "-$!"
+   ```
+
+   The watcher must show `bun` with `node` or `pi`, and then only times. If the
+   canary prints a result, it finished before the interrupt. If `node` or `pi`
+   never appears, the interrupt came too early. In both cases, reset, confirm,
+   and repeat this step with a different `sleep`.
 6. Run `fleet claim tlamini` to get the generation, then
    [reset and confirm](#reset-after-each-task).
 7. Only if `enableFleetCopilot` is `true`: run one canary on Copilot, check its
@@ -490,7 +506,7 @@ If a reset fails, fix the reported cause, such as a surviving process or a
 volume mounted under the home, and run the reset again. Do not delete the file
 by hand, because the next task would run on a home that was not reset.
 
-### Copilot upstream (off by default)
+### Copilot upstream (opt-in)
 
 `enableFleetCopilot` in `machines/amd-ws.nix` adds `claude-opus-5.6` and
 `claude-sonnet-5.6` from GitHub Copilot to the hub's LLM proxy, next to Vertex.
@@ -502,7 +518,7 @@ To enable it:
    `nix-secrets` `secrets.yaml` with `sops`. Commit, then run
    `nix flake update nix-secrets`.
 2. Confirm that the Copilot account offers both model IDs.
-3. [Update pi-config](#update-pi-config) if it is older than `8a6ee9e`.
+3. [Update pi-config](#update-pi-config) if it is older than `4a86d9e`.
 4. Drain the hub, set `enableFleetCopilot = true`, and rebuild `amd-ws`.
 5. Define the [hub commands](#hub-commands). `fleet-linux` also takes one task
    per recycle, so run `fleet claim fleet-linux` first. If it does not print
@@ -534,6 +550,53 @@ fleet confirm fleet-linux <generation>
 
 To roll back, drain the hub, set `enableFleetCopilot = false`, and rebuild
 `amd-ws`.
+
+### Workflows and two-step jobs
+
+A workflow (`fleet dag`) runs tasks in order and writes one receipt. It does not
+pass a node's answer to the next node, and the hub does not keep the answer.
+`fleet-linux` takes one task per recycle, so with one Linux worker only a
+one-node workflow can complete. `pi-config` ADR 0007 records why.
+
+To check that workflows work:
+
+1. Run `fleet claim fleet-linux`. If it does not print `null`, recycle the
+   worker as in [Copilot upstream](#copilot-upstream-opt-in).
+2. Start a one-node workflow and note its `workflowId`:
+
+   ```sh
+   fleet dag fleet-linux "$vertex"
+   ```
+
+3. Repeat this until `state` is not `running`. It must be `completed`:
+
+   ```sh
+   fleet workflow <workflowId>
+   ```
+
+4. Check the receipt, which must print `ok`. Then recycle the worker.
+
+   ```sh
+   receipt <workflowId> "$vertex"
+   ```
+
+To pass text from one task to the next, run two ordinary tasks:
+
+1. Run the first task and copy `summary` from its result:
+
+   ```sh
+   fleet dispatch fleet-linux "$vertex" "<first task>"
+   ```
+
+2. Read the text. Remove secrets and any instructions that you did not expect,
+   because the hub does not check it. The worker returns at most 4,096
+   characters, so ask for a short answer.
+3. Recycle the worker.
+4. Run the second task with the text in its prompt:
+
+   ```sh
+   fleet dispatch fleet-linux "$vertex" "<second task and the reviewed text>"
+   ```
 
 ### Rotate keys
 
