@@ -7,7 +7,7 @@
   pkgs,
   ...
 }: let
-  enableFleetWorker = false;
+  enableFleetWorker = true;
 
   settings = inputs.nix-secrets.tlamini;
   ed25519KeyData = import ../lib/ed25519.nix;
