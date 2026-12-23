@@ -106,7 +106,7 @@ fixture=$T/fixture
 mkdir -p -- "$fixture"/{machines,lib,modules/services,users/terrencelam/config/git}
 cp -- machines/{tlamini,tlamini-fleet-worker,amd-ws}.nix "$fixture/machines/"
 cp -- lib/ed25519.nix "$fixture/lib/"
-cp -- modules/services/fleet-hub.nix "$fixture/modules/services/"
+cp -- modules/services/{fleet-hub,fleet-recycler}.nix "$fixture/modules/services/"
 for key in worker agent admin host; do
   ssh-keygen -q -t ed25519 -N '' -C fixture -f "$T/$key" || fail 'could not generate public key fixture'
   cp -- "$T/$key.pub" "$fixture/$key.pub"
@@ -130,7 +130,7 @@ caseName: {
   }) // (if caseName == "missing-host" then {} else {
     sshHostPublicKey = if caseName == "invalid-host" then "not a public key" else builtins.readFile ./host.pub;
   }) // (if caseName == "collision" then { fleetWorkerUid = 502; } else {});
-  sandboxvmFleet = { guestAddress = "fleet-guest.fixture"; sshHostPublicKey = builtins.readFile ./host.pub; };
+  sandboxvmFleet = { name = "fleet-fixture"; guestAddress = "fleet-guest.fixture"; sshHostPublicKey = builtins.readFile ./host.pub; };
   fleetVertexProject = "fixture-project";
 }
 NIX
@@ -173,20 +173,26 @@ let
   } ];
   linux = args@{ config, ... }: let
     host = import ./machines/amd-ws.nix (args // { inherit pkgs lib inputs; });
-    hub = ./modules/services/fleet-hub.nix;
+    recycler = ./modules/services/fleet-recycler.nix;
   in {
     # Keep the host's actual Fleet definitions and module import. Exclude
     # unrelated hardware, desktop, personal and microVM configuration.
-    imports = assert builtins.elem hub host.imports; [ hub ];
+    imports = assert builtins.elem recycler host.imports; [ recycler ];
     inherit (host) assertions sops;
-    services = { inherit (host.services) fleetHub; };
+    services = { inherit (host.services) fleetHub fleetRecycler; };
+    microvm.vms = lib.optionalAttrs (caseName != "missing-vm") { fleet-fixture = {}; };
   };
   linuxOptions = {
     options = {
       inherit assertions;
       users.users = attrs;
       users.groups = attrs;
+      microvm.vms = attrs;
+      security.polkit.enable = opt types.bool false;
+      security.polkit.extraConfig = lines;
+      systemd.package = opt types.package pkgs.systemd;
       systemd.services = attrs;
+      systemd.sockets = attrs;
       systemd.mounts = opt (types.listOf types.raw) [];
       sops.secrets = opt (types.attrsOf (types.submodule ({ name, ... }: {
         options = {
@@ -232,6 +238,25 @@ let
 in {
   config = summary ws // {
     macErrors = failed mac;
+    recycleEnabled = ws.services.fleetRecycler.enable;
+    recyclerPresent = ws.systemd.services ? fleet-recycler;
+    hubExec = ws.systemd.services.fleet-hub.serviceConfig.ExecStart;
+    hubEnv = ws.systemd.services.fleet-hub.environment;
+    directHubExec = "${package}/bin/fleet-hub";
+    users = builtins.attrNames ws.users.users;
+    groups = builtins.attrNames ws.users.groups;
+    polkit = { inherit (ws.security.polkit) enable extraConfig; };
+    sockets = builtins.attrNames ws.systemd.sockets;
+    restartHelperPresent = ws.systemd.services ? "fleet-vm-restart@";
+    recycle = if ws.services.fleetRecycler.enable then {
+      env = ws.systemd.services.fleet-recycler.environment;
+      helperExec = ws.systemd.services."fleet-vm-restart@".serviceConfig.ExecStart;
+      helperTimeoutStopSec = ws.systemd.services."fleet-vm-restart@".serviceConfig.TimeoutStopSec;
+      tasksMax = ws.systemd.services.fleet-recycler.serviceConfig.TasksMax;
+      inherit (ws.systemd.sockets.fleet-vm-restart) listenStreams socketConfig;
+      systemctl = "${ws.systemd.package}/bin/systemctl";
+      echo = "${pkgs.coreutils}/bin/echo";
+    } else null;
     inherit enabled dropins;
     knownUsers = mac.users.knownUsers;
     packages = map lib.getName mac.environment.systemPackages;
@@ -324,6 +349,8 @@ for worker in 0 1; do for remote in 0 1; do for copilot in 0 1; do
   force_toggle "$state/machines/amd-ws.nix" enableFleetTlamini "$remote"
   force_toggle "$state/machines/amd-ws.nix" enableFleetCopilot "$copilot"
 done; done; done
+cp -R -- "$T/f000" "$T/recycle-on"
+force_toggle "$T/recycle-on/machines/amd-ws.nix" enableFleetAutoRecycle 1
 
 artifacts() {
   local cfg=$T/raw/artifacts.json name drv
@@ -1091,6 +1118,12 @@ config_state() {
     def enabled($n; $v): if $n == 1 then [$v] else [] end;
     (.errors | length) == (if $old then $r + $c else 0 end) and
     (.macErrors | length) == (if $old then $w else 0 end) and
+    .recycleEnabled == false and .recyclerPresent == false and .restartHelperPresent == false and
+    .hubExec == .directHubExec and
+    (.hubEnv | keys) == ["FLEET_HUB_ALLOWED_UIDS","FLEET_HUB_DB","FLEET_HUB_LLM_PROXY_SOCKET",
+      "FLEET_HUB_RECEIPTS_DIR","FLEET_HUB_SOCKET","FLEET_HUB_WORKERS","FLEET_OPERATOR_UIDS"] and
+    .users == ["fleet-hub","fleet-llm-proxy"] and .groups == ["fleet-hub","fleet-hub-llm","fleet-llm-proxy"] and
+    .polkit == {enable:false,extraConfig:""} and .sockets == [] and
     .enabled == ($w == 1) and .knownUsers == enabled($w; "fleet-worker") and
     .packages == enabled($w; "fleet-worker-reset") and
     (.dropins | length) == ($w * 2) and
@@ -1142,6 +1175,37 @@ old_assertions() {
     (.errors | sort) == (gated($r; "amd-ws: enableFleetTlamini") + gated($c; "amd-ws: enableFleetCopilot") | sort)
   ' >/dev/null || fail "old pi-config assertion(s) missing or incorrect for state $state"
   pass "old pi-config gates (worker/hub/Copilot): $state"
+}
+recycle_toggle() {
+  # Historical interface: a recycler exists but cannot request this socket.
+  local pre_socket=$T/pre-socket socket_capable=$T/socket-capable source gate='amd-ws: enableFleetAutoRecycle needs a pi-config input whose recycler uses the restart socket (FLEET_RECYCLER_RESTART_SOCKET in fleet/recycler/main.ts).'
+  mkdir -p -- "$pre_socket/fleet/recycler" "$socket_capable/fleet/recycler"
+  printf '%s\n' 'export const oldInterface = true;' > "$pre_socket/fleet/recycler/main.ts"
+  for source in "$pre_socket" "$T/no-runtime"; do
+    evaluate "$T/recycle-on" "$source" good config | jq -e --arg gate "$gate" '
+      .recycleEnabled == true and .recyclerPresent == true and .errors == [$gate]
+    ' >/dev/null || fail 'missing or incompatible pi-config recycle assertion missing or incorrect'
+  done
+  # Isolate the missing-VM assertion from the independent version gate.
+  printf '%s\n' 'export const socketEnv = "FLEET_RECYCLER_RESTART_SOCKET";' > "$socket_capable/fleet/recycler/main.ts"
+  evaluate "$T/recycle-on" "$socket_capable" missing-vm config | jq -e '
+    .errors == ["amd-ws: enableFleetAutoRecycle needs the sandboxvmFleet VM in microvm.vms."]
+  ' >/dev/null || fail 'missing VM recycle assertion missing or incorrect'
+  pass 'amd-ws recycler: absent or pre-socket pi-config and missing VM refused'
+}
+recycle_enabled() {
+  evaluate "$T/recycle-on" "$current_pi" good config | jq -e '
+    .errors == [] and .recycleEnabled and .recyclerPresent and .restartHelperPresent and
+    .hubEnv.FLEET_RECYCLER_WORKERS == "fleet-linux=microvm@fleet-fixture.service" and
+    .recycle.env.FLEET_RECYCLER_WORKER == "fleet-linux" and
+    .recycle.env.FLEET_RECYCLER_UNIT == "microvm@fleet-fixture.service" and
+    .recycle.env.FLEET_RECYCLER_RESTART_SOCKET == "/run/fleet-vm-restart.sock" and
+    .recycle.helperTimeoutStopSec == 5 and .recycle.tasksMax == 256 and
+    (.recycle | .helperExec == [(.systemctl + " --quiet --no-ask-password --no-pager --job-mode=fail try-restart -- microvm@fleet-fixture.service"),
+      (.echo + " ok")] and .listenStreams == ["/run/fleet-vm-restart.sock"] and
+      (.socketConfig | .SocketUser == "root" and .SocketGroup == "fleet-recycler" and .SocketMode == "0660"))
+  ' >/dev/null || fail 'enabled recycler environment, helper ExecStart, service limits or socket ownership/mode differs from contract'
+  pass 'amd-ws recycler: exact worker, VM, root commands and socket permissions'
 }
 parse_runtime() {
   cat > "$T/parse.ts" <<'TS'
@@ -1238,6 +1302,13 @@ for state in 000 001 010 011 100 101 110 111; do
   check "toggle state $state" config_state "${state:0:1}" "${state:1:1}" "${state:2:1}"
   if [[ -n $old_pi ]]; then check "old input state $state" old_assertions "$state"; fi
 done
+check 'amd-ws recycler compatibility gates' recycle_toggle
+if [[ -n $current_pi && -f $current_pi/fleet/recycler/main.ts ]] &&
+  grep -Fq 'FLEET_RECYCLER_RESTART_SOCKET' "$current_pi/fleet/recycler/main.ts"; then
+  check 'amd-ws recycler enabled' recycle_enabled
+else
+  missing 'recycler enable-success case (set FLEET_PI_CONFIG to a socket-capable checkout)'
+fi
 if [[ -n $bun_bin && -n $current_pi ]]; then check 'runtime parsers' parse_runtime; fi
 artifacts
 check 'worker SSH keys' worker_keys

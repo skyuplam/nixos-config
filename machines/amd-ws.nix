@@ -31,6 +31,25 @@
   fleetTlaminiKnownHosts = pkgs.writeText "fleet-tlamini-known-hosts" ''
     ${lib.optionalString fleetTlaminiHostValid "${fleetTlaminiHost} ${inputs.nix-secrets.tlamini.sshHostPublicKey or ""}"}
   '';
+
+  # Default-off automatic recycling of `fleet-linux` (pi-config ADR 0009): after
+  # each task its VM restarts and the worker is available again. `tlamini` stays
+  # manual. While on, `fleet confirm fleet-linux` is refused.
+  # Enable: drain, set `true`, rebuild.
+  # Roll back: drain, set `false`, rebuild, then recycle by hand.
+  enableFleetAutoRecycle = false;
+
+  # The operator's `fleet` command (machines/tlamini.md, section 7). Older
+  # pi-config revisions have no `fleet-cli` package.
+  fleetCli = inputs.pi-config.packages.${pkgs.stdenv.hostPlatform.system}.fleet-cli or null;
+  # The VMs `fleet recycle` may restart. Never `tlamini`, and not `fleet-linux`
+  # while it recycles automatically: the hub refuses the operator's confirm.
+  fleetWorkerUnits = lib.optionalString (!enableFleetAutoRecycle) "fleet-linux=microvm@${inputs.nix-secrets.sandboxvmFleet.name}.service";
+  fleetCommand = pkgs.writeShellScriptBin "fleet" ''
+    export FLEET_WORKER_UNITS=${lib.escapeShellArg fleetWorkerUnits}
+    exec ${fleetCli}/bin/fleet "$@"
+  '';
+
   ed25519KeyData = import ../lib/ed25519.nix;
   # First in the pi-config revision that has the hub's platform binding and the
   # reviewed Copilot upstream.
@@ -105,6 +124,7 @@ in {
     ./linux-shared.nix
     ./disko-config-ws.nix
     ../modules/services/fleet-hub.nix
+    ../modules/services/fleet-recycler.nix
     ./tlamini-host.nix
     ./sandboxvm
   ];
@@ -115,34 +135,38 @@ in {
     ];
   };
 
+  warnings = lib.optional (fleetCli == null) "amd-ws: the `fleet` command is not installed until the pi-config input is updated.";
+
   environment = {
-    systemPackages = with pkgs; [
-      # QEMU + swtpm + Secure Boot OVMF for building the Windows golden
-      # image; see machines/sandboxvm/windows/README.md.
-      (import ./sandboxvm/windows/install-vm.nix {inherit pkgs;})
+    systemPackages = with pkgs;
+      [
+        # QEMU + swtpm + Secure Boot OVMF for building the Windows golden
+        # image; see machines/sandboxvm/windows/README.md.
+        (import ./sandboxvm/windows/install-vm.nix {inherit pkgs;})
 
-      # Core dependencies
-      libsecret
-      seahorse
+        # Core dependencies
+        libsecret
+        seahorse
 
-      # Web authentication dependencies
-      webkitgtk_6_0
-      glib-networking
-      gsettings-desktop-schemas
+        # Web authentication dependencies
+        webkitgtk_6_0
+        glib-networking
+        gsettings-desktop-schemas
 
-      # Credential storage
-      libgnome-keyring
-      xwayland-satellite
-      # TLS/SSL support
-      gnutls
-      openssl
+        # Credential storage
+        libgnome-keyring
+        xwayland-satellite
+        # TLS/SSL support
+        gnutls
+        openssl
 
-      # virtiofs (microvm.nix shares for sandboxvm)
-      # NOTE: guestfs-tools removed — libguestfs is marked broken in
-      # nixos-unstable (stuck on fuse2) and is not needed for virtiofs.
-      # If you need virt-customize/guestfish, use pkgs.stable.guestfs-tools.
-      virtiofsd
-    ];
+        # virtiofs (microvm.nix shares for sandboxvm)
+        # NOTE: guestfs-tools removed — libguestfs is marked broken in
+        # nixos-unstable (stuck on fuse2) and is not needed for virtiofs.
+        # If you need virt-customize/guestfish, use pkgs.stable.guestfs-tools.
+        virtiofsd
+      ]
+      ++ lib.optional (fleetCli != null) fleetCommand;
     # Environment variables for WebKit
     sessionVariables = {
       # GIO_EXTRA_MODULES = "${pkgs.glib-networking}/lib/gio/modules";
@@ -221,6 +245,21 @@ in {
         assertion = fleetTlaminiHostValid;
         message = "tlamini.host must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}, the hub's host alias grammar.";
       }
+    ]
+    ++ lib.optionals enableFleetAutoRecycle [
+      {
+        # An older recycler does not restart through the module's socket.
+        assertion = let
+          main = "${inputs.pi-config}/fleet/recycler/main.ts";
+        in
+          builtins.pathExists main
+          && lib.hasInfix "FLEET_RECYCLER_RESTART_SOCKET" (builtins.readFile main);
+        message = "amd-ws: enableFleetAutoRecycle needs a pi-config input whose recycler uses the restart socket (FLEET_RECYCLER_RESTART_SOCKET in fleet/recycler/main.ts).";
+      }
+      {
+        assertion = builtins.hasAttr inputs.nix-secrets.sandboxvmFleet.name config.microvm.vms;
+        message = "amd-ws: enableFleetAutoRecycle needs the sandboxvmFleet VM in microvm.vms.";
+      }
     ];
 
   # Manual preflight + drain + restart of `fleet-llm-proxy`; NEVER auto-restart
@@ -269,6 +308,12 @@ in {
       // lib.optionalAttrs enableFleetTlamini {
         fleet_tlamini_ssh = config.sops.secrets.fleet-tlamini-worker-key.path;
       };
+  };
+
+  services.fleetRecycler = {
+    enable = enableFleetAutoRecycle;
+    workerId = "fleet-linux";
+    vmName = inputs.nix-secrets.sandboxvmFleet.name;
   };
 
   # Keep the systemd user manager (and the Rex user server) running across logouts/SSH disconnects

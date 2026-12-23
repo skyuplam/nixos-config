@@ -6,9 +6,11 @@
 #   fleet-hub        holds the per-worker SSH keys and talks to the proxy over
 #                    a Unix socket: no LLM credential, no libvirt/kvm, no root.
 #
-# The proxy accepts exactly the hub's UID (SO_PEERCRED); the hub accepts
-# exactly `allowedClientUids` on its control socket. Both daemons are the
-# immutable /nix/store wrappers of pi-config's `fleet-runtime` package.
+# The proxy accepts exactly the hub's UID (SO_PEERCRED). On its control socket
+# the hub accepts `allowedClientUids` and, with `services.fleetRecycler`
+# (./fleet-recycler.nix), that service's UID to recycle its one worker. All
+# daemons are the immutable /nix/store wrappers of pi-config's `fleet-runtime`
+# package.
 #
 # NOTE: `fleet-hub.service` has `requires = ["fleet-llm-proxy.service"]`, so
 # restarting `fleet-llm-proxy` (credential rotation or rollback) also restarts
@@ -80,6 +82,20 @@
     esac
     export FLEET_LLM_PROXY_ALLOWED_UIDS="$uid"
     exec ${cfg.package}/bin/fleet-llm-proxy
+  '';
+
+  # As the proxy launcher, for the UID the hub accepts recycle requests from.
+  hubLauncher = pkgs.writeShellScript "fleet-hub-launch" ''
+    set -eu
+    uid="$(${pkgs.coreutils}/bin/id -u -- fleet-recycler)"
+    case "$uid" in
+      "" | *[!0-9]*)
+        echo "fleet-hub: cannot resolve fleet-recycler UID" >&2
+        exit 1
+        ;;
+    esac
+    export FLEET_RECYCLER_UID="$uid"
+    exec ${cfg.package}/bin/fleet-hub
   '';
 
   hardening = {
@@ -215,6 +231,8 @@ in {
         dispatch canaries (`canary_dispatch`) and read worker claim status
         (`worker_claim_status`) over `control.sock` (`FLEET_OPERATOR_UIDS`).
         Deny-by-default; every entry must also be in `allowedClientUids`.
+        Operators cannot confirm the worker that `services.fleetRecycler`
+        recycles.
       '';
     };
 
@@ -265,6 +283,35 @@ in {
       type = types.strMatching "[1-9][0-9]*%";
       default = "200%";
       description = "cgroup `CPUQuota=` cap for `fleet-hub.service`.";
+    };
+
+    # Internal: how ./fleet-recycler.nix joins the hub and shares its settings.
+    recycler = mkOption {
+      type = types.nullOr (types.submodule {
+        options = {
+          workerId = mkOption {type = types.str;};
+          unit = mkOption {type = types.str;};
+        };
+      });
+      default = null;
+      internal = true;
+      description = "Set by `services.fleetRecycler`; the one worker the hub lets it recycle.";
+    };
+
+    socketPath = mkOption {
+      type = types.str;
+      default = hubSocket;
+      readOnly = true;
+      internal = true;
+      description = "Path of the hub control socket.";
+    };
+
+    hardening = mkOption {
+      type = types.attrs;
+      default = hardening;
+      readOnly = true;
+      internal = true;
+      description = "Sandbox settings shared by the Fleet services.";
     };
   };
 
@@ -413,12 +460,19 @@ in {
         }
         // lib.optionalAttrs (cfg.operatorUids != []) {
           FLEET_OPERATOR_UIDS = lib.concatMapStringsSep "," toString cfg.operatorUids;
+        }
+        // lib.optionalAttrs (cfg.recycler != null) {
+          FLEET_RECYCLER_WORKERS = "${cfg.recycler.workerId}=${cfg.recycler.unit}";
+          FLEET_SYSTEMCTL_BIN = "${config.systemd.package}/bin/systemctl";
         };
 
       serviceConfig =
         hardening
         // {
-          ExecStart = "${cfg.package}/bin/fleet-hub";
+          ExecStart =
+            if cfg.recycler != null
+            then hubLauncher
+            else "${cfg.package}/bin/fleet-hub";
           User = "fleet-hub";
           Group = "fleet-hub";
           SupplementaryGroups = ["fleet-hub-llm"];
