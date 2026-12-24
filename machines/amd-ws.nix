@@ -32,12 +32,12 @@
     ${lib.optionalString fleetTlaminiHostValid "${fleetTlaminiHost} ${inputs.nix-secrets.tlamini.sshHostPublicKey or ""}"}
   '';
 
-  # Default-off automatic recycling of `fleet-linux` (pi-config ADR 0009): after
+  # Automatic recycling of `fleet-linux` (pi-config ADR 0009): after
   # each task its VM restarts and the worker is available again. `tlamini` stays
   # manual. While on, `fleet confirm fleet-linux` is refused.
   # Enable: drain, set `true`, rebuild.
   # Roll back: drain, set `false`, rebuild, then recycle by hand.
-  enableFleetAutoRecycle = false;
+  enableFleetAutoRecycle = true;
 
   # The operator's `fleet` command (machines/tlamini.md, section 7). Older
   # pi-config revisions have no `fleet-cli` package.

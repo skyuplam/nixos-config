@@ -114,9 +114,10 @@ in {
     '';
 
     # Connecting is the whole request. `SocketGroup` limits who may connect.
-    # PollLimit*, TriggerLimit* and Backlog keep systemd's defaults: measured, a
-    # 1000-connection flood during a restart left the socket active and it
-    # recovered by itself, while tighter limits blocked valid requests longer.
+    # The recycler needs one connection at a time. A short Backlog drops a flood
+    # instead of queueing it: measured on a fast host, 1000 queued connections
+    # kept restarting the VM for 10 s after their client had gone.
+    # PollLimit* and TriggerLimit* keep systemd's defaults.
     # On a stopped VM the command returns at once, so a flood could reach
     # TriggerLimit and fail the socket until `systemctl reset-failed` and start.
     # Only root and the recycler can do that, and it only stops recycling.
@@ -130,6 +131,7 @@ in {
         SocketGroup = "fleet-recycler";
         SocketMode = "0660";
         MaxConnections = 1;
+        Backlog = 4;
         RemoveOnStop = true;
       };
     };

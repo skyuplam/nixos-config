@@ -305,6 +305,7 @@
           jq
           nodejs
           pi
+          python3 # agents script edits with it
           ripgrep
           yarn
           gh # github cli

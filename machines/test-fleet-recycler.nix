@@ -3,19 +3,26 @@
 # Without KVM, build the driver and run it outside the sandbox (repeat with wipe.driver):
 #   FLEET_PI_CONFIG=/path/to/pi-config nix build --impure -f machines/test-fleet-recycler.nix recycler.driver -o /tmp/fleet-recycler-driver
 #   (cd "$(mktemp -d)" && XDG_RUNTIME_DIR="$PWD" /tmp/fleet-recycler-driver/bin/nixos-test-driver)
-# Omit FLEET_PI_CONFIG to use the lock. The old lock needs the override for recycler.
+# Omit FLEET_PI_CONFIG to use the lock. The flake runs both tests as checks on a KVM host:
+#   nix build .#checks.x86_64-linux.fleet-recycler .#checks.x86_64-linux.fleet-recycler-wipe
 # The override is an absolute Git checkout path; tracked working-tree edits are included.
-let
+{
+  nixpkgsSource ? null,
+  piConfig ? null,
+}: let
   lock = builtins.fromJSON (builtins.readFile ../flake.lock);
   locked = name: lock.nodes.${lock.nodes.${lock.root}.inputs.${name}}.locked;
-  nixpkgs = (builtins.fetchTree (locked "nixpkgs")).outPath;
+  nixpkgs =
+    if nixpkgsSource != null
+    then nixpkgsSource
+    else (builtins.fetchTree (locked "nixpkgs")).outPath;
   system = "x86_64-linux";
   pkgs = import nixpkgs {inherit system;};
   inherit (pkgs) lib;
   override = builtins.getEnv "FLEET_PI_CONFIG";
   piLock = locked "pi-config";
   # The lock stores a git file URL relative to the repository, not to this file.
-  pi = builtins.getFlake (
+  lockedPi = builtins.getFlake (
     if override != ""
     then "git+file://${override}"
     else
@@ -27,6 +34,10 @@ let
             else piLock.url;
         })).outPath
   );
+  pi =
+    if piConfig != null
+    then piConfig
+    else lockedPi;
   runtime = pi.packages.${system}.fleet-runtime;
   client = pkgs.writeText "fleet-vm-client.ts" ''
     import { dispatchFleetTask, getWorkerClaimStatus, getPendingRecycle, confirmWorkerRecycled } from
@@ -82,9 +93,10 @@ let
                 denied(os.replace, source, path)
     elif mode == "flood":
         completed = 0
-        for _ in range(1000):
+        # Queue clients faster than the accepting manager can drain them.
+        for _ in range(3000):
             with socket.socket(socket.AF_UNIX) as client:
-                client.settimeout(0.1)
+                client.setblocking(False)
                 try:
                     client.connect(path)
                 except OSError as error:
@@ -315,6 +327,8 @@ in {
           };
           preStart = ''
             test ! -e /run/fleet-fixture/cannot-start
+            # Pace each successful restart without overriding systemd's start limit.
+            sleep 3
             echo started >> /run/fleet-vm-starts
           '';
           preStop = ''
@@ -326,6 +340,8 @@ in {
         };
         fleet-test-part = {
           partOf = ["microvm@fleet-test.service"];
+          # Share the VM's startup pacing instead of racing ahead of it.
+          after = ["microvm@fleet-test.service"];
           preStart = "echo started >> /run/fleet-part-starts";
           serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
         };
@@ -418,12 +434,32 @@ in {
           result = response['reply']
           assert (result['taskId'], result['state'], result['error']['code']) == (task, 'failed', 'WORKER_UNREACHABLE'), result
 
+      def diagnose():
+          # Printed only on failure: the build log otherwise lacks the journal.
+          for command in (
+              f"journalctl --no-pager -o short-monotonic -u {recycler} -u {hub} -u {unit} -u {helper} -u 'fleet-vm-restart*' | tail -n 80",
+              f"{ctl} show -p Id -p ActiveState -p SubState -p Result -p NRestarts -p Job {recycler} {unit} {helper} {trigger_socket}",
+              f"{operator} {client} claim",
+          ):
+              for line in host.execute(command + " 2>&1")[1].splitlines():
+                  print(f"DIAG {line}")
+
+      def wait(check, *args, **kwargs):
+          try:
+              return check(*args, **kwargs)
+          except Exception:
+              try:
+                  diagnose()
+              except Exception as error:
+                  print(f"DIAG collection failed: {type(error).__name__}")
+              raise
+
       def recycled(before, generation):
-          host.wait_until_succeeds(no_claim, timeout=150)
-          host.wait_for_unit(unit, timeout=60)
+          wait(host.wait_until_succeeds, no_claim, timeout=150)
+          wait(host.wait_for_unit, unit, timeout=60)
           after = prop(unit, 'InvocationID')
           assert after and after != '0' * 32 and after != before, (before, after)
-          host.wait_until_succeeds(f"{journal} | grep -E 'generation={generation} .*result=recycled$'", timeout=30)
+          wait(host.wait_until_succeeds, f"{journal} | grep -E 'generation={generation} .*result=recycled$'", timeout=30)
 
       def denied(command):
           targets = (unit, other, hub, recycler, helper, trigger_socket, direct_instance)
@@ -441,14 +477,14 @@ in {
           host.succeed(f'rm -f {entered}; touch {hold}')
 
       def wait_for_stop():
-          host.wait_until_succeeds(f'test -e {entered}', timeout=60)
+          wait(host.wait_until_succeeds, f'test -e {entered}', timeout=60)
           assert prop(unit, 'ActiveState') == 'deactivating'
 
       def release_stop():
           host.succeed(f'rm {hold}')
 
       def socket_idle():
-          host.wait_until_succeeds(f'test "$({ctl} show -p NConnections --value {trigger_socket})" = 0', timeout=60)
+          wait(host.wait_until_succeeds, f'test "$({ctl} show -p NConnections --value {trigger_socket})" = 0', timeout=60)
 
       def starts():
           return int(host.succeed('wc -l < /run/fleet-vm-starts'))
@@ -461,13 +497,13 @@ in {
                   if len(parts := row.split()) >= 4 and parts[1] in names}
 
       with subtest('boot: real hardened Fleet services'):
-          host.wait_for_unit('fleet-llm-proxy.service', timeout=120)
-          host.wait_for_unit(hub, timeout=120)
-          host.wait_for_unit(recycler, timeout=120)
-          host.wait_for_unit(unit)
-          host.wait_for_unit(other)
-          host.wait_until_succeeds('test -S /run/fleet-llm-proxy/proxy.sock', timeout=60)
-          host.wait_until_succeeds(no_claim, timeout=60)
+          wait(host.wait_for_unit, 'fleet-llm-proxy.service', timeout=120)
+          wait(host.wait_for_unit, hub, timeout=120)
+          wait(host.wait_for_unit, recycler, timeout=120)
+          wait(host.wait_for_unit, unit)
+          wait(host.wait_for_unit, other)
+          wait(host.wait_until_succeeds, 'test -S /run/fleet-llm-proxy/proxy.sock', timeout=60)
+          wait(host.wait_until_succeeds, no_claim, timeout=60)
 
       with subtest('restart helper runs with bounded execution and a restricted sandbox'):
           for name, expected in (
@@ -526,7 +562,7 @@ in {
 
       with subtest('junk bytes restart only the target and PartOf helper; queued jobs survive'):
           host.succeed(f'{ctl} start --no-block fleet-job-waiting.service')
-          host.wait_until_succeeds(f'test -e {fixture_dir}/job-entered', timeout=60)
+          wait(host.wait_until_succeeds, f'test -e {fixture_dir}/job-entered', timeout=60)
           try:
               jobs = queued_jobs()
               assert {key: value[1:] for key, value in jobs.items()} == {
@@ -540,12 +576,13 @@ in {
               socket_request('junk')
               for target, invocation in before.items():
                   # try-restart can finish before the PartOf restart completes.
-                  host.wait_until_succeeds(
+                  wait(
+                      host.wait_until_succeeds,
                       f'id=$({ctl} show -p InvocationID --value {target}); '
                       f'test -n "$id" && test "$id" != {"0" * 32} && test "$id" != {shlex.quote(invocation)}',
                       timeout=30,
                   )
-                  host.wait_for_unit(target, timeout=30)
+                  wait(host.wait_for_unit, target, timeout=30)
                   assert prop(target, 'InvocationID') != invocation, target
               socket_idle()
               assert starts() == count + 1
@@ -555,7 +592,7 @@ in {
           finally:
               host.succeed(f'touch {fixture_dir}/job-release')
           for target in jobs:
-              host.wait_for_unit(target, timeout=30)
+              wait(host.wait_for_unit, target, timeout=30)
           host.succeed(f'test -e {fixture_dir}/job-finished')
           assert not queued_jobs()
           socket_idle()
@@ -564,7 +601,7 @@ in {
           blocker = 'fleet-conflict-blocker.service'
           host.succeed(f'{ctl} start {blocker}')
           host.succeed(f'{ctl} stop --no-block {blocker}')
-          host.wait_until_succeeds(f'test -e {fixture_dir}/conflict-entered', timeout=60)
+          wait(host.wait_until_succeeds, f'test -e {fixture_dir}/conflict-entered', timeout=60)
           stop_job = None
           try:
               # Inverse stop ordering holds the stop job in waiting while the
@@ -597,9 +634,9 @@ in {
               assert starts() == count
           finally:
               release_stop()
-          host.wait_until_succeeds(f'grep -Fxq 6f6b0a {fixture_dir}/held-reply', timeout=60)
+          wait(host.wait_until_succeeds, f'grep -Fxq 6f6b0a {fixture_dir}/held-reply', timeout=60)
           socket_idle()
-          host.wait_for_unit(unit, timeout=60)
+          wait(host.wait_for_unit, unit, timeout=60)
           assert starts() == count + 1
 
           count = starts()
@@ -610,7 +647,7 @@ in {
               assert starts() == count
           finally:
               release_stop()
-          host.wait_for_unit(unit, timeout=60)
+          wait(host.wait_for_unit, unit, timeout=60)
           socket_idle()
           assert starts() == count + 1
 
@@ -633,12 +670,21 @@ in {
               socket_request('flood')
           finally:
               release_stop()
-          host.wait_for_unit(unit, timeout=60)
+          wait(host.wait_for_unit, unit, timeout=60)
+          # Check the kernel queue first; NConnections alone can be zero
+          # between systemd accept batches even if requests are still queued.
+          queue_empty = """ss -H -xln src /run/fleet-vm-restart.sock | awk '$2 == "LISTEN" && $3 == 0 { found = 1 } END { exit !found }'"""
+          wait(host.wait_until_succeeds, queue_empty, timeout=60)
           socket_idle()
-          assert starts() == count + 1
+          restarted = starts() - count
+          # After the flood the held request occupies MaxConnections=1;
+          # Linux AF_UNIX queues up to Backlog+1=5. systemd closes overlapping
+          # connections, and each remaining queued connection can start at most one VM.
+          assert 1 <= restarted <= 6, f'flood caused {restarted} starts (1 held + at most 5 queued)'
           before = prop(unit, 'InvocationID')
           dispatch('after-flood')
           recycled(before, 3)
+          assert prop(recycler, 'NRestarts') == '0'
 
       with subtest('control-socket roles; stopped unit stays stopped'):
           host.succeed(f'{ctl} stop {unit}')
@@ -651,7 +697,7 @@ in {
           assert query('dispatch from-recycler', recycler_peer)['error'] == 'UNAUTHORIZED'
           assert query('pending', recycler_peer) == {'reply': {'workerId': 'fleet-linux', 'generation': generation}}
           # The service has observed this exact pending claim while stopped.
-          host.wait_until_succeeds(f"{journal} | grep -F 'generation={generation} unit is inactive; waiting'", timeout=60)
+          wait(host.wait_until_succeeds, f"{journal} | grep -F 'generation={generation} unit is inactive; waiting'", timeout=60)
           assert state(unit) == before
           assert pending('initially-stopped') == generation
           denied(f'{recycle_user} {ctl} start {unit}')
@@ -659,9 +705,9 @@ in {
           host.succeed(f'{ctl} start {unit}')
           # Starting the VM manually is not confirmation; the recycler must
           # still use try-restart (journal checks generation and result).
-          host.wait_until_succeeds(no_claim, timeout=150)
-          host.wait_until_succeeds(f"{journal} | grep -E 'generation={generation} .*result=recycled$'", timeout=30)
-          host.wait_for_unit(unit)
+          wait(host.wait_until_succeeds, no_claim, timeout=150)
+          wait(host.wait_until_succeeds, f"{journal} | grep -E 'generation={generation} .*result=recycled$'", timeout=30)
+          wait(host.wait_for_unit, unit)
 
       with subtest('missing restart socket retains claim and manual service restart recovers'):
           before = state(unit)
@@ -669,7 +715,7 @@ in {
           host.succeed('test ! -S /run/fleet-vm-restart.sock')
           dispatch('missing-socket')
           generation = pending('missing-socket')
-          host.wait_until_succeeds(f'{ctl} is-failed --quiet {recycler}', timeout=120)
+          wait(host.wait_until_succeeds, f'{ctl} is-failed --quiet {recycler}', timeout=120)
           assert prop(recycler, 'ExecMainStatus') == '70'
           assert pending('missing-socket') == generation
           assert state(unit) == before
@@ -689,7 +735,7 @@ in {
           pid = int(prop(recycler, 'MainPID'))
           assert pid > 1
           enter = f'nsenter --target {pid} --mount -- {recycle_user}'
-          host.wait_for_unit('systemd-resolved.service', timeout=60)
+          wait(host.wait_for_unit, 'systemd-resolved.service', timeout=60)
           for directory, positive in (
               ('/run/systemd/resolve', 'test -d /run/systemd/resolve'),
               ('/nix/var/nix/daemon-socket', 'test -S /nix/var/nix/daemon-socket/socket'),
@@ -701,10 +747,10 @@ in {
           host.succeed(f'{ctl} restart {recycler}')
           assert prop(hub, 'InvocationID') == before_hub
           host.succeed(f'{ctl} stop {hub} && {ctl} restart {recycler}')
-          host.wait_for_unit(recycler, timeout=60)
+          wait(host.wait_for_unit, recycler, timeout=60)
           assert prop(hub, 'ActiveState') == 'inactive'
           host.succeed(f'{ctl} start {hub}')
-          host.wait_until_succeeds(no_claim, timeout=60)
+          wait(host.wait_until_succeeds, no_claim, timeout=60)
           before_recycler = prop(recycler, 'InvocationID')
           before_hub = prop(hub, 'InvocationID')
           host.succeed(f'{ctl} restart {hub}')
@@ -749,7 +795,7 @@ in {
           host.succeed('touch /run/fleet-fixture/cannot-start')
           dispatch('broken-vm')
           generation = pending('broken-vm')
-          host.wait_until_succeeds(f'test "$({ctl} show -p ExecMainStatus --value {recycler})" = 70', timeout=120)
+          wait(host.wait_until_succeeds, f'test "$({ctl} show -p ExecMainStatus --value {recycler})" = 70', timeout=120)
           # Allow more than RestartSec=5s to elapse; a transient failed state
           # alone would pass when RestartPreventExitStatus is removed.
           time.sleep(8)

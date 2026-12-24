@@ -348,6 +348,7 @@ for worker in 0 1; do for remote in 0 1; do for copilot in 0 1; do
   force_toggle "$state/machines/tlamini-fleet-worker.nix" enableFleetWorker "$worker"
   force_toggle "$state/machines/amd-ws.nix" enableFleetTlamini "$remote"
   force_toggle "$state/machines/amd-ws.nix" enableFleetCopilot "$copilot"
+  force_toggle "$state/machines/amd-ws.nix" enableFleetAutoRecycle 0
 done; done; done
 cp -R -- "$T/f000" "$T/recycle-on"
 force_toggle "$T/recycle-on/machines/amd-ws.nix" enableFleetAutoRecycle 1
@@ -1203,8 +1204,9 @@ recycle_enabled() {
     .recycle.helperTimeoutStopSec == 5 and .recycle.tasksMax == 256 and
     (.recycle | .helperExec == [(.systemctl + " --quiet --no-ask-password --no-pager --job-mode=fail try-restart -- microvm@fleet-fixture.service"),
       (.echo + " ok")] and .listenStreams == ["/run/fleet-vm-restart.sock"] and
-      (.socketConfig | .SocketUser == "root" and .SocketGroup == "fleet-recycler" and .SocketMode == "0660"))
-  ' >/dev/null || fail 'enabled recycler environment, helper ExecStart, service limits or socket ownership/mode differs from contract'
+      (.socketConfig | .SocketUser == "root" and .SocketGroup == "fleet-recycler" and .SocketMode == "0660" and
+        .Backlog == 4 and .MaxConnections == 1))
+  ' >/dev/null || fail 'enabled recycler environment, helper ExecStart, service limits or socket ownership/mode/limits differ from contract'
   pass 'amd-ws recycler: exact worker, VM, root commands and socket permissions'
 }
 parse_runtime() {

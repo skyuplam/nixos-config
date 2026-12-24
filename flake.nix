@@ -129,5 +129,17 @@
       specialArgs = {inherit inputs;};
       modules = [./machines/tlamini.nix];
     };
+
+    # Real-systemd tests of automatic recycling and the guest disk wipe. They
+    # need KVM; run them on tlamws (machines/test-fleet-recycler.nix).
+    checks.x86_64-linux = let
+      tests = import ./machines/test-fleet-recycler.nix {
+        nixpkgsSource = nixpkgs.outPath;
+        piConfig = inputs.pi-config;
+      };
+    in {
+      fleet-recycler = tests.recycler;
+      fleet-recycler-wipe = tests.wipe;
+    };
   };
 }
