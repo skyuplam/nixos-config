@@ -105,6 +105,8 @@ sshd_bin=$(type -P sshd) || { sshd_bin=; missing sshd; }
 fixture=$T/fixture
 mkdir -p -- "$fixture"/{machines,lib,modules/services,users/terrencelam/config/git}
 cp -- machines/{tlamini,tlamini-fleet-worker,amd-ws}.nix "$fixture/machines/"
+mkdir -p -- "$fixture/machines/sandboxvm/windows"
+cp -- machines/sandboxvm/windows/install-vm.nix "$fixture/machines/sandboxvm/windows/"
 cp -- lib/ed25519.nix "$fixture/lib/"
 cp -- modules/services/{fleet-hub,fleet-recycler}.nix "$fixture/modules/services/"
 for key in worker agent admin host; do
@@ -149,7 +151,10 @@ let
   package = pkgs.emptyDirectory; # inert stand-in; never built or executed
   inputs = {
     nix-secrets = import ./nix-secrets.nix caseName;
-    pi-config = { __toString = _: source; packages.${system}.fleet-runtime = package; };
+    pi-config = {
+      __toString = _: source;
+      packages.${system} = { fleet-runtime = package; fleet-cli = package; };
+    };
   };
   eval = modules: (lib.evalModules { inherit modules; specialArgs = { inherit inputs lib pkgs; }; }).config;
   opt = type: default: mkOption { inherit type default; };
@@ -206,6 +211,26 @@ let
     };
   };
   ws = eval [ linuxOptions linux ];
+  rawWs = import ./machines/amd-ws.nix { config = ws; inherit pkgs lib inputs; };
+  drvOf = value: let drvs = builtins.attrNames (builtins.getContext (toString value));
+    in assert builtins.length drvs == 1; builtins.head drvs;
+  operatorUser = cfg: let user = cfg.users.users.fleet-operator or null; in
+    if user == null then null else {
+      inherit (user) isSystemUser group home;
+      shell = toString user.shell;
+    };
+  dedicated = flag: recycler: allowedCount: operatorCount: eval [ linuxOptions ./modules/services/fleet-recycler.nix {
+    services.fleetHub = {
+      enable = true;
+      vertexCredentialsFile = "/fixture/vertex";
+      vertexProject = "fixture-project";
+      allowedModelsJson = ./host.pub;
+      workersJson = ./host.pub;
+      allowedClientUids = builtins.genList (n: 1000 + n) allowedCount;
+      operatorUids = builtins.genList (n: 1001 + n) operatorCount;
+    } // lib.optionalAttrs (flag != null) { dedicatedOperatorUser = flag; };
+    services.fleetRecycler = { enable = recycler; workerId = "fleet-fixture"; vmName = "fleet-fixture"; };
+  } ];
   summary = cfg: let
     proxy = cfg.systemd.services.fleet-llm-proxy;
     hub = cfg.systemd.services.fleet-hub;
@@ -284,6 +309,43 @@ in {
     ssh = dropins // {
       "ssh/sshd_config.d/050-tlamini.conf" = rawHost.environment.etc."ssh/sshd_config.d/050-tlamini.conf".text;
     };
+  };
+  dedicatedOperator = let
+    args = lib.splitString ":" caseName;
+    mode = builtins.elemAt args 0;
+    cfg = dedicated (if mode == "default" then null else mode == "on")
+      (builtins.elemAt args 1 == "recycler")
+      (builtins.fromJSON (builtins.elemAt args 2))
+      (builtins.fromJSON (builtins.elemAt args 3));
+    hub = cfg.systemd.services.fleet-hub;
+    direct = "${package}/bin/fleet-hub";
+  in {
+    inherit (cfg.services.fleetHub) dedicatedOperatorUser;
+    errors = failed cfg;
+    user = operatorUser cfg;
+    launcher = if toString hub.serviceConfig.ExecStart == direct then null else drvOf hub.serviceConfig.ExecStart;
+    environment = hub.environment;
+    coreutils = toString pkgs.coreutils;
+    inherit direct;
+  };
+  amdOperator = {
+    dedicatedOperatorUser = ws.services.fleetHub.dedicatedOperatorUser or false;
+    inherit (ws.services.fleetHub) operatorUids allowedClientUids;
+    user = operatorUser ws;
+  };
+  amdFleetWrapper = drvOf (lib.findFirst (p: lib.getName p == "fleet")
+    (throw "amd-ws: fleet wrapper missing") rawWs.environment.systemPackages);
+  amdSudo = let
+    # Evaluate the host's sudo fragments with the pinned NixOS option schema,
+    # rather than making local stand-in options that would accept typos.
+    security = (import (base.path + "/nixos/lib/eval-config.nix") {
+      inherit system;
+      modules = [{ security = lib.filterAttrs (name: _: builtins.elem name ["sudo" "sudo-rs"]) (rawWs.security or {}); }];
+    }).config.security;
+  in {
+    sudo = security.sudo.extraConfig;
+    # Option evaluation is not proof that sudo-rs's parser accepts the line.
+    sudoRs = security.sudo-rs.extraConfig or null;
   };
   providers = {
     vertex = provider "/fixture/vertex" "fixture-project" null {};
@@ -1110,6 +1172,121 @@ credential_paths() {
   done
   pass 'hub: all three credential options accept external paths, reject the store root, descendants and context'
 }
+script_from_drv() {
+  local drv=$1
+  [[ $drv =~ ^/nix/store/[a-z0-9]+-[A-Za-z0-9._+-]+\.drv$ ]] || fail 'invalid script derivation path'
+  nix_test derivation show --offline "$drv" | jq -erj '
+    (.derivations // .) | to_entries | if length != 1 then error("expected one script derivation") else .[0].value end
+    | .structuredAttrs.text // .env.text // (.env.__json | fromjson | .text) | select(type == "string" and length > 0)
+  '
+}
+dedicated_disabled() {
+  local mode=$1
+  evaluate "$fixture" "$T/no-runtime" "$mode:standalone:64:16" dedicatedOperator | jq -e '
+    .dedicatedOperatorUser == false and .user == null and .launcher == null and .errors == [] and
+    (.environment.FLEET_OPERATOR_UIDS == ([range(1001;1017) | tostring] | join(",")))
+  ' >/dev/null || fail "$mode: expected no dedicated user or launcher and legacy UID caps"
+  pass "dedicated operator user: $mode preserves standalone behavior at the old limits"
+}
+launcher_env() {
+  local dir=$1 cfg=$2 uid=$3
+  local -a service_env
+  # Pass exactly the relevant systemd env entries, preserving unset vs empty.
+  mapfile -t service_env < <(jq -r '.environment | to_entries[] |
+    select(.key == "FLEET_HUB_ALLOWED_UIDS" or .key == "FLEET_OPERATOR_UIDS") | "\(.key)=\(.value)"' "$cfg")
+  timeout 10 env -i PATH="$dir/bin:$PATH" LOOKUP_UID="$uid" LOOKUP_LOG="$dir/lookup" \
+    "${service_env[@]}" "$BASH" "$dir/launcher"
+}
+dedicated_launcher() {
+  local mode=$1 count=$2 dir=$T/launcher-$1-$2 cfg drv script id hub uid want extra seen status
+  cfg=$dir/config.json
+  mkdir -p -- "$dir/bin"
+  evaluate "$fixture" "$T/no-runtime" "on:$mode:2:$count" dedicatedOperator > "$cfg" \
+    || fail "$mode: dedicated operator module evaluation"
+  jq -e '
+    .dedicatedOperatorUser == true and .errors == [] and
+    (.user | .isSystemUser == true and .group == "fleet-hub" and .home == "/var/empty" and (.shell | endswith("/nologin")))
+  ' "$cfg" >/dev/null || fail "$mode: fleet-operator account settings"
+  drv=$(jq -er .launcher "$cfg") || fail "$mode: service does not use a launcher"
+  script=$(script_from_drv "$drv") || fail "$mode: cannot read service launcher"
+  id=$(jq -er '.coreutils + "/bin/id"' "$cfg")
+  hub=$(jq -er .direct "$cfg")
+  # Only redirect dependency paths in the approved Nix-generated script.
+  # The real launcher's UID resolution, validation and exports run unchanged.
+  script=${script//"$id"/"$dir/bin/id"}
+  printf '%s\n' "${script//"$hub"/"$dir/bin/fleet-hub"}" > "$dir/launcher"
+  cat > "$dir/bin/id" <<'SH'
+#!/usr/bin/env bash
+[[ $# == 3 && $1 == -u && $2 == -- ]] || exit 99
+printf '%s\n' "$3" >> "$LOOKUP_LOG"
+case $3 in
+  fleet-operator) printf '%s\n' "$LOOKUP_UID" ;;
+  fleet-recycler) printf '%s\n' 4243 ;;
+  *) exit 99 ;;
+esac
+SH
+  cat > "$dir/bin/fleet-hub" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "${FLEET_HUB_ALLOWED_UIDS-unset}" "${FLEET_OPERATOR_UIDS-unset}" "${FLEET_RECYCLER_UID-unset}"
+SH
+  chmod +x -- "$dir/bin/"{id,fleet-hub}
+  extra='unset'
+  [[ $mode != recycler ]] || extra=4243
+  for uid in 4242 1001; do
+    want=$'1000,1001'
+    [[ $uid == 1001 ]] || want+=,$uid
+    want+=$'\n'
+    if [[ $count == 1 && $uid != 1001 ]]; then want+=1001,; fi
+    want+="$uid"$'\n'"$extra"
+    : > "$dir/lookup"
+    seen=$(launcher_env "$dir" "$cfg" "$uid") || fail "$mode: launcher rejected a valid UID"
+    if [[ $seen != "$want" ]] || ! grep -Fxq 'fleet-operator' "$dir/lookup"; then
+      fail "$mode: launcher did not resolve and append the UID exactly once to both lists"
+    fi
+  done
+  for uid in '' not-a-uid 0; do
+    : > "$dir/lookup"
+    status=0
+    launcher_env "$dir" "$cfg" "$uid" > "$dir/stdout" 2> "$dir/stderr" || status=$?
+    if (( status == 0 || status >= 124 )) || [[ -s $dir/stdout ]] || ! grep -Fxq 'fleet-operator' "$dir/lookup"; then
+      fail "$mode: launcher did not fail closed on invalid UID (${uid:-empty})"
+    fi
+  done
+  pass "dedicated operator user: $mode, $count configured operators; launch env, deduplication and invalid UIDs"
+}
+dedicated_bounds() {
+  local counts
+  for counts in 63:15 64:15 63:16; do
+    evaluate "$fixture" "$T/no-runtime" "on:standalone:$counts" dedicatedOperator | jq -e --arg counts "$counts" '
+      .dedicatedOperatorUser == true and ((.errors == []) == ($counts == "63:15"))
+    ' >/dev/null || fail "dedicated UID capacity at allowed:operator counts $counts"
+  done
+  pass 'dedicated operator user: allows 63/15, rejects 64 allowed or 16 operator UIDs independently'
+}
+amd_operator() {
+  evaluate "$T/f000" "$T/no-runtime" good amdOperator | jq -e '
+    .dedicatedOperatorUser == true and .operatorUids == [] and .allowedClientUids == [1000] and .user != null
+  ' >/dev/null || fail 'amd-ws did not opt in or split client and operator UIDs'
+  pass 'dedicated operator user: amd-ws UID configuration'
+}
+amd_operator_wrapper() {
+  local drv
+  drv=$(evaluate "$T/f000" "$T/no-runtime" good amdFleetWrapper | jq -er .) || fail 'amd-ws wrapper evaluation'
+  script_from_drv "$drv" > "$T/amd-fleet-wrapper" || fail 'cannot read amd-ws fleet wrapper'
+  grep -Exq "[[:space:]]*export[[:space:]]+FLEET_OPERATOR_USER=(fleet-operator|'fleet-operator'|\"fleet-operator\")[[:space:]]*" \
+    "$T/amd-fleet-wrapper" || fail 'amd-ws fleet wrapper does not export the operator user'
+  pass 'dedicated operator user: amd-ws fleet wrapper export'
+}
+amd_operator_sudo() {
+  evaluate "$T/f000" "$T/no-runtime" good amdSudo | jq -e '
+    def active: gsub("\\\\\\n"; "") | split("\n") | map(sub("#.*$"; ""));
+    def timeout: any(active[]; test("^\\s*Defaults>fleet-operator\\s+timestamp_timeout=0\\s*$"));
+    def no_nopasswd: all(active[]; (contains("fleet-operator") and test("NOPASSWD\\s*:")) | not);
+    (.sudoRs | . == null or (type == "string" and no_nopasswd)) and
+    (.sudo | timeout and no_nopasswd)
+  ' >/dev/null || fail 'amd-ws sudo needs an uncached password and no fleet-operator NOPASSWD rule'
+  pass 'dedicated operator user: amd-ws NixOS sudo option evaluation'
+}
 config_state() {
   local w=$1 r=$2 c=$3 state=$1$2$3 cfg=$T/config-$1$2$3.json src old=false
   src=${current_pi:-${old_pi:-$T/no-runtime}}
@@ -1120,10 +1297,11 @@ config_state() {
     (.errors | length) == (if $old then $r + $c else 0 end) and
     (.macErrors | length) == (if $old then $w else 0 end) and
     .recycleEnabled == false and .recyclerPresent == false and .restartHelperPresent == false and
-    .hubExec == .directHubExec and
+    .hubExec != .directHubExec and
     (.hubEnv | keys) == ["FLEET_HUB_ALLOWED_UIDS","FLEET_HUB_DB","FLEET_HUB_LLM_PROXY_SOCKET",
-      "FLEET_HUB_RECEIPTS_DIR","FLEET_HUB_SOCKET","FLEET_HUB_WORKERS","FLEET_OPERATOR_UIDS"] and
-    .users == ["fleet-hub","fleet-llm-proxy"] and .groups == ["fleet-hub","fleet-hub-llm","fleet-llm-proxy"] and
+      "FLEET_HUB_RECEIPTS_DIR","FLEET_HUB_SOCKET","FLEET_HUB_WORKERS"] and
+    .hubEnv.FLEET_HUB_ALLOWED_UIDS == "1000" and
+    .users == ["fleet-hub","fleet-llm-proxy","fleet-operator"] and .groups == ["fleet-hub","fleet-hub-llm","fleet-llm-proxy"] and
     .polkit == {enable:false,extraConfig:""} and .sockets == [] and
     .enabled == ($w == 1) and .knownUsers == enabled($w; "fleet-worker") and
     .packages == enabled($w; "fleet-worker-reset") and
@@ -1299,6 +1477,14 @@ check 'path guard' guard_test
 check 'Ed25519 grammar' nix_keys
 check 'hub providers' provider_config
 check 'hub credential paths' credential_paths
+check 'dedicated operator user (default)' dedicated_disabled default
+check 'dedicated operator user (explicit false)' dedicated_disabled off
+check 'dedicated operator user (without recycler)' dedicated_launcher standalone 1
+check 'dedicated operator user (with recycler)' dedicated_launcher recycler 0
+check 'dedicated operator user (UID bounds)' dedicated_bounds
+check 'dedicated operator user (amd-ws)' amd_operator
+check 'dedicated operator user (amd-ws wrapper)' amd_operator_wrapper
+check 'dedicated operator user (amd-ws sudo)' amd_operator_sudo
 check 'host assertions' assertions
 for state in 000 001 010 011 100 101 110 111; do
   check "toggle state $state" config_state "${state:0:1}" "${state:1:1}" "${state:2:1}"

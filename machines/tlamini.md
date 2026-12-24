@@ -360,31 +360,31 @@ If the locked `pi-config` has no `fleet-cli` package, the rebuild warns and does
 not install it. [Update pi-config](#update-pi-config) first.
 
 ```sh
-fleet canary|dispatch|dag <worker> <model> [prompt]
+fleet dispatch|dag <worker> <model> [prompt]
 fleet workflow <workflowId>
-fleet claim <worker>
-fleet confirm <worker> <generation>
-fleet recycle <worker>
 fleet receipt <taskId|workflowId> <model>
+
+sudo -u fleet-operator fleet canary <worker> <model> [prompt]
+sudo -u fleet-operator fleet claim <worker>
+sudo -u fleet-operator fleet confirm <worker> <generation>
 ```
 
 `<model>` is `vertex` (`anthropic-vertex/claude-sonnet-5-5`), `copilot`
 (`github-copilot/claude-sonnet-5.6`), or a full `provider/model`. `<taskId>` is
 the `taskId` in the printed result of a canary or a dispatch. `<workflowId>` is
 the ID that `fleet dag` prints before it waits for the workflow to end. Hub
-errors print as `<CODE>: <message>`. Only the operator (`terrencelam`, UID 1000)
-can use the canary, claim, and confirm operations, and there are no slash
-commands for them.
+errors print as `<CODE>: <message>`. Only the `fleet-operator` system user can
+use the canary, claim, and confirm operations, and there are no slash commands
+for them. Run `dispatch`, `dag`, `workflow`, and `receipt` as your normal user.
+`sudo` asks for your password on every `sudo -u fleet-operator` command
+(`timestamp_timeout=0`). This split prevents accidents only: your user is still
+in the `docker` and `libvirtd` groups.
 
-`fleet receipt` and `fleet recycle` ask for your `sudo` password.
-`fleet-linux` takes one task per recycle, and `fleet recycle fleet-linux`
-restarts its microVM and confirms the recycle. When `enableFleetAutoRecycle` is
-`true` in `machines/amd-ws.nix`, the hub's recycler does that after each task.
-The command is then unnecessary, and it refuses to restart the VM.
-
-After a task, `fleet` prints the next `receipt` and `recycle` commands. For
-`tlamini`, do not run `fleet recycle`.
-[Reset and confirm](#reset-after-each-task) instead.
+`fleet receipt` also asks for your `sudo` password. `fleet-linux` takes one
+task per recycle. See [Recycle the Linux worker](#recycle-the-linux-worker).
+Do not use `fleet recycle`: it needs the operator's hub rights and your `sudo`
+rights in one command, so the hub or `sudo` refuses it, even where `fleet`
+suggests it. For `tlamini`, [reset and confirm](#reset-after-each-task).
 
 `fleet receipt` accepts only the models in the `worker` allowlist of the
 `agent/settings.json` in its own package. If it reports
@@ -400,7 +400,7 @@ Each reset allows one canary. Run the steps in order.
    print `ok`. Note `workerGeneration`.
 
    ```sh
-   fleet canary tlamini vertex
+   sudo -u fleet-operator fleet canary tlamini vertex
    fleet receipt <taskId> vertex
    ```
 
@@ -418,37 +418,36 @@ Each reset allows one canary. Run the steps in order.
    ```sh
    fleet dispatch tlamini vertex
    fleet dag tlamini vertex
-   fleet canary tlamini vertex
+   sudo -u fleet-operator fleet canary tlamini vertex
    ```
 
 4. [Reset the worker and confirm](#reset-after-each-task).
-5. Interrupt a second canary. The answer takes only a few seconds, so let the
-   shell time the interrupt. First, watch the worker processes in an admin
+5. Interrupt a second canary. The answer takes only a few seconds, so let
+   `timeout` time the interrupt. First, watch the worker processes in an admin
    session (`tlamini-ssh terrencelam`):
 
    ```sh
    sudo sh -c 'while :; do date +%T; pgrep -lu fleet-worker | grep -E "node|pi$|bun"; sleep 0.5; done'
    ```
 
-   Then run this in an interactive `bash` shell (the negative PID needs its job
-   control):
+   Then run this. The 4 seconds start after you enter your password:
 
    ```sh
-   fleet canary tlamini vertex "Write the numbers 1 to 800, one per line." &
-   sleep 4; kill -INT -- "-$!"
+   sudo -u fleet-operator timeout -s INT 4 \
+     fleet canary tlamini vertex "Write the numbers 1 to 800, one per line."
    ```
 
    The watcher must show `bun` with `node` or `pi`, and then only times. If the
    canary prints a result, it finished before the interrupt. If `node` or `pi`
    never appears, the interrupt came too early. In both cases, reset, confirm,
-   and repeat this step with a different `sleep`.
-6. Run `fleet claim tlamini` to get the generation, then
+   and repeat this step with a different duration.
+6. Run `sudo -u fleet-operator fleet claim tlamini` to get the generation, then
    [reset and confirm](#reset-after-each-task).
 7. Only if `enableFleetCopilot` is `true`: run one canary on Copilot, check its
    receipt, then [reset and confirm](#reset-after-each-task).
 
    ```sh
-   fleet canary tlamini copilot
+   sudo -u fleet-operator fleet canary tlamini copilot
    fleet receipt <taskId> copilot
    ```
 
@@ -467,11 +466,11 @@ Reset it first, then confirm.
    that the generation is confirmed:
 
    ```sh
-   fleet confirm tlamini <generation>
+   sudo -u fleet-operator fleet confirm tlamini <generation>
    ```
 
-If you lost the generation, run `fleet claim tlamini`. `tlamini is free` means
-that no claim is outstanding.
+If you lost the generation, run `sudo -u fleet-operator fleet claim tlamini`.
+`tlamini is free` means that no claim is outstanding.
 
 While the reset runs, it holds an exclusive kernel lock on
 `/var/db/fleet-worker-reset.lock`, so a second reset exits without changing
@@ -481,6 +480,25 @@ its last step. While that second file exists, the worker refuses every session.
 If a reset fails, fix the reported cause, such as a surviving process or a
 volume mounted under the home, and run the reset again. Do not delete the file
 by hand, because the next task would run on a home that was not reset.
+
+### Recycle the Linux worker
+
+When `enableFleetAutoRecycle` is `true` in `machines/amd-ws.nix`, the hub's
+recycler restarts the microVM and confirms the recycle after each task. Wait
+until this prints `fleet-linux is free`:
+
+```sh
+sudo -u fleet-operator fleet claim fleet-linux
+```
+
+When it is `false`, do it by hand after the task has ended. Note the
+`generation` from the command above, restart the microVM (`<name>` is
+`sandboxvmFleet.name` in `nix-secrets`), and confirm that generation:
+
+```sh
+sudo systemctl restart microvm@<name>
+sudo -u fleet-operator fleet confirm fleet-linux <generation>
+```
 
 ### Copilot upstream (opt-in)
 
@@ -496,24 +514,23 @@ To enable it:
 2. Confirm that the Copilot account offers both model IDs.
 3. [Update pi-config](#update-pi-config) if it is older than `4a86d9e`.
 4. Drain the hub, set `enableFleetCopilot = true`, and rebuild `amd-ws`.
-5. Run `fleet claim fleet-linux`. If it does not print `fleet-linux is free`,
-   run `fleet recycle fleet-linux` (see [Hub commands](#hub-commands)).
+5. Run `sudo -u fleet-operator fleet claim fleet-linux`. If it does not print
+   `fleet-linux is free`, [recycle the worker](#recycle-the-linux-worker).
 6. Run one ordinary Copilot turn. `state` must be `completed`, and
-   `fleet receipt` must print `ok`. Then recycle.
+   `fleet receipt` must print `ok`. Then
+   [recycle the worker](#recycle-the-linux-worker).
 
    ```sh
    fleet dispatch fleet-linux copilot
    fleet receipt <taskId> copilot
-   fleet recycle fleet-linux
    ```
 
-7. Check that Vertex still works. `fleet receipt` must print `ok`. Then recycle
-   again.
+7. Check that Vertex still works. `fleet receipt` must print `ok`. Then
+   [recycle the worker](#recycle-the-linux-worker) again.
 
    ```sh
    fleet dispatch fleet-linux vertex
    fleet receipt <taskId> vertex
-   fleet recycle fleet-linux
    ```
 
 To roll back, drain the hub, set `enableFleetCopilot = false`, and rebuild
@@ -528,8 +545,8 @@ one-node workflow can complete. `pi-config` ADR 0007 records why.
 
 To check that workflows work:
 
-1. Run `fleet claim fleet-linux`. If it does not print `fleet-linux is free`,
-   run `fleet recycle fleet-linux`.
+1. Run `sudo -u fleet-operator fleet claim fleet-linux`. If it does not print
+   `fleet-linux is free`, [recycle the worker](#recycle-the-linux-worker).
 2. Start a one-node workflow and note its `workflowId`. The command waits for the
    workflow to end, and `state` must be `completed`:
 
@@ -544,11 +561,11 @@ To check that workflows work:
    fleet workflow <workflowId>
    ```
 
-4. Check the receipt, which must print `ok`. Then recycle the worker.
+4. Check the receipt, which must print `ok`. Then
+   [recycle the worker](#recycle-the-linux-worker).
 
    ```sh
    fleet receipt <workflowId> vertex
-   fleet recycle fleet-linux
    ```
 
 To pass text from one task to the next, run two ordinary tasks:
@@ -562,7 +579,7 @@ To pass text from one task to the next, run two ordinary tasks:
 2. Read the text. Remove secrets and any instructions that you did not expect,
    because the hub does not check it. The worker returns at most 4,096
    characters, so ask for a short answer.
-3. Run `fleet recycle fleet-linux`.
+3. [Recycle the worker](#recycle-the-linux-worker).
 4. Save the second task and the reviewed text to `task.txt` in an editor. Do not
    type the text into the command, because the shell would run any `$(...)` or
    backticks in it. Then run the second task:

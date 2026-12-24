@@ -251,10 +251,14 @@ in {
           if (subject.user === "fleet-recycler") return polkit.Result.YES;
         });
       '';
+      # The NixOS sudoers derivation checks this with visudo at build time.
+      security.sudo.enable = true;
+      security.sudo.extraConfig = "Defaults>fleet-operator timestamp_timeout=0\n";
       services.fleetHub = {
         enable = true;
+        dedicatedOperatorUser = true;
         allowedClientUids = [1000];
-        operatorUids = [1000];
+        operatorUids = [];
         vertexCredentialsFile = "/run/fleet-fixture/vertex.json";
         vertexProject = "fixture-project";
         allowedModelsJson = pkgs.writeText "test-fleet-policy.json" (builtins.toJSON {
@@ -400,7 +404,8 @@ in {
       journal = f'journalctl --no-pager -o cat -u {recycler}'
       client = '${pi.packages.${system}.bun}/bin/bun ${client}'
       operator = 'runuser -u operator --'
-      no_claim = f'{operator} {client} claim | grep -Fx ' + shlex.quote('{"reply":null}')
+      fleet_operator = 'runuser -u fleet-operator --'
+      no_claim = f'{fleet_operator} {client} claim | grep -Fx ' + shlex.quote('{"reply":null}')
       # Match the deployed service's supplementary group without broadening
       # the module's account configuration.
       recycler_peer = ('setpriv --reuid=fleet-recycler --regid=fleet-recycler '
@@ -425,7 +430,7 @@ in {
           return host.succeed(f'{ctl} show -p ActiveState -p InvocationID ' + shlex.join(targets)).strip()
 
       def pending(task):
-          claim = query('claim')['reply']
+          claim = query('claim', fleet_operator)['reply']
           assert claim is not None and claim['taskId'] == task, claim
           return claim['generation']
 
@@ -439,7 +444,7 @@ in {
           for command in (
               f"journalctl --no-pager -o short-monotonic -u {recycler} -u {hub} -u {unit} -u {helper} -u 'fleet-vm-restart*' | tail -n 80",
               f"{ctl} show -p Id -p ActiveState -p SubState -p Result -p NRestarts -p Job {recycler} {unit} {helper} {trigger_socket}",
-              f"{operator} {client} claim",
+              f"{fleet_operator} {client} claim",
           ):
               for line in host.execute(command + " 2>&1")[1].splitlines():
                   print(f"DIAG {line}")
@@ -549,7 +554,7 @@ in {
 
       with subtest('private socket refuses other users and protects the pathname'):
           before = state(unit, helper, other)
-          for user in ('fleet-hub', 'operator', 'outsider'):
+          for user in ('fleet-hub', 'operator', 'fleet-operator', 'outsider'):
               socket_request('denied', user)
           inode = host.succeed('stat -c "%d:%i" /run/fleet-vm-restart.sock')
           socket_request('tamper')
@@ -687,13 +692,22 @@ in {
           assert prop(recycler, 'NRestarts') == '0'
 
       with subtest('control-socket roles; stopped unit stays stopped'):
+          assert int(host.succeed('id -u -- operator')) == 1000
+          assert int(host.succeed('id -u -- fleet-operator')) >= 1
+          assert host.succeed('id -gn -- fleet-operator').strip() == 'fleet-hub'
+          account = host.succeed('getent passwd fleet-operator').strip().split(':')
+          assert account[-1].endswith('/nologin'), account[-1]
           host.succeed(f'{ctl} stop {unit}')
           before = state(unit)
           assert socket_request() == '6f6b0a'
           assert state(unit) == before
           dispatch('initially-stopped')
           generation = pending('initially-stopped')
-          assert query(f'confirm {generation}')['error'] == 'UNAUTHORIZED'
+          assert query('claim', operator)['error'] == 'UNAUTHORIZED'
+          assert query(f'confirm {generation}', operator)['error'] == 'UNAUTHORIZED'
+          assert query(f'confirm {generation}', fleet_operator)['error'] == 'UNAUTHORIZED'
+          # recycle_pending remains recycler-only, unlike worker_claim_status.
+          assert query('pending', fleet_operator)['error'] == 'UNAUTHORIZED'
           assert query('dispatch from-recycler', recycler_peer)['error'] == 'UNAUTHORIZED'
           assert query('pending', recycler_peer) == {'reply': {'workerId': 'fleet-linux', 'generation': generation}}
           # The service has observed this exact pending claim while stopped.

@@ -47,6 +47,7 @@
   fleetWorkerUnits = lib.optionalString (!enableFleetAutoRecycle) "fleet-linux=microvm@${inputs.nix-secrets.sandboxvmFleet.name}.service";
   fleetCommand = pkgs.writeShellScriptBin "fleet" ''
     export FLEET_WORKER_UNITS=${lib.escapeShellArg fleetWorkerUnits}
+    export FLEET_OPERATOR_USER=fleet-operator
     exec ${fleetCli}/bin/fleet "$@"
   '';
 
@@ -291,10 +292,13 @@ in {
     # Exact numeric UID of `terrencelam` (check with `id -u terrencelam`):
     allowedClientUids = [1000];
 
-    # Exact UID of `terrencelam` (same as above): the only principal
-    # authorized for `worker_recycled`, `artifact_release`, `canary_dispatch`
-    # and `worker_claim_status` over control.sock.
-    operatorUids = [1000];
+    # Only `fleet-operator` is authorized for `worker_recycled`,
+    # `artifact_release`, `canary_dispatch` and `worker_claim_status` over
+    # control.sock: `sudo -u fleet-operator fleet ...`. Owner decision D1:
+    # `terrencelam` stays in `docker` and `libvirtd`, so this is a guardrail
+    # against accidents, not a security boundary.
+    dedicatedOperatorUser = true;
+    operatorUids = [];
 
     # Keep off: the hub would run Git on worker-supplied bundles next to its
     # SSH keys and database. pi-config ADR 0008 lists what must exist first.
@@ -309,6 +313,12 @@ in {
         fleet_tlamini_ssh = config.sops.secrets.fleet-tlamini-worker-key.path;
       };
   };
+
+  # `sudo -u fleet-operator` asks for the password every time. Keep it without
+  # a NOPASSWD rule.
+  security.sudo.extraConfig = ''
+    Defaults>fleet-operator timestamp_timeout=0
+  '';
 
   services.fleetRecycler = {
     enable = enableFleetAutoRecycle;

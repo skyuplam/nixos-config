@@ -7,8 +7,9 @@
 #                    a Unix socket: no LLM credential, no libvirt/kvm, no root.
 #
 # The proxy accepts exactly the hub's UID (SO_PEERCRED). On its control socket
-# the hub accepts `allowedClientUids` and, with `services.fleetRecycler`
-# (./fleet-recycler.nix), that service's UID to recycle its one worker. All
+# the hub accepts `allowedClientUids`, with `dedicatedOperatorUser` the
+# `fleet-operator` UID, and with `services.fleetRecycler`
+# (./fleet-recycler.nix) that service's UID to recycle its one worker. All
 # daemons are the immutable /nix/store wrappers of pi-config's `fleet-runtime`
 # package.
 #
@@ -50,6 +51,15 @@
   };
   credentialNameType = types.strMatching "[A-Za-z0-9_-]{1,64}";
 
+  # The hub caps client UIDs at 64 and operator UIDs at 16. The dedicated
+  # operator's UID is appended at start, so it takes one slot of each.
+  reservedUids =
+    if cfg.dedicatedOperatorUser
+    then 1
+    else 0;
+  maxClientUids = 64 - reservedUids;
+  maxOperatorUids = 16 - reservedUids;
+
   proxySocket = "/run/fleet-llm-proxy/proxy.sock";
   hubSocket = "/run/fleet-hub/control.sock";
   hubStateDir = "/var/lib/fleet-hub";
@@ -84,17 +94,37 @@
     exec ${cfg.package}/bin/fleet-llm-proxy
   '';
 
-  # As the proxy launcher, for the UID the hub accepts recycle requests from.
+  # As the proxy launcher, for the UIDs only known at start: the recycler the
+  # hub accepts recycle requests from, and the dedicated operator.
   hubLauncher = pkgs.writeShellScript "fleet-hub-launch" ''
     set -eu
-    uid="$(${pkgs.coreutils}/bin/id -u -- fleet-recycler)"
-    case "$uid" in
-      "" | *[!0-9]*)
-        echo "fleet-hub: cannot resolve fleet-recycler UID" >&2
-        exit 1
-        ;;
-    esac
-    export FLEET_RECYCLER_UID="$uid"
+    ${lib.optionalString (cfg.recycler != null) ''
+      uid="$(${pkgs.coreutils}/bin/id -u -- fleet-recycler)"
+      case "$uid" in
+        "" | *[!0-9]*)
+          echo "fleet-hub: cannot resolve fleet-recycler UID" >&2
+          exit 1
+          ;;
+      esac
+      export FLEET_RECYCLER_UID="$uid"
+    ''}
+    ${lib.optionalString cfg.dedicatedOperatorUser ''
+      op_uid="$(${pkgs.coreutils}/bin/id -u -- fleet-operator)"
+      case "$op_uid" in
+        "" | *[!0-9]* | 0*)
+          echo "fleet-hub: cannot resolve a non-root fleet-operator UID" >&2
+          exit 1
+          ;;
+      esac
+      case ",$FLEET_HUB_ALLOWED_UIDS," in
+        *",$op_uid,"*) ;;
+        *) export FLEET_HUB_ALLOWED_UIDS="$FLEET_HUB_ALLOWED_UIDS,$op_uid" ;;
+      esac
+      case ",''${FLEET_OPERATOR_UIDS-}," in
+        *",$op_uid,"*) ;;
+        *) export FLEET_OPERATOR_UIDS="''${FLEET_OPERATOR_UIDS:+$FLEET_OPERATOR_UIDS,}$op_uid" ;;
+      esac
+    ''}
     exec ${cfg.package}/bin/fleet-hub
   '';
 
@@ -236,6 +266,18 @@ in {
       '';
     };
 
+    dedicatedOperatorUser = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Creates the system user `fleet-operator` and, at hub start, adds its
+        UID to both `FLEET_HUB_ALLOWED_UIDS` and `FLEET_OPERATOR_UIDS`, so
+        privileged operations can run as `sudo -u fleet-operator fleet ...`.
+        It takes one slot of each list: `allowedClientUids` then holds at most
+        63 entries and `operatorUids` at most 15.
+      '';
+    };
+
     enableArtifacts = mkOption {
       type = types.bool;
       default = false;
@@ -330,12 +372,12 @@ in {
         message = "services.fleetHub: allowedModelsJson and workersJson are required.";
       }
       {
-        assertion = cfg.allowedClientUids != [] && lib.length cfg.allowedClientUids <= 64;
-        message = "services.fleetHub: allowedClientUids must list between 1 and 64 UIDs.";
+        assertion = cfg.allowedClientUids != [] && lib.length cfg.allowedClientUids <= maxClientUids;
+        message = "services.fleetHub: allowedClientUids must list between 1 and ${toString maxClientUids} UIDs.";
       }
       {
-        assertion = lib.length cfg.operatorUids <= 16;
-        message = "services.fleetHub: operatorUids must list at most 16 UIDs.";
+        assertion = lib.length cfg.operatorUids <= maxOperatorUids;
+        message = "services.fleetHub: operatorUids must list at most ${toString maxOperatorUids} UIDs.";
       }
       {
         assertion = lib.all (u: lib.elem u cfg.allowedClientUids) cfg.operatorUids;
@@ -367,24 +409,35 @@ in {
       fleet-hub-llm = {};
     };
 
-    users.users = {
-      fleet-llm-proxy = {
-        isSystemUser = true;
-        group = "fleet-llm-proxy";
-        description = "Fleet LLM proxy (holds the Vertex credential)";
-        home = "/var/empty";
-        shell = "${pkgs.shadow}/bin/nologin";
-      };
+    users.users =
+      {
+        fleet-llm-proxy = {
+          isSystemUser = true;
+          group = "fleet-llm-proxy";
+          description = "Fleet LLM proxy (holds the Vertex credential)";
+          home = "/var/empty";
+          shell = "${pkgs.shadow}/bin/nologin";
+        };
 
-      fleet-hub = {
-        isSystemUser = true;
-        group = "fleet-hub";
-        extraGroups = ["fleet-hub-llm"];
-        description = "Fleet hub (holds the worker SSH keys)";
-        home = hubStateDir;
-        shell = "${pkgs.shadow}/bin/nologin";
+        fleet-hub = {
+          isSystemUser = true;
+          group = "fleet-hub";
+          extraGroups = ["fleet-hub-llm"];
+          description = "Fleet hub (holds the worker SSH keys)";
+          home = hubStateDir;
+          shell = "${pkgs.shadow}/bin/nologin";
+        };
+      }
+      // lib.optionalAttrs cfg.dedicatedOperatorUser {
+        # `fleet-hub` group only to reach the control socket.
+        fleet-operator = {
+          isSystemUser = true;
+          group = "fleet-hub";
+          description = "Fleet hub operator (privileged control.sock operations)";
+          home = "/var/empty";
+          shell = "${pkgs.shadow}/bin/nologin";
+        };
       };
-    };
 
     systemd.services.fleet-llm-proxy = {
       description = "Fleet LLM proxy (Vertex credential holder)";
@@ -470,7 +523,7 @@ in {
         hardening
         // {
           ExecStart =
-            if cfg.recycler != null
+            if cfg.recycler != null || cfg.dedicatedOperatorUser
             then hubLauncher
             else "${cfg.package}/bin/fleet-hub";
           User = "fleet-hub";
