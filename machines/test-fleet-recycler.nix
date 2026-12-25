@@ -422,6 +422,12 @@ in {
       users.users.outsider = {
         isNormalUser = true;
         uid = 1001;
+        homeMode = "0755";
+      };
+      users.users.fleet-notify-test = {
+        isNormalUser = true;
+        uid = 1002;
+        linger = true;
       };
       environment.systemPackages = [pkgs.util-linux];
       services.resolved.enable = true;
@@ -479,8 +485,67 @@ in {
         enable = true;
         workerId = "fleet-linux";
         vmName = "fleet-test";
+        notifyUser = "fleet-notify-test";
       };
       systemd.services = {
+        fleet-test-notification-receiver = {
+          environment.DBUS_SESSION_BUS_ADDRESS = "unix:path=/run/user/1002/bus";
+          script = ''
+            exec ${pkgs.python3.withPackages (ps: [ps.dbus-next])}/bin/python3 ${pkgs.writeText "fleet-notification-receiver.py" ''
+              import asyncio
+              import json
+
+              from dbus_next import NameFlag, RequestNameReply
+              from dbus_next.aio import MessageBus
+              from dbus_next.service import ServiceInterface, method
+
+              NAME = "org.freedesktop.Notifications"
+
+              class Receiver(ServiceInterface):
+                  def __init__(self, output):
+                      super().__init__(NAME)
+                      self.output = output
+                      self.count = 0
+
+                  @method()
+                  def GetCapabilities(self) -> "as":
+                      return ["body"]
+
+                  @method()
+                  def GetServerInformation(self) -> "ssss":
+                      return ["Fleet test receiver", "NixOS test", "1", "1.2"]
+
+                  @method()
+                  def Notify(self, app: "s", replaces: "u", icon: "s", summary: "s",
+                             body: "s", actions: "as", hints: "a{sv}", timeout: "i") -> "u":
+                      urgency = hints.get("urgency")
+                      self.output.write(json.dumps({
+                          "summary": summary,
+                          "body": body,
+                          "urgency": [urgency.signature, urgency.value] if urgency else None,
+                      }) + "\n")
+                      self.output.flush()
+                      self.count += 1
+                      return self.count
+
+              async def main():
+                  bus = await MessageBus().connect()
+                  with open("/run/fleet-test-notifications/notify.jsonl", "x", encoding="utf-8") as output:
+                      bus.export("/org/freedesktop/Notifications", Receiver(output))
+                      assert await bus.request_name(NAME, NameFlag.DO_NOT_QUEUE) == RequestNameReply.PRIMARY_OWNER
+                      await bus.wait_for_disconnect()
+
+              asyncio.run(main())
+            ''}
+          '';
+          serviceConfig = {
+            Type = "exec";
+            User = "fleet-notify-test";
+            RuntimeDirectory = "fleet-test-notifications";
+            RuntimeDirectoryMode = "0700";
+            RuntimeDirectoryPreserve = "yes";
+          };
+        };
         fleet-test-credentials = {
           requiredBy = ["fleet-hub.service" "fleet-llm-proxy.service"];
           before = ["fleet-hub.service" "fleet-llm-proxy.service"];
@@ -584,6 +649,12 @@ in {
       direct_instance = 'fleet-vm-restart@x.service'
       recycler = 'fleet-recycler.service'
       journal = f'journalctl --no-pager -o cat -u {recycler}'
+      notify = 'fleet-recycler-notify.service'
+      receiver = 'fleet-test-notification-receiver.service'
+      notify_user = 'runuser -u fleet-notify-test --'
+      notify_journal = f'journalctl --no-pager -o cat -u {notify}'
+      receiver_owner = (f'{notify_user} busctl --address=unix:path=/run/user/1002/bus call org.freedesktop.DBus '
+                        '/org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.freedesktop.Notifications')
       client = '${pi.packages.${system}.bun}/bin/bun ${client}'
       operator = 'runuser -u operator --'
       fleet_operator = 'runuser -u fleet-operator --'
@@ -610,6 +681,57 @@ in {
 
       def state(*targets):
           return host.succeed(f'{ctl} show -p ActiveState -p InvocationID ' + shlex.join(targets)).strip()
+
+      def recycle_outages():
+          return [line for line in host.succeed(f'journalctl --no-pager -o cat -u {hub}').splitlines()
+                  if line.startswith('hub: event=recycle_outage ')]
+
+      def notifications():
+          return [json.loads(line) for line in host.succeed('cat /run/fleet-test-notifications/notify.jsonl').splitlines()]
+
+      def sample_recycle(before, generation):
+          # Sample inside the guest, without a driver round trip between reads.
+          samples = f'{fixture_dir}/vm-state-samples'
+          done = f'{samples}.done'
+          show = f'{ctl} show --all -p ActiveState -p Job {unit}'
+          sampler = (
+              f'while test ! -e {done}; do {show}; echo ---; done; '
+              f'{show}; echo ---; touch {samples}.complete'
+          )
+          host.succeed(f'timeout 240 sh -ec {shlex.quote(sampler)} '
+                       f'</dev/null >{samples} 2>{samples}.err &')
+          try:
+              wait(host.wait_until_succeeds, f'grep -qx -- --- {samples}', timeout=30)
+              hold_stop()
+              try:
+                  dispatch(f'automatic-{generation}')
+                  wait_for_stop()
+                  response = query('dispatch while-stopping')
+                  assert response == {'error': 'WORKER_UNREACHABLE', 'retryable': True}, response
+                  assert prop(unit, 'ActiveState') == 'deactivating'
+              finally:
+                  release_stop()
+              recycled(before, generation)
+          finally:
+              host.succeed(f'touch {done}')
+          # The last read occurs after recycle confirmation, before this marker.
+          wait(host.wait_until_succeeds, f'test -e {samples}.complete', timeout=30)
+          host.succeed(f'test ! -s {samples}.err')
+          records = []
+          blocks = host.succeed(f'cat {samples}').split('---\n')
+          assert blocks.pop() == ""
+          for block in blocks:
+              fields = dict(line.split('=', 1) for line in block.splitlines() if line)
+              assert fields.keys() == {'ActiveState', 'Job'}, fields
+              records.append((fields['ActiveState'], fields['Job']))
+          transitions = [record for i, record in enumerate(records) if i == 0 or record != records[i - 1]]
+          print(f'VM ActiveState/Job: {len(records)} samples, {transitions}')
+          assert records[0] == records[-1] == ('active', ""), transitions
+          phases = [state for state, _ in transitions]
+          assert 'deactivating' in phases and 'activating' in phases, transitions
+          assert phases.index('deactivating') < phases.index('activating'), transitions
+          assert all(state not in ('inactive', 'failed') or job for state, job in records), transitions
+          assert recycle_outages() == []
 
       def pending(task):
           claim = query('claim', fleet_operator)['reply']
@@ -843,8 +965,12 @@ in {
           denied(f'runuser -u fleet-hub -- {ctl} try-restart {unit}')
           for generation in (1, 2):
               before = prop(unit, 'InvocationID')
-              dispatch(f'automatic-{generation}')
-              recycled(before, generation)
+              if generation == 1:
+                  sample_recycle(before, generation)
+              else:
+                  dispatch(f'automatic-{generation}')
+                  recycled(before, generation)
+          assert recycle_outages() == []
           for daemon in (hub, recycler, 'fleet-llm-proxy.service'):
               assert prop(daemon, 'NRestarts') == '0', daemon
 
@@ -905,6 +1031,38 @@ in {
           wait(host.wait_until_succeeds, f"{journal} | grep -E 'generation={generation} .*result=recycled$'", timeout=30)
           wait(host.wait_for_unit, unit)
 
+      with subtest('notification receiver and home isolation probes are ready'):
+          assert notify in prop(recycler, 'OnFailure').split()
+          assert prop(notify, 'LoadState') == 'loaded'
+          assert prop(notify, 'Type') == 'oneshot'
+          assert prop(notify, 'User') == 'fleet-notify-test'
+          host.succeed('loginctl show-user -p Linger --value fleet-notify-test | grep -Fx yes')
+          wait(host.wait_until_succeeds, 'test -S /run/user/1002/bus', timeout=60)
+          host.succeed(f'{ctl} start {receiver}')
+          wait(host.wait_until_succeeds, f"{receiver_owner} | grep -Fx 'b true'", timeout=60)
+          assert notifications() == []
+          # Both files are readable outside the unit, including the other user's
+          # deliberately public marker, so normal UNIX permissions cannot pass this probe.
+          host.succeed('install -o fleet-notify-test -m 0600 /dev/null /home/fleet-notify-test/sandbox-marker')
+          host.succeed('install -o outsider -m 0644 /dev/null /home/outsider/sandbox-marker')
+          host.succeed(f'{notify_user} ${pkgs.coreutils}/bin/cat /home/fleet-notify-test/sandbox-marker /home/outsider/sandbox-marker')
+          dropin = f'/run/systemd/system/{notify}.d'
+          probe = '[Service]\nExecStartPost=${pkgs.writeShellScript "fleet-test-notify-sandbox" ''
+        set -eu
+        test "$(${pkgs.coreutils}/bin/id -u)" = 1002
+        if ${pkgs.coreutils}/bin/cat /home/fleet-notify-test/sandbox-marker >/dev/null 2>&1; then
+          echo "notify service can read its user's home" >&2
+          exit 1
+        fi
+        if ${pkgs.coreutils}/bin/cat /home/outsider/sandbox-marker >/dev/null 2>&1; then
+          echo "notify service can read another user's home" >&2
+          exit 1
+        fi
+        echo "fleet-notify sandbox probe passed"
+      ''}\n'
+          host.succeed(f"mkdir -p {dropin}; printf '%s' {shlex.quote(probe)} > {dropin}/test-probe.conf")
+          host.succeed(f'{ctl} daemon-reload')
+
       with subtest('missing restart socket retains claim and manual service restart recovers'):
           before = state(unit)
           host.succeed(f'{ctl} stop {trigger_socket}')
@@ -915,6 +1073,17 @@ in {
           assert prop(recycler, 'ExecMainStatus') == '70'
           assert pending('missing-socket') == generation
           assert state(unit) == before
+          wait(host.wait_until_succeeds,
+               f"{notify_journal} | grep -Fx 'fleet-notify sandbox probe passed'", timeout=60)
+          wait(host.wait_until_succeeds,
+               f'test "$({ctl} show -p Job --value {notify})" = ""', timeout=30)
+          assert prop(notify, 'Result') == 'success'
+          delivered = notifications()
+          assert len(delivered) == 1, delivered
+          message = delivered[0]
+          assert message['summary'] == 'Fleet recycler failed', message
+          assert message['urgency'] == ['y', 2], message
+          assert 'fleet-linux' in message['body'] and 'journalctl -u fleet-recycler' in message['body'], message
           before_invocation = prop(unit, 'InvocationID')
           host.succeed(f'{ctl} start {trigger_socket} && {ctl} restart {recycler}')
           recycled(before_invocation, generation)
@@ -978,8 +1147,15 @@ in {
                   release_stop()
               recycled(before, generation)
               assert prop(recycler, 'NRestarts') == '1'
+              if task == 'killed-recycler':
+                  after_kill = notifications()
+                  print(f'Notify calls before/after recycler automatic restart: {len(delivered)}/{len(after_kill)}')
+                  assert after_kill == delivered, after_kill
 
       with subtest('settled VM failure preserves claim and does not restart recycler'):
+          assert notifications() == delivered
+          host.succeed(f'{ctl} stop {receiver}')
+          assert host.succeed(receiver_owner).strip() == 'b false'
           # Keep production Restart=always/RestartSec=5s. Cap starts for this
           # case so a second start hits the limit and settles as failed instead
           # of waiting out the 660-second unsettled-unit deadline per attempt.
@@ -999,10 +1175,22 @@ in {
           assert prop(recycler, 'ExecMainStatus') == '70'
           assert prop(recycler, 'InvocationID') == before
           assert prop(recycler, 'NRestarts') == restarts
+          wait(host.wait_until_succeeds, f'{ctl} is-failed --quiet {notify}', timeout=60)
+          notify_exit = prop(notify, 'ExecMainStatus')
+          assert notify_exit.isdecimal() and int(notify_exit) > 0, notify_exit
+          assert notifications() == delivered
+          assert prop(recycler, 'ActiveState') == 'failed'
           assert prop(unit, 'ActiveState') == 'failed'
           assert pending('broken-vm') == generation
-          assert query('dispatch after-failure') == {'error': 'WORKER_UNREACHABLE', 'retryable': True}
-          assert pending('broken-vm') == generation
+          claim = query('claim', fleet_operator)
+          assert recycle_outages() == []
+          for task in ('after-failure', 'after-failure-again'):
+              response = query(f'dispatch {task}')
+              assert response == {'error': 'WORKER_UNREACHABLE', 'retryable': False}, response
+              assert query('claim', fleet_operator) == claim
+              assert pending('broken-vm') == generation
+          outages = recycle_outages()
+          assert outages == ['hub: event=recycle_outage worker=fleet-linux recycler=failed vm=failed'], outages
     '';
   };
   wipe = pkgs.testers.runNixOSTest {

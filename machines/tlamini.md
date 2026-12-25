@@ -491,6 +491,11 @@ until this prints `fleet-linux is free`:
 sudo -u fleet-operator fleet claim fleet-linux
 ```
 
+If the recycler gives up, a `Fleet recycler failed` notification appears for
+`terrencelam`, and `journalctl -u fleet-recycler` shows why. After you fix the
+cause, `sudo systemctl restart fleet-recycler` starts it again; if it hit the
+start limit, run `sudo systemctl reset-failed fleet-recycler` first.
+
 When it is `false`, do it by hand after the task has ended. Note the
 `generation` from the command above, restart the microVM (`<name>` is
 `sandboxvmFleet.name` in `nix-secrets`), and confirm that generation:

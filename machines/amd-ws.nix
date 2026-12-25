@@ -346,6 +346,7 @@ in {
     enable = enableFleetAutoRecycle;
     workerId = "fleet-linux";
     vmName = inputs.nix-secrets.sandboxvmFleet.name;
+    notifyUser = "terrencelam";
   };
 
   # Keep the systemd user manager (and the Rex user server) running across logouts/SSH disconnects

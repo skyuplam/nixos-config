@@ -5,6 +5,7 @@
 # no SSH keys, model credentials or writable state, and no root of its own.
 # Connecting to a private socket triggers one fixed root command, a
 # `systemctl try-restart` of that one unit. `polkit` grants it nothing.
+# With `notifyUser`, that user gets a desktop notification when it gives up.
 #
 # Opt-in: nothing is created or changed unless `services.fleetRecycler.enable`.
 {
@@ -41,6 +42,22 @@
     export FLEET_HUB_UID="$uid"
     exec ${cfg.package}/bin/fleet-recycler
   '';
+
+  # Runs as `notifyUser`, whose UID need not be set in the configuration. Fixed
+  # text only: nothing from the journal. Fails if no one serves the bus.
+  notifyLauncher = pkgs.writeShellScript "fleet-recycler-notify" ''
+    set -eu
+    uid="$(${pkgs.coreutils}/bin/id -u)"
+    case "$uid" in
+      "" | *[!0-9]*)
+        echo "fleet-recycler-notify: cannot resolve own UID" >&2
+        exit 1
+        ;;
+    esac
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+    exec ${pkgs.libnotify}/bin/notify-send --urgency=critical 'Fleet recycler failed' \
+      ${lib.escapeShellArg "Worker ${toString cfg.workerId} is no longer recycled. Run: journalctl -u fleet-recycler"}
+  '';
 in {
   imports = [./fleet-hub.nix];
 
@@ -66,6 +83,12 @@ in {
       default = null;
       description = "Name of that worker's microVM. The unit is `microvm@<vmName>.service`. Required.";
     };
+
+    notifyUser = mkOption {
+      type = types.nullOr (types.strMatching "[A-Za-z_][A-Za-z0-9_-]{0,30}");
+      default = null;
+      description = "Desktop user to notify when the recycler gives up. Null sends nothing.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -81,6 +104,10 @@ in {
       {
         assertion = cfg.vmName != null;
         message = "services.fleetRecycler: vmName must be set.";
+      }
+      {
+        assertion = cfg.notifyUser == null || config.users.users ? ${cfg.notifyUser};
+        message = "services.fleetRecycler: notifyUser must be declared in users.users.";
       }
     ];
 
@@ -178,6 +205,7 @@ in {
       # Order only. It must survive hub restarts and never start or stop the hub.
       after = ["fleet-hub.service" "fleet-vm-restart.socket"];
       wants = ["fleet-vm-restart.socket"];
+      onFailure = lib.mkIf (cfg.notifyUser != null) ["fleet-recycler-notify.service"];
 
       # A broken setup ends as failed instead of looping. After fixing it, run
       # `systemctl reset-failed fleet-recycler`, then restart it.
@@ -215,12 +243,48 @@ in {
           ];
           Restart = "on-failure";
           RestartSec = "5s";
+          # Automatic restarts skip `failed`, so they do not fire OnFailure=.
+          # Exit 70 and the start limit still end in `failed`, which does
+          # (systemd 262: service_enter_dead and service_test_startable).
+          RestartMode = "direct";
           # 70: it gave up. Fix the cause, then `systemctl restart fleet-recycler`.
           RestartPreventExitStatus = 70;
           MemoryMax = "512M";
           # Bun starts threads per CPU.
           TasksMax = 256;
           LimitNOFILE = 512;
+        };
+    };
+
+    # A failure here touches neither the recycler nor the hub. The sandbox does
+    # not confine what the user's session bus lets this user do.
+    systemd.services.fleet-recycler-notify = lib.mkIf (cfg.notifyUser != null) {
+      description = "Notify that the Fleet worker VM recycler failed";
+      serviceConfig =
+        hubCfg.hardening
+        // {
+          Type = "oneshot";
+          ExecStart = notifyLauncher;
+          User = cfg.notifyUser;
+          # On, it would delete this desktop user's shared memory, semaphores
+          # and message queues when the unit stops.
+          RemoveIPC = false;
+          # `true` would also hide /run/user and with it the bus.
+          ProtectHome = "read-only";
+          InaccessiblePaths = [
+            "/home"
+            "/root"
+            "-/run/systemd/resolve"
+            "-/run/nscd"
+            "-/nix/var/nix/daemon-socket"
+          ];
+          PrivateNetwork = true;
+          RestrictAddressFamilies = ["AF_UNIX"];
+          MemoryDenyWriteExecute = true;
+          MemoryMax = "64M";
+          TasksMax = 16;
+          TimeoutStartSec = 30;
+          UMask = "0077";
         };
     };
   };
