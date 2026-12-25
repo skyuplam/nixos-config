@@ -210,7 +210,7 @@ let
       }))) {};
     };
   };
-  ws = eval [ linuxOptions linux ];
+  ws = eval [ linuxOptions linux { users.users.terrencelam.uid = 1000; } ];
   rawWs = import ./machines/amd-ws.nix { config = ws; inherit pkgs lib inputs; };
   drvOf = value: let drvs = builtins.attrNames (builtins.getContext (toString value));
     in assert builtins.length drvs == 1; builtins.head drvs;
@@ -293,6 +293,8 @@ in {
     packages = map lib.getName mac.environment.systemPackages;
     policy = ws.services.fleetHub.allowedModelsJson.text;
     workers = ws.services.fleetHub.workersJson.text;
+    routePolicy = let policy = ws.services.fleetHub.routePolicyJson; in
+      if policy == null then null else { path = toString policy; inherit (policy) text; };
   };
   artifacts = let
     ssh = dropins."ssh/sshd_config.d/900-fleet-worker.conf";
@@ -418,6 +420,7 @@ for worker in 0 1; do for remote in 0 1; do for copilot in 0 1; do
   force_toggle "$state/machines/amd-ws.nix" enableFleetCopilot "$copilot"
   force_toggle "$state/machines/amd-ws.nix" enableFleetAutoRecycle 0
   force_toggle "$state/machines/amd-ws.nix" enableFleetWorkspaceTools 0
+  force_toggle "$state/machines/amd-ws.nix" enableFleetAutoRoute 0
 done; done; done
 cp -R -- "$T/f000" "$T/recycle-on"
 force_toggle "$T/recycle-on/machines/amd-ws.nix" enableFleetAutoRecycle 1
@@ -1308,7 +1311,7 @@ config_state() {
     (.hubEnv | keys) == ["FLEET_HUB_ALLOWED_UIDS","FLEET_HUB_DB","FLEET_HUB_LLM_PROXY_SOCKET",
       "FLEET_HUB_RECEIPTS_DIR","FLEET_HUB_SOCKET","FLEET_HUB_WORKERS"] and
     .hubEnv.FLEET_HUB_ALLOWED_UIDS == "1000" and
-    .users == ["fleet-hub","fleet-llm-proxy","fleet-operator"] and .groups == ["fleet-hub","fleet-hub-llm","fleet-llm-proxy"] and
+    .users == ["fleet-hub","fleet-llm-proxy","fleet-operator","terrencelam"] and .groups == ["fleet-hub","fleet-hub-llm","fleet-llm-proxy"] and
     .polkit == {enable:false,extraConfig:""} and .sockets == [] and
     .enabled == ($w == 1) and .knownUsers == enabled($w; "fleet-worker") and
     .packages == enabled($w; "fleet-worker-reset") and
@@ -1464,6 +1467,68 @@ workspace_gates() {
   ' >/dev/null || fail 'expected two independent, distinct and stable workspace prerequisite assertions'
   pass 'workspace prerequisite assertions: independently absent recycler and catalog, then both'
 }
+auto_route_outputs() {
+  local state=$T/route-on workspace_on_route_off=$T/route-off-workspace-on config
+  workspace_state "$workspace_on_route_off" 1 1
+  workspace_state "$state" 1 1
+  force_toggle "$state/machines/amd-ws.nix" enableFleetAutoRoute 1
+  evaluate "$state" "$current_pi" good config | jq -e '
+    .errors == [] and
+    (.routePolicy.path | startswith("/nix/store/")) and
+    .hubEnv.FLEET_HUB_ROUTE_POLICY == .routePolicy.path and
+    (.routePolicy.text | fromjson) == {
+      maxTasksPer24h: 500,
+      grants: [{uid: 1000, projectScope: "proj:auto-route", taskClasses: ["text", "scratch-workspace"],
+        model: "anthropic-vertex/claude-sonnet-5-5"}]
+    } and
+    (.workers | fromjson | map([.workerId, has("platform"), .platform])) ==
+      [["fleet-linux", true, "linux"], ["tlamini", false, null]]
+  ' >/dev/null || fail 'auto-routing policy environment, JSON limit/grants, or worker platform differs from contract'
+  for config in "$T/f010" "$workspace_on_route_off"; do
+    evaluate "$config" "$current_pi" good config | jq -e '
+      .errors == [] and
+      .routePolicy == null and (.hubEnv | has("FLEET_HUB_ROUTE_POLICY") | not) and
+      (.workers | fromjson | all(.[]; has("platform") | not))
+    ' >/dev/null || fail "auto-route artifacts leaked into a routing-off configuration: ${config##*/}"
+  done
+  pass 'auto-routing: exact policy and hub environment, platform only on fleet-linux, no effects when off'
+}
+auto_route_gates() {
+  local root=$T/route-gates case_name state source errors expected
+  mkdir -p -- "$root"
+  for case_name in enabled no-recycle no-workspace old-route no-route; do
+    state=$root/state-$case_name
+    source=$root/source-$case_name
+    mkdir -p -- "$source"/{fleet/{hub,recycler},agent/lib/fleet-protocol}
+    printf '%s\n' FLEET_RECYCLER_RESTART_SOCKET > "$source/fleet/recycler/main.ts"
+    touch -- "$source/agent/lib/fleet-protocol/tool-catalog.ts"
+    # Exercise both an older route.ts and a source that predates the file entirely.
+    case $case_name in
+      old-route) printf '%s\n' 'export const routeSupport = true;' > "$source/fleet/hub/route.ts" ;;
+      no-route) ;;
+      *) printf '%s\n' 'export const maxTasksPer24h = 500;' > "$source/fleet/hub/route.ts" ;;
+    esac
+    workspace_state "$state" 0 1
+    force_toggle "$state/machines/amd-ws.nix" enableFleetAutoRoute 1
+    expected=''
+    case $case_name in
+      no-recycle)
+        force_toggle "$state/machines/amd-ws.nix" enableFleetAutoRecycle 0
+        expected=enableFleetAutoRecycle ;;
+      no-workspace)
+        force_toggle "$state/machines/amd-ws.nix" enableFleetWorkspaceTools 0
+        expected=enableFleetWorkspaceTools ;;
+      old-route|no-route) expected=pi-config ;;
+    esac
+    errors=$(evaluate "$state" "$source" good config | jq -ce '
+      .errors | map(select(startswith("amd-ws: enableFleetAutoRoute needs ")))
+    ') || fail "cannot evaluate auto-route prerequisites: $case_name"
+    jq -e --arg expected "$expected" '
+      if $expected == "" then . == [] else length == 1 and (.[0] | contains($expected)) end
+    ' <<< "$errors" >/dev/null || fail "auto-route prerequisite not independently enforced: $case_name"
+  done
+  pass 'auto-routing prerequisites: independently missing recycler, workspace, the route file, or daily-limit support'
+}
 workspace_parser() {
   local state=$T/workspace-parser
   workspace_state "$state" 1 1
@@ -1604,6 +1669,8 @@ if [[ -n $current_pi && -f $current_pi/agent/lib/fleet-protocol/tool-catalog.ts 
 else
   missing 'current pi-config workspace catalog (set FLEET_PI_CONFIG)'
 fi
+if [[ -n $current_pi ]]; then check 'amd-ws auto-route outputs' auto_route_outputs; fi
+check 'amd-ws auto-route prerequisites' auto_route_gates
 if [[ -n $bun_bin && -n $current_pi ]]; then check 'runtime parsers' parse_runtime; fi
 artifacts
 check 'worker SSH keys' worker_keys

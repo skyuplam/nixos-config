@@ -517,7 +517,7 @@ It needs `enableFleetAutoRecycle` and a `pi-config` input that has
 `agent/lib/fleet-protocol/tool-catalog.ts`. To roll it back, drain the hub, set
 it to `false`, and rebuild `amd-ws`.
 
-#### Automatic routing
+### Automatic routing
 
 `enableFleetAutoRoute` in `machines/amd-ws.nix` lets Pi send a task to
 `fleet-linux` by platform, with no approval step. The hub accepts such a task
@@ -525,25 +525,51 @@ only from UID 1000 (`terrencelam`), for the project `proj:auto-route`, in the
 classes `text` and `scratch-workspace`, and runs it on
 `anthropic-vertex/claude-sonnet-5-5`. `tlamini` takes no routed task.
 
-Run Pi on `tlamws` (`amd-ws`) as `terrencelam`, with these variables set
-(`fish`):
+The hub accepts at most 500 routed tasks per user in any 24 hours, and keeps the
+count across a restart. A task counts even if it fails later. Over the limit,
+`fleet_route` reports `BUDGET_EXCEEDED`. `fleet dispatch` and workflows are not
+counted or limited. To change the limit, edit `maxTasksPer24h` in
+`machines/amd-ws.nix` and rebuild `amd-ws`.
+
+It needs `enableFleetAutoRecycle`, `enableFleetWorkspaceTools`, and a
+`pi-config` input whose `fleet/hub/route.ts` has `maxTasksPer24h`
+([Update pi-config](#update-pi-config)).
+
+To enable it on the hub:
+
+1. Drain the hub.
+2. Set `enableFleetAutoRoute = true` in `machines/amd-ws.nix`, and rebuild
+   `amd-ws`.
+
+Then run Pi on `tlamws` (`amd-ws`) as `terrencelam`, with these variables set
+(`fish`). `FLEET_ROUTE_FOLDERS` lists the absolute folders whose Pi sessions may
+route, separated by `:`. Replace both placeholders with your checkouts of
+`pi-config` and `nixos-config`:
 
 ```fish
 set -gx FLEET_HUB_ENABLED 1
 set -gx FLEET_AUTO_ROUTE 1
 set -gx FLEET_HUB_SOCKET /run/fleet-hub/control.sock
+set -gx FLEET_ROUTE_FOLDERS '<pi-config folder>:<nixos-config folder>'
 pi
 ```
 
-Pi then has `fleet_route` instead of `fleet_dispatch` and `fleet_dag_dispatch`,
-and `/fleet <task>` uses it. The worker sees only the prompt that Pi writes, not
-your files.
+Pi resolves the folder list when it starts and on `/reload`. After you change the
+list, restart Pi. After you create a listed folder or retarget a listed link,
+`/reload` is enough.
 
-It needs `enableFleetAutoRecycle`, `enableFleetWorkspaceTools`, and a
-`pi-config` input that has `fleet/hub/route.ts`
-([Update pi-config](#update-pi-config)). To roll it back for one shell, run
-`set -e FLEET_AUTO_ROUTE` and restart Pi. To roll it back on the hub, drain the
-hub, set `enableFleetAutoRoute = false`, and rebuild `amd-ws`.
+Pi then has `fleet_route` instead of `fleet_dispatch` and `fleet_dag_dispatch`,
+and `/fleet <task>` uses it. `fleet_route` refuses a session outside the listed
+folders. The worker sees only the prompt that Pi writes, not your files.
+
+To roll it back for one shell, run `set -e FLEET_AUTO_ROUTE` and restart Pi. To
+roll it back on the hub, drain the hub, set `enableFleetAutoRoute = false`, and
+rebuild `amd-ws`.
+
+Roll back the hub and the route policy together. A hub without the daily limit
+rejects a policy that has `maxTasksPer24h`, and stops at startup. To go back to
+such a `pi-config`, drain the hub. Then set `enableFleetAutoRoute = false`,
+restore the older `pi-config` input, and rebuild `amd-ws`.
 
 ### Copilot upstream (opt-in)
 

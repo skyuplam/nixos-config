@@ -49,12 +49,18 @@
 
   # Automatic routing: a Pi session of `terrencelam` with `FLEET_AUTO_ROUTE=1`
   # sends a task to a worker chosen by platform, with no approval step. Only
-  # `fleet-linux` takes such tasks. Needs `enableFleetAutoRecycle`,
-  # `enableFleetWorkspaceTools` and a pi-config input with fleet/hub/route.ts:
-  # machines/tlamini.md, section 7.
+  # `fleet-linux` takes such tasks, at most 500 per user in any 24 hours. Needs
+  # `enableFleetAutoRecycle`, `enableFleetWorkspaceTools` and a pi-config input
+  # whose fleet/hub/route.ts has `maxTasksPer24h`: machines/tlamini.md,
+  # section 7.
   # Enable: drain, set `true`, rebuild.
   # Roll back: drain, set `false`, rebuild.
   enableFleetAutoRoute = true;
+
+  # Exact numeric UID of `terrencelam` (check with `id -u terrencelam`), and the
+  # Vertex model that routed tasks run on.
+  fleetClientUid = 1000;
+  fleetSonnetModel = "claude-sonnet-5-5";
 
   # The operator's `fleet` command (machines/tlamini.md, section 7). Older
   # pi-config revisions have no `fleet-cli` package.
@@ -78,8 +84,8 @@
       [
         {
           provider = "anthropic-vertex";
-          modelId = "claude-sonnet-5-5";
-          vertexModelId = "claude-sonnet-5-5";
+          modelId = fleetSonnetModel;
+          vertexModelId = fleetSonnetModel;
           maxTokens = 8192;
         }
         {
@@ -106,12 +112,13 @@
   });
 
   fleetRoutePolicyJson = pkgs.writeText "fleet-route-policy.json" (builtins.toJSON {
+    maxTasksPer24h = 500;
     grants = [
       {
-        uid = 1000;
+        uid = fleetClientUid;
         projectScope = "proj:auto-route";
         taskClasses = ["text" "scratch-workspace"];
-        model = "anthropic-vertex/claude-sonnet-5-5";
+        model = "anthropic-vertex/${fleetSonnetModel}";
       }
     ];
   });
@@ -320,9 +327,13 @@ in {
         message = "amd-ws: enableFleetAutoRoute needs enableFleetWorkspaceTools.";
       }
       {
-        # An older hub rejects `platform` and stops at startup.
-        assertion = builtins.pathExists "${inputs.pi-config}/fleet/hub/route.ts";
-        message = "amd-ws: enableFleetAutoRoute needs a pi-config input with fleet/hub/route.ts.";
+        # An older hub rejects `platform` or `maxTasksPer24h` and stops at startup.
+        assertion = let
+          route = "${inputs.pi-config}/fleet/hub/route.ts";
+        in
+          builtins.pathExists route
+          && lib.hasInfix "maxTasksPer24h" (builtins.readFile route);
+        message = "amd-ws: enableFleetAutoRoute needs a pi-config input whose fleet/hub/route.ts has the daily limit (maxTasksPer24h).";
       }
     ];
 
@@ -356,8 +367,7 @@ in {
       then fleetRoutePolicyJson
       else null;
 
-    # Exact numeric UID of `terrencelam` (check with `id -u terrencelam`):
-    allowedClientUids = [1000];
+    allowedClientUids = [fleetClientUid];
 
     # Only `fleet-operator` is authorized for `worker_recycled`,
     # `artifact_release`, `canary_dispatch` and `worker_claim_status` over

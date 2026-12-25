@@ -40,11 +40,11 @@
     else lockedPi;
   runtime = pi.packages.${system}.fleet-runtime;
   client = pkgs.writeText "fleet-vm-client.ts" ''
-    import { dispatchFleetTask, routeFleetTask, getWorkerClaimStatus, getPendingRecycle, confirmWorkerRecycled } from
+    import { dispatchFleetTask, routeFleetTask, getFleetTaskStatus, getWorkerClaimStatus, getPendingRecycle, confirmWorkerRecycled } from
       '${runtime}/share/pi-config/agent/extensions/fleet-client/client.ts';
     import { FleetProtocolError } from
       '${runtime}/share/pi-config/agent/lib/fleet-protocol/index.ts';
-    const [op, arg, scope] = process.argv.slice(2);
+    const [op, arg, scope, taskId] = process.argv.slice(2);
     const socket = '/run/fleet-hub/control.sock';
     const workerId = 'fleet-linux';
     const launchModel = 'anthropic-vertex/claude-sonnet-5-5';
@@ -57,9 +57,10 @@
           leaseMs: 30000, tokenBudget: { maxInput: 4096, maxOutput: 512 }, untrustedData: [],
         }); break;
         case 'route': reply = await routeFleetTask(socket, {
-          taskId: 'routed', projectScope: scope, platform: arg, taskClass: 'text',
+          taskId: taskId ?? 'routed', projectScope: scope, platform: arg, taskClass: 'text',
           untrustedData: [{ kind: 'user_prompt', provenance: 'orchestrator_llm', data: 'fixture' }],
         }); break;
+        case 'status': reply = await getFleetTaskStatus(socket, arg); break;
         case 'claim': reply = await getWorkerClaimStatus(socket, workerId); break;
         case 'pending': reply = await getPendingRecycle(socket, workerId); break;
         case 'confirm': reply = await confirmWorkerRecycled(socket, { workerId, generation: Number(arg) }); break;
@@ -468,6 +469,7 @@ in {
           maxOutputTokensPerTask = 512;
         });
         routePolicyJson = pkgs.writeText "test-fleet-route-policy.json" (builtins.toJSON {
+          maxTasksPer24h = 500;
           grants = [
             {
               uid = 1000;
@@ -992,7 +994,13 @@ in {
               if generation == 1:
                   sample_recycle(before, generation)
               else:
-                  dispatch(f'automatic-{generation}')
+                  # Without an SSH server, this proves selection, claim and recycle, not worker execution.
+                  task = f'automatic-{generation}'
+                  response = query(f'route linux proj:auto-route {task}')
+                  result = response['reply']
+                  assert (result['taskId'], result['state'], result['error']['code']) == (task, 'failed', 'WORKER_UNREACHABLE'), result
+                  status = query(f'status {task}')['reply']
+                  assert (status['workerId'], status['projectScope']) == ('fleet-linux', 'proj:auto-route'), status
                   recycled(before, generation)
           assert recycle_outages() == []
           for daemon in (hub, recycler, 'fleet-llm-proxy.service'):
