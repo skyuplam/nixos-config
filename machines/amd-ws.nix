@@ -140,6 +140,9 @@ in {
     ./sandboxvm
   ];
 
+  # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.
+  sandboxvm.vms.${inputs.nix-secrets.sandboxvm.name}.nixos.enableLean = true;
+
   nixpkgs.config = {
     permittedInsecurePackages = [
       "mdatp"

@@ -56,7 +56,7 @@
     settings = {
       inherit name;
       inherit (vm) tap mac guestAddress vcpu memoryMiB inputDir piDir gcloudDir hostKeyShareDir;
-      inherit (vm.nixos) authorizedKey agentUid agentGid vsockCid varDiskMiB workDiskMiB nixStoreMiB;
+      inherit (vm.nixos) authorizedKey agentUid agentGid vsockCid varDiskMiB workDiskMiB nixStoreMiB enableLean;
       inherit (cfg.network) hostAddress prefixLength;
     };
   in {
@@ -290,27 +290,29 @@
       };
 
       environment = {
-        systemPackages = with pkgs; [
-          biome
-          cacert
-          coreutils
-          curl
-          delta # core.pager in the shared git config
-          fd
-          ghostty.terminfo # xterm-ghostty for SSH sessions
-          git
-          gnumake
-          gnutar
-          gzip
-          jq
-          nodejs
-          pi
-          python3 # agents script edits with it
-          ripgrep
-          yarn
-          gh # github cli
-          google-cloud-sdk
-        ];
+        systemPackages = with pkgs;
+          [
+            biome
+            cacert
+            coreutils
+            curl
+            delta # core.pager in the shared git config
+            fd
+            ghostty.terminfo # xterm-ghostty for SSH sessions
+            git
+            gnumake
+            gnutar
+            gzip
+            jq
+            nodejs
+            pi
+            python3 # agents script edits with it
+            ripgrep
+            yarn
+            gh # github cli
+            google-cloud-sdk
+          ]
+          ++ lib.optional settings.enableLean inputs.pi-config.packages.x86_64-linux.lean-toolchain;
 
         variables = {
           PI_TELEMETRY = "0";
@@ -556,6 +558,11 @@ in {
       {
         assertion = lib.all (v: v != null) (lib.attrValues vm.nixos);
         message = "sandboxvm: NixOS VM ${name} needs every sandboxvm.vms.${name}.nixos.* option set.";
+      }
+      {
+        # Never fall back to nixpkgs' Lean: its version can differ from the proofs in pi-config.
+        assertion = !vm.nixos.enableLean || inputs ? pi-config.packages.x86_64-linux.lean-toolchain;
+        message = "sandboxvm: NixOS VM ${name} has enableLean set, but the pi-config input has no lean-toolchain package. Run `nix flake update pi-config`.";
       }
       {
         # virtio-blk serials are limited to 20 bytes; "<id>-work" must fit or

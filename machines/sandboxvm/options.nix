@@ -180,6 +180,16 @@
           type = types.nullOr types.ints.positive;
           default = null;
         };
+        enableLean = mkOption {
+          type = types.bool;
+          default = false;
+          description = ''
+            Install Lean 4 and the tools its proof gate needs, from the
+            `pi-config` flake input so that they match its proofs. Adds about
+            3 GB to the guest's store image. The guest is not a sandbox for
+            Lean code you do not trust: it can write to `inputDir` and `piDir`.
+          '';
+        };
       };
 
       fleetNixos = {

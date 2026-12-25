@@ -173,9 +173,9 @@ test_nix_assertions() (
       sshHostKeySecret = "win-other-key";
       inputDir = "${run}/other-input"; piDir = "${run}/other-pi"; gcloudDir = win.gcloudDir;
     };
-    evaluateWith = linuxOverrides: windows: extraModule: (lib.nixosSystem {
+    evaluateWithInputs = extraInputs: linuxOverrides: windows: extraModule: (lib.nixosSystem {
       system = builtins.currentSystem;
-      specialArgs.inputs = flakeInputs // {
+      specialArgs.inputs = flakeInputs // extraInputs // {
         nix-secrets = { sandboxvm = linux // linuxOverrides; sandboxvmWindows = windows; };
       };
       modules = [
@@ -192,6 +192,7 @@ test_nix_assertions() (
         })
       ];
     }).config;
+    evaluateWith = evaluateWithInputs {};
     evaluate = linuxOverrides: windows: evaluateWith linuxOverrides windows {};
     withSecond = overrides: evaluateWith {} win ({options, ...}: {
       # Supply the fixture UID as soon as the option exists without making
@@ -200,7 +201,7 @@ test_nix_assertions() (
         ((options.sandboxvm.vms.type.getSubOptions ["sandboxvm" "vms" "<name>"]).windows ? piOwnerUid)
         { windows.piOwnerUid = owner; };
     });
-    withSecondLinux = overrides: evaluateWith {} win {
+    secondLinuxModule = overrides: {
       sandboxvm.vms.linux-other = {
         os = "nixos"; tap = "tap-linux2"; mac = "02:00:00:00:00:04";
         guestAddress = "10.42.0.4";
@@ -210,7 +211,17 @@ test_nix_assertions() (
         nixos = { inherit (linux) authorizedKey agentUid agentGid varDiskMiB workDiskMiB nixStoreMiB; vsockCid = 4; };
       } // overrides;
     };
+    withSecondLinux = overrides: evaluateWith {} win (secondLinuxModule overrides);
     failed = cfg: map (v: v.message) (builtins.filter (v: !v.assertion) cfg.assertions);
+    leanFixture = nixpkgs.legacyPackages.x86_64-linux.writeText "lean-toolchain-fixture" "fixture";
+    leanInputs.pi-config.packages.x86_64-linux.lean-toolchain = leanFixture;
+    leanMissingPackage.pi-config.packages.x86_64-linux = {};
+    enableLean = enabled: { sandboxvm.vms.linux-agent.nixos.enableLean = enabled; };
+    leanDefault = evaluateWithInputs leanInputs {} win {};
+    leanOff = evaluateWithInputs leanInputs {} win (enableLean false);
+    leanOn = evaluateWithInputs leanInputs {} win (lib.recursiveUpdate (enableLean true) (secondLinuxModule {}));
+    guestPackages = cfg: name: map (p: p.drvPath) cfg.microvm.vms.${name}.config.config.environment.systemPackages;
+    leanGuest = cfg: { assertions = failed cfg; packages = guestPackages cfg "linux-agent"; };
     good = evaluate {} win;
     winSharedInput = win // { inputDir = linux.inputDir; };
     sharedInput = evaluate {} winSharedInput;
@@ -234,6 +245,16 @@ test_nix_assertions() (
     hasGitleaks = cfg: builtins.any (p: (p.drvPath or null) == pinnedGitleaks) cfg.environment.systemPackages;
   in {
     checksForTest = {
+      lean = {
+        fixture = leanFixture.drvPath;
+        default = leanGuest leanDefault;
+        off = leanGuest leanOff;
+        on = leanGuest leanOn;
+        secondPackages = guestPackages leanOn "linux-other";
+        # Read only host assertions: forcing the guest packages would need the missing input.
+        noInput = failed (evaluateWith {} win (enableLean true));
+        noPackage = failed (evaluateWithInputs leanMissingPackage {} win (enableLean true));
+      };
       hasGitleaks = hasGitleaks good;
       hasShareIsolationCheck = good.sandboxvm ? mkShareIsolationCheck;
       failedAssertions = failed good;
@@ -324,6 +345,26 @@ NIX
   export SANDBOXVM_TEST_REPO=$REPO_ROOT SANDBOXVM_TEST_PATHS=$runtime SANDBOXVM_TEST_UID="$(id -u)"
   nix_test eval --impure --no-update-lock-file --json "path:$fixture#checksForTest" > "$tmp/eval.json" \
     || fail 'NixOS evaluation failed'
+  jq -e '.lean | .fixture as $lean |
+    .default.assertions == [] and .off.assertions == []
+    and .default.packages == .off.packages
+    and (.default.packages | index($lean) == null)
+  ' "$tmp/eval.json" > /dev/null \
+    || fail 'enableLean default and explicit false must keep the same guest packages without the fixture toolchain'
+  jq -e '.lean | .fixture as $lean |
+    .on.assertions == []
+    and ([.on.packages[] | select(. == $lean)] == [$lean])
+    and ([.on.packages[] | select(. != $lean)] == .default.packages)
+  ' "$tmp/eval.json" > /dev/null || fail 'enableLean must add exactly the fixture toolchain to the guest packages'
+  jq -e '.lean | .secondPackages == .default.packages' "$tmp/eval.json" > /dev/null \
+    || fail 'enableLean changed the second NixOS VM without the option'
+  local lean_case
+  for lean_case in noInput noPackage; do
+    jq -e --arg case "$lean_case" '.lean[$case] |
+      length == 1 and (.[0] | contains("linux-agent") and contains("enableLean") and contains("lean-toolchain"))
+    ' "$tmp/eval.json" > /dev/null || fail "enableLean $lean_case must have one assertion naming linux-agent, enableLean and lean-toolchain"
+  done
+  pass 'enableLean (off by default; exact per-VM fixture toolchain; missing input and package refused)'
   jq -e '.failedAssertions == []' "$tmp/eval.json" > /dev/null || fail 'disjoint NixOS configuration has failed assertions'
   jq -e '.sharedGcloudFailedAssertions == []' "$tmp/eval.json" > /dev/null || fail 'Linux and Windows cannot share a disjoint gcloudDir'
   jq -e '.prefixSiblingFailedAssertions == []' "$tmp/eval.json" > /dev/null || fail 'prefix siblings produced NixOS assertion failures'
