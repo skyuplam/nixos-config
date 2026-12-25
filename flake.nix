@@ -130,16 +130,27 @@
       modules = [./machines/tlamini.nix];
     };
 
-    # Real-systemd tests of automatic recycling and the guest disk wipe. They
-    # need KVM; run them on tlamws (machines/test-fleet-recycler.nix).
+    # Real-systemd tests of automatic recycling, the guest disk wipe and the
+    # guest's limits. They need KVM; run them on tlamws
+    # (machines/test-fleet-recycler.nix).
     checks.x86_64-linux = let
       tests = import ./machines/test-fleet-recycler.nix {
         nixpkgsSource = nixpkgs.outPath;
         piConfig = inputs.pi-config;
       };
-    in {
-      fleet-recycler = tests.recycler;
-      fleet-recycler-wipe = tests.wipe;
-    };
+    in
+      {
+        fleet-recycler = tests.recycler;
+        fleet-recycler-wipe = tests.wipe;
+        fleet-guest-limits = tests.limits;
+      }
+      # Needs no KVM. Older pi-config revisions have no tool catalog.
+      // nixpkgs.lib.optionalAttrs (builtins.pathExists "${inputs.pi-config}/agent/lib/fleet-protocol/tool-catalog.ts") {
+        fleet-tool-catalog = import ./machines/test-fleet-tool-catalog.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          piConfig = inputs.pi-config;
+          piAgent = inputs.pi-agent;
+        };
+      };
   };
 }

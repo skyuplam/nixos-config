@@ -39,6 +39,14 @@
   # Roll back: drain, set `false`, rebuild, then recycle by hand.
   enableFleetAutoRecycle = true;
 
+  # Default-off workspace tools for `fleet-linux`: its tasks may then use Pi's
+  # file and shell tools inside the guest. `tlamini` never has them. Needs
+  # `enableFleetAutoRecycle` and a pi-config input with the tool catalog:
+  # machines/tlamini.md, section 7.
+  # Enable: drain, set `true`, rebuild.
+  # Roll back: drain, set `false`, rebuild.
+  enableFleetWorkspaceTools = false;
+
   # The operator's `fleet` command (machines/tlamini.md, section 7). Older
   # pi-config revisions have no `fleet-cli` package.
   fleetCli = inputs.pi-config.packages.${pkgs.stdenv.hostPlatform.system}.fleet-cli or null;
@@ -89,20 +97,22 @@
   });
 
   fleetWorkersJson = pkgs.writeText "fleet-workers.json" (builtins.toJSON ([
-      {
-        workerId = "fleet-linux";
-        agentRole = "worker";
-        ssh = {
-          hostAlias = inputs.nix-secrets.sandboxvmFleet.guestAddress;
-          user = "agent";
-          knownHostsFile = "${fleetKnownHosts}";
-          # Delivered read-only by systemd LoadCredential= from sshKeyFiles below:
-          identityFile = "/run/credentials/fleet-hub.service/fleet_linux_ssh";
-          connectTimeoutSec = 10;
-          # Must match sshd ForceCommand; guest sshd enforces it server-side too:
-          remoteCommand = ["pi-worker-shim" "--stdio"];
-        };
-      }
+      ({
+          workerId = "fleet-linux";
+          agentRole = "worker";
+          ssh = {
+            hostAlias = inputs.nix-secrets.sandboxvmFleet.guestAddress;
+            user = "agent";
+            knownHostsFile = "${fleetKnownHosts}";
+            # Delivered read-only by systemd LoadCredential= from sshKeyFiles below:
+            identityFile = "/run/credentials/fleet-hub.service/fleet_linux_ssh";
+            connectTimeoutSec = 10;
+            # Must match sshd ForceCommand; guest sshd enforces it server-side too:
+            remoteCommand = ["pi-worker-shim" "--stdio"];
+          };
+        }
+        # Absent while off: an older hub rejects unknown keys.
+        // lib.optionalAttrs enableFleetWorkspaceTools {toolProfile = "workspace";})
     ]
     ++ lib.optional enableFleetTlamini {
       workerId = "tlamini";
@@ -260,6 +270,18 @@ in {
       {
         assertion = builtins.hasAttr inputs.nix-secrets.sandboxvmFleet.name config.microvm.vms;
         message = "amd-ws: enableFleetAutoRecycle needs the sandboxvmFleet VM in microvm.vms.";
+      }
+    ]
+    ++ lib.optionals enableFleetWorkspaceTools [
+      {
+        # Tools can change the guest, so every task needs a restarted VM.
+        assertion = enableFleetAutoRecycle;
+        message = "amd-ws: enableFleetWorkspaceTools needs enableFleetAutoRecycle.";
+      }
+      {
+        # An older hub rejects `toolProfile` and stops at startup.
+        assertion = builtins.pathExists "${inputs.pi-config}/agent/lib/fleet-protocol/tool-catalog.ts";
+        message = "amd-ws: enableFleetWorkspaceTools needs a pi-config input with agent/lib/fleet-protocol/tool-catalog.ts.";
       }
     ];
 

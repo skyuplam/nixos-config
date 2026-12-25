@@ -1,10 +1,10 @@
-# From the repository root (KVM, both tests):
-#   FLEET_PI_CONFIG=/path/to/pi-config nix build --impure -f machines/test-fleet-recycler.nix recycler wipe
-# Without KVM, build the driver and run it outside the sandbox (repeat with wipe.driver):
+# From the repository root (KVM):
+#   FLEET_PI_CONFIG=/path/to/pi-config nix build --impure -f machines/test-fleet-recycler.nix recycler wipe limits
+# Without KVM, build the driver and run it outside the sandbox (repeat with wipe.driver and limits.driver):
 #   FLEET_PI_CONFIG=/path/to/pi-config nix build --impure -f machines/test-fleet-recycler.nix recycler.driver -o /tmp/fleet-recycler-driver
 #   (cd "$(mktemp -d)" && XDG_RUNTIME_DIR="$PWD" /tmp/fleet-recycler-driver/bin/nixos-test-driver)
-# Omit FLEET_PI_CONFIG to use the lock. The flake runs both tests as checks on a KVM host:
-#   nix build .#checks.x86_64-linux.fleet-recycler .#checks.x86_64-linux.fleet-recycler-wipe
+# Omit FLEET_PI_CONFIG to use the lock. The flake runs the tests as checks on a KVM host:
+#   nix build .#checks.x86_64-linux.fleet-recycler .#checks.x86_64-linux.fleet-recycler-wipe .#checks.x86_64-linux.fleet-guest-limits
 # The override is an absolute Git checkout path; tracked working-tree edits are included.
 {
   nixpkgsSource ? null,
@@ -138,9 +138,9 @@
     inherit lib pkgs;
     config = {};
   };
-  guest =
+  evaluateGuest = inputs: vm:
     (lib.evalModules {
-      specialArgs.inputs = {};
+      specialArgs = {inherit inputs;};
       modules = [
         ../machines/sandboxvm/fleet-nixos-guest.nix
         {
@@ -149,17 +149,24 @@
             microvm.vms = lib.mkOption {type = lib.types.lazyAttrsOf lib.types.raw;};
             assertions = lib.mkOption {type = lib.types.listOf lib.types.raw;};
           };
-          config.sandboxvm.vms.wipe = {
-            os = "fleet-nixos";
-            id = "wipe";
-          };
+          config.sandboxvm.vms.fixture = {os = "fleet-nixos";} // vm;
         }
       ];
-    }).config.microvm.vms.wipe.config {
-      inherit lib pkgs;
+    }).config.microvm.vms.fixture.config {
+      inherit lib;
+      # The shim does not launch Pi, make or jq; the VM already ships coreutils-full.
+      pkgs =
+        pkgs
+        // {
+          pi = pkgs.emptyDirectory;
+          coreutils = pkgs.coreutils-full;
+          gnumake = pkgs.emptyDirectory;
+          jq = pkgs.emptyDirectory;
+        };
       utils = guestUtils;
       config.microvm.writableStoreOverlay = "/wipe-overlay";
     };
+  guest = evaluateGuest {} {id = "wipe";};
   wipeNode = broken: {
     system.stateVersion = "26.05";
     virtualisation = {
@@ -213,6 +220,181 @@
             };
           };
       };
+  };
+  limitsUid = 1234;
+  limitsDir = "/run/fleet-limits";
+  limitsShim = pkgs.writeScriptBin "pi-worker-shim" ''
+    #!${pkgs.python3}/bin/python3
+    import errno
+    import json
+    import os
+    from pathlib import Path
+    import shutil
+    import signal
+    import sys
+    import time
+
+    control = Path('${limitsDir}')
+    MiB = 1024 * 1024
+
+    def gate(name):
+        deadline = time.monotonic() + 180
+        while not (control / name).exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError(name)
+            time.sleep(1)
+
+    def report(data):
+        print(json.dumps(data), flush=True)
+
+    def reap(children):
+        for pid in children:
+            os.kill(pid, signal.SIGTERM)
+        for pid in children:
+            os.waitpid(pid, 0)
+
+    assert sys.argv[1:] == ['--stdio']
+    action = os.environ['SSH_ORIGINAL_COMMAND']
+    if action == 'probe':
+        report({'cgroup': Path('/proc/self/cgroup').read_text().strip(), 'bun': shutil.which('bun')})
+    elif action == 'daemon':
+        os.execvp('nix', ['nix', 'store', 'info', '--store', 'daemon'])
+    elif action == 'detach':
+        reader, writer = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(reader)
+            os.setsid()
+            with open('/dev/null', 'r+b', buffering=0) as sink:
+                for fd in (0, 1, 2):
+                    os.dup2(sink.fileno(), fd)
+            signal.alarm(240)
+            os.write(writer, b'1')
+            os.close(writer)
+            while True:
+                signal.pause()
+        os.close(writer)
+        assert os.read(reader, 1) == b'1'
+        os.close(reader)
+        report({'detached': pid})
+        gate('detach.release')
+    else:
+        assert action in ('pids', 'memory', 'home')
+        report({'ready': True, 'cgroup': Path('/proc/self/cgroup').read_text().strip()})
+        gate(action + '.go')
+        if action == 'pids':
+            children = []
+            error = None
+            try:
+                for _ in range(1088):
+                    try:
+                        pid = os.fork()
+                    except OSError as failure:
+                        error = failure.errno
+                        break
+                    if pid == 0:
+                        signal.alarm(240)
+                        while True:
+                            signal.pause()
+                    children.append(pid)
+                started = len(children)
+                # Leave most processes alive but free slots for an independent
+                # SSH session after observing the failing fork at saturation.
+                reap(children[-24:])
+                del children[-24:]
+                report({'started': started, 'eagain': error == errno.EAGAIN})
+                gate('pids.release')
+            finally:
+                reap(children)
+        elif action == 'memory':
+            pid = os.fork()
+            if pid == 0:
+                signal.alarm(180)
+                Path('/proc/self/oom_score_adj').write_text('1000\n')
+                # Fault in real pages. Hard ceiling independent of limit under test.
+                allocations = [bytearray(b'x' * (4 * MiB)) for _ in range(250)]
+                os._exit(0)
+            _, status = os.waitpid(pid, 0)
+            report({'sigkill': os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL})
+            gate('memory.release')
+        elif action == 'home':
+            home = Path('/home/agent')
+            space = os.statvfs(home)
+            sample = home / 'limits-test-data'
+            # posix_fallocate actually charges space (unlike truncate). Do
+            # not stream >512 MiB through SSH or burn CPU copying the bytes.
+            with sample.open('xb') as file:
+                os.posix_fallocate(file.fileno(), 0, 511 * MiB)
+                allocated = os.fstat(file.fileno()).st_blocks * 512
+                try:
+                    os.posix_fallocate(file.fileno(), 511 * MiB, 2 * MiB)
+                except OSError as failure:
+                    full = failure.errno == errno.ENOSPC
+                else:
+                    full = False
+                report({'total': space.f_blocks * space.f_frsize, 'allocated': allocated, 'enospc': full})
+                gate('home.release')
+            sample.unlink()
+  '';
+  limitsGuest = evaluateGuest {pi-config = pi;} {
+    id = "limits";
+    sshHostKeyFileName = "limits_host_ed25519_key";
+    sshHostPublicKey = "ssh-ed25519 placeholder";
+    fleetNixos = {
+      agentUid = limitsUid;
+      agentGid = limitsUid;
+      forcedCommandAuthorizedKey = "ssh-ed25519 LIMITS_CLIENT_KEY";
+      fleetRuntimePackage = limitsShim;
+    };
+  };
+  limitsNode = {config, ...}: {
+    # The test harness defaults to panic even on cgroup OOM. Keep global
+    # OOM fatal, but let the kernel kill just the over-limit allocation.
+    boot.kernel.sysctl."vm.panic_on_oom" = lib.mkForce 1;
+    # Omit the microVM transport and volumes; run the guest's actual login
+    # configuration and tmpfs under QEMU, with local ephemeral SSH fixtures.
+    inherit (limitsGuest) users security nix;
+    environment =
+      limitsGuest.environment
+      // {
+        etc = (limitsGuest.environment.etc or {}) // {"ssh/authorized_keys.d/agent".enable = false;};
+      };
+    services = {inherit (limitsGuest.services) openssh logind;};
+    systemd =
+      removeAttrs limitsGuest.systemd ["network" "services"]
+      // {
+        services = {
+          inherit (limitsGuest.systemd.services) nix-daemon sshd;
+          fleet-limits-credentials = {
+            requiredBy = ["sshd.service"];
+            before = ["sshd.service"];
+            path = [pkgs.openssh];
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+            };
+            script = ''
+              install -d -m 0755 ${limitsDir}
+              install -d -m 0700 /var/lib/ssh ${limitsDir}/keys
+              ssh-keygen -q -t ed25519 -N "" -f /var/lib/ssh/limits_host_ed25519_key
+              ssh-keygen -q -t ed25519 -N "" -f ${limitsDir}/keys/client
+              { printf '127.0.0.1 '; cat /var/lib/ssh/limits_host_ed25519_key.pub; } > ${limitsDir}/keys/known_hosts
+              client=$(cut -d ' ' -f2 ${limitsDir}/keys/client.pub)
+              # Replace only the dummy public-key body in the guest's real file.
+              sed "s|LIMITS_CLIENT_KEY|$client|" ${config.environment.etc."ssh/authorized_keys.d/agent".source} > ${limitsDir}/keys/authorized
+              install -D -m 0444 ${limitsDir}/keys/authorized /etc/ssh/authorized_keys.d/agent
+            '';
+          };
+        };
+      };
+    system.stateVersion = "26.05";
+    virtualisation = {
+      memorySize = 1280;
+      fileSystems."/home/agent" = limitsGuest.fileSystems."/home/agent";
+      qemu.forceAccel = false;
+      restrictNetwork = true;
+      vlans = [];
+    };
   };
 in {
   recycler = pkgs.testers.runNixOSTest {
@@ -861,6 +1043,133 @@ in {
           assert 'Switching root' not in console
           assert 'Reached target Multi-User System' not in console
           assert 'Started SSH Daemon' not in console
+    '';
+  };
+  limits = pkgs.testers.runNixOSTest {
+    name = "fleet-guest-limits";
+    globalTimeout = 900;
+    nodes.vm = limitsNode;
+    testScript = ''
+      import json
+
+      uid = ${toString limitsUid}
+      control = '${limitsDir}'
+      slice_name = f'user-{uid}.slice'
+      slice_path = f'/user.slice/{slice_name}'
+      cgroup = f'/sys/fs/cgroup{slice_path}'
+      ssh = (f'timeout 420 ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=30 '
+             f'-o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null '
+             f'-o UserKnownHostsFile={control}/keys/known_hosts -i {control}/keys/client agent@127.0.0.1')
+      errors = []
+
+      def verify(name, body):
+          # Report independent red cases rather than stopping at the first cap.
+          try:
+              with subtest(name):
+                  body()
+          except Exception as error:
+              errors.append(f'{name}: {error}')
+
+      def invocation():
+          vm.succeed('systemctl is-active --quiet sshd.service')
+          value = vm.succeed('systemctl show --value -p InvocationID sshd.service').strip()
+          assert value and value != '0' * 32, 'missing sshd invocation ID'
+          return value
+
+      def probe():
+          info = json.loads(vm.succeed(f'{ssh} probe'))
+          assert info['cgroup'].startswith(f'0::{slice_path}/session-'), info
+          return info
+
+      def start(action):
+          vm.succeed(f'(if {ssh} {action} > {control}/{action}.json 2> {control}/{action}.err; '
+                     f'then rc=0; else rc=$?; fi; echo "$rc" > {control}/{action}.status) '
+                     '</dev/null >/dev/null 2>&1 &')
+          wait_for_lines(action, 1)
+
+      def wait_for_lines(action, count):
+          vm.wait_until_succeeds(f'test "$(wc -l < {control}/{action}.json)" -ge {count} '
+                                 f'|| test -e {control}/{action}.status', timeout=120)
+          lines = vm.succeed(f'cat {control}/{action}.json').splitlines()
+          assert len(lines) >= count, vm.succeed(f'cat {control}/{action}.err')
+          return [json.loads(line) for line in lines]
+
+      def releases(action):
+          vm.succeed(f'touch {control}/{action}.release')
+          vm.wait_until_succeeds(f'test -s {control}/{action}.status', timeout=90)
+          assert vm.succeed(f'cat {control}/{action}.status').strip() == '0', vm.succeed(f'cat {control}/{action}.err')
+          vm.wait_until_succeeds(f'if pgrep -u {uid} >/dev/null; then exit 1; else test $? -eq 1; fi', timeout=90)
+
+      def event_counts(file):
+          return {key: int(value) for key, value in
+                  (line.split() for line in vm.succeed(f'cat {cgroup}/{file}').splitlines())}
+
+      def scenario(action, check_result, events=None):
+          start(action)
+          try:
+              ready = wait_for_lines(action, 1)[0]
+              assert ready['ready'] and ready['cgroup'].startswith(f'0::{slice_path}/session-'), ready
+              before = event_counts(events) if events else {}
+              vm.succeed(f'touch {control}/{action}.go')
+              result = wait_for_lines(action, 2)[1]
+              after = event_counts(events) if events else {}
+              assert probe()['cgroup'] != ready['cgroup'], 'probe reused the scenario SSH session'
+              assert invocation() == sshd, 'sshd restarted during the scenario'
+              vm.succeed(f'test ! -e {control}/{action}.status')
+              check_result(result, before, after)
+          finally:
+              releases(action)
+
+      def check_bun():
+          bun = probe()['bun']
+          assert bun is not None, 'Bun is absent from the forced-command PATH'
+          assert vm.succeed(f'readlink -f -- {bun}').strip() == vm.succeed('readlink -f -- ${pi.packages.${system}.bun}/bin/bun').strip()
+
+      def check_pids(result, before, after):
+          assert result['eagain'] and 990 <= result['started'] < 1024, result
+          assert after['max'] > before['max'], (before, after)
+          assert vm.succeed(f'cat {cgroup}/pids.max').strip() == '1024'
+
+      def check_memory(result, before, after):
+          assert result['sigkill'], result
+          assert after['oom'] > before['oom'] and after['oom_kill'] > before['oom_kill'], (before, after)
+          limit = int(vm.succeed(f'cat {cgroup}/memory.max'))
+          physical = int(vm.succeed("awk '/^MemTotal:/ {print $2}' /proc/meminfo")) * 1024
+          assert abs(limit - physical * 3 // 4) < 1024 * 1024, (limit, physical)
+
+      def check_home(result, before, after):
+          assert result == {'total': 512 * 1024**2, 'allocated': 511 * 1024**2, 'enospc': True}, result
+          assert vm.succeed('findmnt -n -o FSTYPE --mountpoint /home/agent').strip() == 'tmpfs'
+
+      def check_detach():
+          start('detach')
+          try:
+              pid = wait_for_lines('detach', 1)[0]['detached']
+              assert vm.succeed(f'ps -o uid=,sid= -p {pid}').split() == [str(uid), str(pid)]
+          finally:
+              releases('detach')
+
+      def check_daemon():
+          vm.succeed('nix store info --store daemon')
+          status, output = vm.execute(f'{ssh} daemon 2>&1')
+          assert status == 1, (status, output)
+          # Nix may reset the socket before the client can read a diagnostic.
+          # Check the daemon's own reason, not the client's transport error.
+          vm.succeed('journalctl --sync')
+          log = vm.succeed('journalctl -b -u nix-daemon.service --no-pager -o cat')
+          assert "user 'agent' is not allowed to connect to the Nix daemon" in log, log
+          vm.succeed('nix store info --store daemon')
+
+      vm.wait_for_unit('sshd.service', timeout=120)
+      sshd = invocation()
+      probe()
+      verify('guest Bun on forced-command PATH', check_bun)
+      verify('bounded fork flood hits agent slice task limit', lambda: scenario('pids', check_pids, 'pids.events'))
+      verify('bounded allocation is killed by agent slice OOM', lambda: scenario('memory', check_memory, 'memory.events'))
+      verify('home tmpfs fills at 512 MiB', lambda: scenario('home', check_home))
+      verify('SSH exit kills all agent processes including setsid child', check_detach)
+      verify('Nix daemon accepts root and denies the SSH agent', check_daemon)
+      assert not errors, '\n'.join(errors)
     '';
   };
 }

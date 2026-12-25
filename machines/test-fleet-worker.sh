@@ -261,6 +261,12 @@ let
   payload = builtins.elemAt (lib.splitString " " pub) 1;
   length = builtins.stringLength payload;
 in {
+  workspaceKnownHosts = {
+    linux = toString (pkgs.writeText "fleet-known-hosts"
+      ("fleet-guest.fixture " + builtins.readFile ./host.pub + "\n"));
+    darwin = toString (pkgs.writeText "fleet-tlamini-known-hosts"
+      ("tlamini-mock.example " + builtins.readFile ./host.pub + "\n"));
+  };
   config = summary ws // {
     macErrors = failed mac;
     recycleEnabled = ws.services.fleetRecycler.enable;
@@ -1387,6 +1393,88 @@ recycle_enabled() {
   ' >/dev/null || fail 'enabled recycler environment, helper ExecStart, service limits or socket ownership/mode/limits differ from contract'
   pass 'amd-ws recycler: exact worker, VM, root commands and socket permissions'
 }
+# Only new groups require the new toggle. Each group gets its own disposable
+# copy, so a missing toggle is a red assertion without aborting the old suite.
+workspace_state() {
+  local state=$1 remote=$2 recycle=$3
+  cp -R -- "$T/f0${remote}0" "$state"
+  force_toggle "$state/machines/amd-ws.nix" enableFleetWorkspaceTools 1
+  force_toggle "$state/machines/amd-ws.nix" enableFleetAutoRecycle "$recycle"
+}
+workspace_off() {
+  local state=$1 file=$T/workspace-off-$1 known linux darwin config
+  # Read the checked-in default, not a copy forcibly set to false.
+  grep -Eq '^[[:space:]]*enableFleetWorkspaceTools = false;$' "$fixture/machines/amd-ws.nix" \
+    || fail 'enableFleetWorkspaceTools must default to false'
+  known=$(evaluate "$T/f0${state}0" "$locked_pi" good workspaceKnownHosts)
+  linux=$(jq -er .linux <<< "$known")
+  darwin=$(jq -er .darwin <<< "$known")
+  # Frozen pre-toggle bytes (except for the per-run key-derived store paths).
+  printf '%s' '[{"agentRole":"worker","ssh":{"connectTimeoutSec":10,"hostAlias":"fleet-guest.fixture","identityFile":"/run/credentials/fleet-hub.service/fleet_linux_ssh","knownHostsFile":"'"$linux"'","remoteCommand":["pi-worker-shim","--stdio"],"user":"agent"},"workerId":"fleet-linux"}' > "$file.expected"
+  if [[ $state == 1 ]]; then
+    printf '%s' ',{"agentRole":"worker","isolationProfile":"darwin-canary-user","ssh":{"connectTimeoutSec":3,"hostAlias":"tlamini-mock.example","identityFile":"/run/credentials/fleet-hub.service/fleet_tlamini_ssh","knownHostsFile":"'"$darwin"'","remoteCommand":["pi-worker-shim","--stdio"],"user":"fleet-worker"},"workerId":"tlamini"}' >> "$file.expected"
+  fi
+  printf ']' >> "$file.expected"
+  cp -R -- "$T/f0${state}0" "$file.recycle-on"
+  force_toggle "$file.recycle-on/machines/amd-ws.nix" enableFleetAutoRecycle 1
+  for config in "$T/f0${state}0" "$file.recycle-on"; do
+    evaluate "$config" "$locked_pi" good config | jq -erj '
+      if .errors == [] then .workers else error("old-lock host assertions failed") end
+    ' > "$file.actual"
+    cmp -s -- "$file.expected" "$file.actual" || fail 'default workers JSON is not byte-identical to the old-lock artifact'
+  done
+  pass 'workspace default off: exact workers JSON bytes with old lock'
+}
+workspace_on() {
+  local state=$T/workspace-on
+  workspace_state "$state" 1 1
+  evaluate "$state" "$current_pi" good config | jq -e '
+    .errors == [] and
+    (.workers | fromjson | map([.workerId, has("toolProfile"), .toolProfile])) ==
+      [["fleet-linux", true, "workspace"], ["tlamini", false, null]]
+  ' >/dev/null || fail 'expected workspace only on fleet-linux, never on tlamini'
+  pass 'workspace on: fleet-linux only, both prerequisites satisfied'
+}
+workspace_gates() {
+  local enabled=$T/workspace-gates/recycle-on disabled=$T/workspace-gates/recycle-off
+  local no_catalog=$T/workspace-gates/no-catalog missing_recycle missing_catalog missing_both
+  mkdir -p -- "$no_catalog/fleet/recycler"
+  # Deliberately hold the existing recycler compatibility gate open in this input.
+  printf '%s\n' FLEET_RECYCLER_RESTART_SOCKET > "$no_catalog/fleet/recycler/main.ts"
+  workspace_state "$enabled" 0 1
+  workspace_state "$disabled" 0 0
+  missing_recycle=$(evaluate "$disabled" "$current_pi" good config | jq -ce '.errors')
+  missing_catalog=$(evaluate "$enabled" "$no_catalog" good config | jq -ce '.errors')
+  missing_both=$(evaluate "$disabled" "$no_catalog" good config | jq -ce '.errors')
+  jq -en --argjson recycle "$missing_recycle" --argjson catalog "$missing_catalog" --argjson both "$missing_both" '
+    def fixed_message: startswith("amd-ws: enableFleetWorkspaceTools needs") and
+      length > ("amd-ws: enableFleetWorkspaceTools needs" | length);
+    ($recycle | length == 1 and all(.[]; fixed_message)) and
+    ($catalog | length == 1 and all(.[]; fixed_message)) and $recycle != $catalog and
+    ($both | sort) == (($recycle + $catalog) | sort)
+  ' >/dev/null || fail 'expected two independent, distinct and stable workspace prerequisite assertions'
+  pass 'workspace prerequisite assertions: independently absent recycler and catalog, then both'
+}
+workspace_parser() {
+  local state=$T/workspace-parser
+  workspace_state "$state" 1 1
+  evaluate "$state" "$current_pi" good config | jq -erj '.workers' > "$T/workspace-workers.json"
+  cat > "$T/workspace-parser.ts" <<'TS'
+import { deepStrictEqual } from 'node:assert';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const [, , source, workersFile] = process.argv;
+const { parseWorkerConfigs } = await import(pathToFileURL(join(source, 'fleet/hub/main.ts')).href);
+const workers = parseWorkerConfigs(JSON.parse(readFileSync(workersFile, 'utf8')));
+deepStrictEqual(workers.map(({ workerId, isolationProfile, toolProfile }) => [workerId, isolationProfile, toolProfile]), [
+  ['fleet-linux', 'shareless-vm', 'workspace'], ['tlamini', 'darwin-canary-user', 'none'],
+]);
+TS
+  timeout 30 "$bun_bin" "$T/workspace-parser.ts" "$current_pi" "$T/workspace-workers.json" \
+    || fail 'real pi-config rejected or did not preserve the generated workspace profile'
+  pass 'real pi-config worker parser accepts workspace-enabled generated JSON'
+}
 parse_runtime() {
   cat > "$T/parse.ts" <<'TS'
 import { strict as assert } from 'node:assert';
@@ -1496,6 +1584,15 @@ if [[ -n $current_pi && -f $current_pi/fleet/recycler/main.ts ]] &&
   check 'amd-ws recycler enabled' recycle_enabled
 else
   missing 'recycler enable-success case (set FLEET_PI_CONFIG to a socket-capable checkout)'
+fi
+check 'workspace default off (Linux only)' workspace_off 0
+check 'workspace default off (with tlamini)' workspace_off 1
+if [[ -n $current_pi && -f $current_pi/agent/lib/fleet-protocol/tool-catalog.ts ]]; then
+  check 'workspace on, never on tlamini' workspace_on
+  check 'workspace prerequisite assertions' workspace_gates
+  if [[ -n $bun_bin ]]; then check 'workspace real worker parser' workspace_parser; fi
+else
+  missing 'current pi-config workspace catalog (set FLEET_PI_CONFIG)'
 fi
 if [[ -n $bun_bin && -n $current_pi ]]; then check 'runtime parsers' parse_runtime; fi
 artifacts

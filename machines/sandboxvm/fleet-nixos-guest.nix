@@ -176,6 +176,17 @@
         groups.agent.gid = settings.agentGid;
       };
 
+      # One cap for everything the agent runs, in any session, so a runaway
+      # tool cannot take the guest down. A drop-in of its own because systemd's
+      # user-.slice.d/10-defaults.conf would override a plain unit's values.
+      systemd.slices."user-${toString settings.agentUid}" = {
+        overrideStrategy = "asDropin";
+        sliceConfig = {
+          TasksMax = 1024;
+          MemoryMax = "75%";
+        };
+      };
+
       security.sudo.enable = false;
 
       services.openssh = {
@@ -242,6 +253,8 @@
         # immutable /nix/store closure.
         systemPackages = [
           settings.fleetRuntime
+          # The Bun the Fleet runtime already brings into the guest.
+          inputs.pi-config.packages.x86_64-linux.bun
           pkgs.cacert
           pkgs.coreutils
           pkgs.fd
@@ -263,15 +276,15 @@
 
       fileSystems =
         lib.listToAttrs (map (volume:
-          lib.nameValuePair volume.mountPoint {
-            # Mount by the same serial-based path the reset formats, rather
-            # than MicroVM's positional /dev/vdX, so the two cannot diverge.
-            device = lib.mkForce (volumeDevice volume);
-            # Freshly formatted before mounting; do not race the reset
-            # service with filesystem checks in the initrd.
-            noCheck = true;
-          })
-        disposableVolumes)
+            lib.nameValuePair volume.mountPoint {
+              # Mount by the same serial-based path the reset formats, rather
+              # than MicroVM's positional /dev/vdX, so the two cannot diverge.
+              device = lib.mkForce (volumeDevice volume);
+              # Freshly formatted before mounting; do not race the reset
+              # service with filesystem checks in the initrd.
+              noCheck = true;
+            })
+          disposableVolumes)
         // {
           # virtiofsd already enforces read-only on the host side; also
           # mount it read-only and inert in the guest (defense in depth).
@@ -282,7 +295,8 @@
             "noexec"
           ];
 
-          # Ephemeral home: nothing from the host and nothing persistent.
+          # Ephemeral home: nothing from the host and nothing persistent. The
+          # size bounds how much of the guest's RAM its files can hold.
           "/home/agent" = {
             device = "tmpfs";
             fsType = "tmpfs";
@@ -290,6 +304,7 @@
               "mode=0700"
               "uid=${toString settings.agentUid}"
               "gid=${toString settings.agentGid}"
+              "size=512M"
               "nosuid"
               "nodev"
             ];
@@ -338,6 +353,8 @@
       };
 
       nix.settings = {
+        # The daemon's builds run outside the agent's cap.
+        allowed-users = ["root"];
         experimental-features = [
           "nix-command"
           "flakes"
