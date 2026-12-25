@@ -39,13 +39,13 @@
   # Roll back: drain, set `false`, rebuild, then recycle by hand.
   enableFleetAutoRecycle = true;
 
-  # Default-off workspace tools for `fleet-linux`: its tasks may then use Pi's
+  # Workspace tools for `fleet-linux`: its tasks may then use Pi's
   # file and shell tools inside the guest. `tlamini` never has them. Needs
   # `enableFleetAutoRecycle` and a pi-config input with the tool catalog:
   # machines/tlamini.md, section 7.
   # Enable: drain, set `true`, rebuild.
   # Roll back: drain, set `false`, rebuild.
-  enableFleetWorkspaceTools = false;
+  enableFleetWorkspaceTools = true;
 
   # The operator's `fleet` command (machines/tlamini.md, section 7). Older
   # pi-config revisions have no `fleet-cli` package.

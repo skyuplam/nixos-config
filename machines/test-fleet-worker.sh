@@ -417,6 +417,7 @@ for worker in 0 1; do for remote in 0 1; do for copilot in 0 1; do
   force_toggle "$state/machines/amd-ws.nix" enableFleetTlamini "$remote"
   force_toggle "$state/machines/amd-ws.nix" enableFleetCopilot "$copilot"
   force_toggle "$state/machines/amd-ws.nix" enableFleetAutoRecycle 0
+  force_toggle "$state/machines/amd-ws.nix" enableFleetWorkspaceTools 0
 done; done; done
 cp -R -- "$T/f000" "$T/recycle-on"
 force_toggle "$T/recycle-on/machines/amd-ws.nix" enableFleetAutoRecycle 1
@@ -1393,8 +1394,7 @@ recycle_enabled() {
   ' >/dev/null || fail 'enabled recycler environment, helper ExecStart, service limits or socket ownership/mode/limits differ from contract'
   pass 'amd-ws recycler: exact worker, VM, root commands and socket permissions'
 }
-# Only new groups require the new toggle. Each group gets its own disposable
-# copy, so a missing toggle is a red assertion without aborting the old suite.
+# Build explicit workspace-on variants without modifying the checked-in fixture.
 workspace_state() {
   local state=$1 remote=$2 recycle=$3
   cp -R -- "$T/f0${remote}0" "$state"
@@ -1403,9 +1403,6 @@ workspace_state() {
 }
 workspace_off() {
   local state=$1 file=$T/workspace-off-$1 known linux darwin config
-  # Read the checked-in default, not a copy forcibly set to false.
-  grep -Eq '^[[:space:]]*enableFleetWorkspaceTools = false;$' "$fixture/machines/amd-ws.nix" \
-    || fail 'enableFleetWorkspaceTools must default to false'
   known=$(evaluate "$T/f0${state}0" "$locked_pi" good workspaceKnownHosts)
   linux=$(jq -er .linux <<< "$known")
   darwin=$(jq -er .darwin <<< "$known")
@@ -1421,9 +1418,21 @@ workspace_off() {
     evaluate "$config" "$locked_pi" good config | jq -erj '
       if .errors == [] then .workers else error("old-lock host assertions failed") end
     ' > "$file.actual"
-    cmp -s -- "$file.expected" "$file.actual" || fail 'default workers JSON is not byte-identical to the old-lock artifact'
+    cmp -s -- "$file.expected" "$file.actual" || fail 'workspace-off workers JSON is not byte-identical to the old-lock artifact'
   done
-  pass 'workspace default off: exact workers JSON bytes with old lock'
+  pass 'workspace off: exact workers JSON bytes with old lock'
+}
+workspace_checked_in() {
+  local config
+  config=$(evaluate "$fixture" "$current_pi" good config) || fail 'cannot evaluate checked-in Fleet toggles'
+  jq -e '.errors == [] and .macErrors == []' <<< "$config" >/dev/null \
+    || fail 'checked-in Fleet toggles have failed assertions'
+  jq -e '
+    .workers | fromjson |
+    (map(select(.workerId == "fleet-linux") | .toolProfile) == ["workspace"]) and
+    all(.[]; .workerId == "fleet-linux" or (has("toolProfile") | not))
+  ' <<< "$config" >/dev/null || fail 'checked-in workers JSON must assign toolProfile "workspace" only to fleet-linux'
+  pass 'workspace as checked in: no failed assertions, toolProfile "workspace" only on fleet-linux'
 }
 workspace_on() {
   local state=$T/workspace-on
@@ -1585,9 +1594,10 @@ if [[ -n $current_pi && -f $current_pi/fleet/recycler/main.ts ]] &&
 else
   missing 'recycler enable-success case (set FLEET_PI_CONFIG to a socket-capable checkout)'
 fi
-check 'workspace default off (Linux only)' workspace_off 0
-check 'workspace default off (with tlamini)' workspace_off 1
+check 'workspace off (Linux only)' workspace_off 0
+check 'workspace off (with tlamini)' workspace_off 1
 if [[ -n $current_pi && -f $current_pi/agent/lib/fleet-protocol/tool-catalog.ts ]]; then
+  check 'checked-in workspace profile' workspace_checked_in
   check 'workspace on, never on tlamini' workspace_on
   check 'workspace prerequisite assertions' workspace_gates
   if [[ -n $bun_bin ]]; then check 'workspace real worker parser' workspace_parser; fi

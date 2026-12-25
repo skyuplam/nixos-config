@@ -502,10 +502,15 @@ sudo -u fleet-operator fleet confirm fleet-linux <generation>
 
 `enableFleetWorkspaceTools` in `machines/amd-ws.nix` lets tasks on
 `fleet-linux`, never on `tlamini`, use Pi's file and shell tools inside the
-microVM. It is off (`false`). It needs `enableFleetAutoRecycle` and a
-`pi-config` input that has `agent/lib/fleet-protocol/tool-catalog.ts`. To roll
-it back after turning it on, drain the hub, set it to `false`, and rebuild
-`amd-ws`.
+microVM. A task gets them only with `--tools workspace`:
+
+```sh
+fleet dispatch fleet-linux vertex "<task>" --tools workspace
+```
+
+It needs `enableFleetAutoRecycle` and a `pi-config` input that has
+`agent/lib/fleet-protocol/tool-catalog.ts`. To roll it back, drain the hub, set
+it to `false`, and rebuild `amd-ws`.
 
 ### Copilot upstream (opt-in)
 
