@@ -517,6 +517,34 @@ It needs `enableFleetAutoRecycle` and a `pi-config` input that has
 `agent/lib/fleet-protocol/tool-catalog.ts`. To roll it back, drain the hub, set
 it to `false`, and rebuild `amd-ws`.
 
+#### Automatic routing
+
+`enableFleetAutoRoute` in `machines/amd-ws.nix` lets Pi send a task to
+`fleet-linux` by platform, with no approval step. The hub accepts such a task
+only from UID 1000 (`terrencelam`), for the project `proj:auto-route`, in the
+classes `text` and `scratch-workspace`, and runs it on
+`anthropic-vertex/claude-sonnet-5-5`. `tlamini` takes no routed task.
+
+Run Pi on `tlamws` (`amd-ws`) as `terrencelam`, with these variables set
+(`fish`):
+
+```fish
+set -gx FLEET_HUB_ENABLED 1
+set -gx FLEET_AUTO_ROUTE 1
+set -gx FLEET_HUB_SOCKET /run/fleet-hub/control.sock
+pi
+```
+
+Pi then has `fleet_route` instead of `fleet_dispatch` and `fleet_dag_dispatch`,
+and `/fleet <task>` uses it. The worker sees only the prompt that Pi writes, not
+your files.
+
+It needs `enableFleetAutoRecycle`, `enableFleetWorkspaceTools`, and a
+`pi-config` input that has `fleet/hub/route.ts`
+([Update pi-config](#update-pi-config)). To roll it back for one shell, run
+`set -e FLEET_AUTO_ROUTE` and restart Pi. To roll it back on the hub, drain the
+hub, set `enableFleetAutoRoute = false`, and rebuild `amd-ws`.
+
 ### Copilot upstream (opt-in)
 
 `enableFleetCopilot` in `machines/amd-ws.nix` adds `claude-opus-5.6` and

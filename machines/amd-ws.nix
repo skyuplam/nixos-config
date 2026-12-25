@@ -47,6 +47,15 @@
   # Roll back: drain, set `false`, rebuild.
   enableFleetWorkspaceTools = true;
 
+  # Automatic routing: a Pi session of `terrencelam` with `FLEET_AUTO_ROUTE=1`
+  # sends a task to a worker chosen by platform, with no approval step. Only
+  # `fleet-linux` takes such tasks. Needs `enableFleetAutoRecycle`,
+  # `enableFleetWorkspaceTools` and a pi-config input with fleet/hub/route.ts:
+  # machines/tlamini.md, section 7.
+  # Enable: drain, set `true`, rebuild.
+  # Roll back: drain, set `false`, rebuild.
+  enableFleetAutoRoute = true;
+
   # The operator's `fleet` command (machines/tlamini.md, section 7). Older
   # pi-config revisions have no `fleet-cli` package.
   fleetCli = inputs.pi-config.packages.${pkgs.stdenv.hostPlatform.system}.fleet-cli or null;
@@ -96,6 +105,17 @@
     idleTaskTtlMs = 3600000;
   });
 
+  fleetRoutePolicyJson = pkgs.writeText "fleet-route-policy.json" (builtins.toJSON {
+    grants = [
+      {
+        uid = 1000;
+        projectScope = "proj:auto-route";
+        taskClasses = ["text" "scratch-workspace"];
+        model = "anthropic-vertex/claude-sonnet-5-5";
+      }
+    ];
+  });
+
   fleetWorkersJson = pkgs.writeText "fleet-workers.json" (builtins.toJSON ([
       ({
           workerId = "fleet-linux";
@@ -112,7 +132,8 @@
           };
         }
         # Absent while off: an older hub rejects unknown keys.
-        // lib.optionalAttrs enableFleetWorkspaceTools {toolProfile = "workspace";})
+        // lib.optionalAttrs enableFleetWorkspaceTools {toolProfile = "workspace";}
+        // lib.optionalAttrs enableFleetAutoRoute {platform = "linux";})
     ]
     ++ lib.optional enableFleetTlamini {
       workerId = "tlamini";
@@ -286,6 +307,23 @@ in {
         assertion = builtins.pathExists "${inputs.pi-config}/agent/lib/fleet-protocol/tool-catalog.ts";
         message = "amd-ws: enableFleetWorkspaceTools needs a pi-config input with agent/lib/fleet-protocol/tool-catalog.ts.";
       }
+    ]
+    ++ lib.optionals enableFleetAutoRoute [
+      {
+        # The hub routes only to a worker that recycles automatically.
+        assertion = enableFleetAutoRecycle;
+        message = "amd-ws: enableFleetAutoRoute needs enableFleetAutoRecycle.";
+      }
+      {
+        # The grant includes `scratch-workspace`.
+        assertion = enableFleetWorkspaceTools;
+        message = "amd-ws: enableFleetAutoRoute needs enableFleetWorkspaceTools.";
+      }
+      {
+        # An older hub rejects `platform` and stops at startup.
+        assertion = builtins.pathExists "${inputs.pi-config}/fleet/hub/route.ts";
+        message = "amd-ws: enableFleetAutoRoute needs a pi-config input with fleet/hub/route.ts.";
+      }
     ];
 
   # Manual preflight + drain + restart of `fleet-llm-proxy`; NEVER auto-restart
@@ -313,6 +351,10 @@ in {
 
     allowedModelsJson = fleetPolicyJson;
     workersJson = fleetWorkersJson;
+    routePolicyJson =
+      if enableFleetAutoRoute
+      then fleetRoutePolicyJson
+      else null;
 
     # Exact numeric UID of `terrencelam` (check with `id -u terrencelam`):
     allowedClientUids = [1000];

@@ -40,11 +40,11 @@
     else lockedPi;
   runtime = pi.packages.${system}.fleet-runtime;
   client = pkgs.writeText "fleet-vm-client.ts" ''
-    import { dispatchFleetTask, getWorkerClaimStatus, getPendingRecycle, confirmWorkerRecycled } from
+    import { dispatchFleetTask, routeFleetTask, getWorkerClaimStatus, getPendingRecycle, confirmWorkerRecycled } from
       '${runtime}/share/pi-config/agent/extensions/fleet-client/client.ts';
     import { FleetProtocolError } from
       '${runtime}/share/pi-config/agent/lib/fleet-protocol/index.ts';
-    const [op, arg] = process.argv.slice(2);
+    const [op, arg, scope] = process.argv.slice(2);
     const socket = '/run/fleet-hub/control.sock';
     const workerId = 'fleet-linux';
     const launchModel = 'anthropic-vertex/claude-sonnet-5-5';
@@ -55,6 +55,10 @@
           taskId: arg, workerId, launchModel, allowedModels: [launchModel],
           projectScope: 'proj:fleet-vm-test', templateId: 'readonly-audit',
           leaseMs: 30000, tokenBudget: { maxInput: 4096, maxOutput: 512 }, untrustedData: [],
+        }); break;
+        case 'route': reply = await routeFleetTask(socket, {
+          taskId: 'routed', projectScope: scope, platform: arg, taskClass: 'text',
+          untrustedData: [{ kind: 'user_prompt', provenance: 'orchestrator_llm', data: 'fixture' }],
         }); break;
         case 'claim': reply = await getWorkerClaimStatus(socket, workerId); break;
         case 'pending': reply = await getPendingRecycle(socket, workerId); break;
@@ -463,12 +467,23 @@ in {
           maxInputTokensPerTask = 4096;
           maxOutputTokensPerTask = 512;
         });
+        routePolicyJson = pkgs.writeText "test-fleet-route-policy.json" (builtins.toJSON {
+          grants = [
+            {
+              uid = 1000;
+              projectScope = "proj:auto-route";
+              taskClasses = ["text"];
+              model = "anthropic-vertex/claude-sonnet-5-5";
+            }
+          ];
+        });
         sshKeyFiles.worker = "/run/fleet-fixture/worker";
         workersJson = pkgs.writeText "test-fleet-workers.json" (builtins.toJSON [
           {
             workerId = "fleet-linux";
             agentRole = "worker";
             isolationProfile = "shareless-vm";
+            platform = "linux";
             ssh = {
               # No ssh server: a terminal transport failure still claims a generation.
               hostAlias = "127.0.0.1";
@@ -813,6 +828,15 @@ in {
           wait(host.wait_for_unit, other)
           wait(host.wait_until_succeeds, 'test -S /run/fleet-llm-proxy/proxy.sock', timeout=60)
           wait(host.wait_until_succeeds, no_claim, timeout=60)
+
+      with subtest('route_dispatch refusals leave no worker claim'):
+          for args, error in (
+              ('route win32 proj:auto-route', 'UNSUPPORTED_PLATFORM'),
+              ('route linux proj:fleet-vm-test', 'UNAUTHORIZED'),
+          ):
+              response = query(args)
+              assert response == {'error': error, 'retryable': False}, response
+              host.succeed(no_claim)
 
       with subtest('restart helper runs with bounded execution and a restricted sandbox'):
           for name, expected in (

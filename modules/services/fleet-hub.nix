@@ -239,6 +239,16 @@ in {
       '';
     };
 
+    routePolicyJson = mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      description = ''
+        Hub route policy JSON (`FLEET_HUB_ROUTE_POLICY`): the grants that
+        allow `route_dispatch`; without it the hub refuses every such request.
+        Copied to the world-readable Nix store: it must not contain secrets.
+      '';
+    };
+
     sshKeyFiles = mkOption {
       type =
         types.addCheck (types.attrsOf credentialPathType)
@@ -504,6 +514,9 @@ in {
           FLEET_HUB_SOCKET = hubSocket;
           FLEET_HUB_ALLOWED_UIDS = lib.concatMapStringsSep "," toString cfg.allowedClientUids;
           FLEET_HUB_WORKERS = toString cfg.workersJson;
+        }
+        // lib.optionalAttrs (cfg.routePolicyJson != null) {
+          FLEET_HUB_ROUTE_POLICY = toString cfg.routePolicyJson;
         }
         // lib.optionalAttrs cfg.enableArtifacts {
           FLEET_ARTIFACT_DIR = hubArtifactDir;
