@@ -6,6 +6,7 @@
       markdown-oxide # PKM Markdown Language Server
       commitmsgfmt
       tombi # toml tools
+      resvg # Terminal Graphics for lean
     ];
   };
 }
