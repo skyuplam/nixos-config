@@ -153,7 +153,9 @@ caseName: {
   }) // (if caseName == "collision" then { fleetWorkerUid = 502; } else {});
   sandboxvmFleet = { name = "fleet-fixture"; guestAddress = "fleet-guest.fixture"; sshHostPublicKey = builtins.readFile ./host.pub; };
   fleetVertexProject = "fixture-project";
-}
+} // (if caseName == "with-repos" then {
+  fleetRepos = { demo = "/srv/fleet-repos/demo"; };
+} else {})
 NIX
 # Strip *only* ssh-keygen's final newline: multiline keys are forbidden.
 for key in worker agent admin host; do
@@ -480,7 +482,8 @@ in {
           repos = {
             ${if caseName == "bad-key" then "../bad" else "demo"} =
               if caseName == "root-path" then "/" else
-              if caseName == "relative-path" then "srv/demo" else "/srv/demo";
+              if caseName == "relative-path" then "srv/demo" else
+              if caseName == "home-repo" then "/home/repo-owner/demo" else "/srv/demo";
           };
         };
     } ];
@@ -563,8 +566,11 @@ in {
   };
   amdArtifacts = {
     errors = failed ws;
-    inherit (ws.services.fleetHub) enableArtifacts;
-    gitEnabled = ws.services.fleetGitService.enable or false;
+    inherit (ws.fleet.host) artifacts;
+    inherit (ws.services.fleetHub) enableArtifacts operatorRepoGrants;
+    gitEnabled = ws.services.fleetGitService.enable;
+    gitRepos = ws.services.fleetGitService.repos;
+    gitProtectHome = ws.systemd.services."fleet-git-service@".serviceConfig.ProtectHome or null;
     inherit (ws.systemd.services.fleet-hub) environment;
   };
   amdOperator = {
@@ -766,8 +772,9 @@ host_toggle_registry() {
 }
 checked_in_toggles() {
   local invalid=0
+  # The checked-in artifacts opt-in is asserted alongside its service wiring.
   if ! evaluate "$T/no-runtime" good workstationToggles | jq -e '
-    . == {artifacts:false,autoRecycle:true,autoRoute:true,copilot:true,tlamini:true,workspaceTools:true}
+    del(.artifacts) == {autoRecycle:true,autoRoute:true,copilot:true,tlamini:true,workspaceTools:true}
   ' >/dev/null; then
     printf '%s\n' 'FAIL: expected checked-in amd-ws toggle values' >&2
     invalid=1
@@ -2140,17 +2147,51 @@ git_service_contract() {
   launcher=$(jq -er .launcher "$cfg")
   script_from_drv "$launcher" > "$T/git-service-launcher" || fail 'cannot read Git service launcher'
   if grep -Fq 'FLEET_GIT_BIN' "$T/git-service-launcher"; then fail 'module launcher must not set FLEET_GIT_BIN'; fi
-
-  evaluate "$T/no-runtime" good amdArtifacts '{}' | jq -e '
+  pass 'Git service assertions, socket and slice limits, hub wiring, and hardening'
+}
+amd_artifacts_wiring() {
+  local invalid=0
+  if evaluate "${current_pi:-$T/no-runtime}" good amdArtifacts null | jq -e '
+    .artifacts == true and .enableArtifacts == true and .gitEnabled == true
+  ' >/dev/null; then
+    pass 'amd-ws checked-in default enables artifacts and the Git service'
+  else
+    printf '%s\n' 'FAIL: amd-ws checked-in default must enable artifacts and the Git service' >&2
+    invalid=1
+  fi
+  if evaluate "$T/no-runtime" with-repos amdArtifacts '{}' | jq -e '
     .errors == [] and .enableArtifacts == false and .gitEnabled == false and
+    .gitRepos == {} and .operatorRepoGrants == [] and
     (.environment | has("FLEET_GIT_SERVICE_SOCKET") or has("FLEET_ARTIFACT_DIR") or has("FLEET_GIT_BIN") | not)
-  ' >/dev/null || fail 'amd-ws must leave artifacts and the Git service disabled by default'
-  evaluate "$T/no-runtime" good amdArtifacts '{"artifacts":true}' | jq -e '
-    .errors == [] and .enableArtifacts and .gitEnabled and
+  ' >/dev/null; then
+    pass 'amd-ws empty override disables both services without wiring repos or grants'
+  else
+    printf '%s\n' 'FAIL: amd-ws empty override must disable both services without wiring repos or grants' >&2
+    invalid=1
+  fi
+  if evaluate "$T/no-runtime" with-repos amdArtifacts '{"artifacts":true}' | jq -e '
+    .errors == [] and .enableArtifacts == true and .gitEnabled == true and
+    .gitRepos == {demo:"/srv/fleet-repos/demo"} and .gitProtectHome == true and
+    (.operatorRepoGrants | map({projectScope, repos, refs, maxTasksPer24h})) ==
+      [{projectScope:"proj:operator-repo", repos:["demo"], refs:["HEAD", "main"], maxTasksPer24h:500}]
+  ' >/dev/null; then
+    pass 'amd-ws wires fixture repos and the operator grant while keeping ProtectHome=true'
+  else
+    printf '%s\n' 'FAIL: amd-ws must wire fixture repos and the operator grant while keeping ProtectHome=true' >&2
+    invalid=1
+  fi
+  if evaluate "$T/no-runtime" good amdArtifacts '{"artifacts":true}' | jq -e '
+    .errors == [] and .enableArtifacts == true and .gitEnabled == true and
+    .gitRepos == {} and .operatorRepoGrants == [] and
     .environment.FLEET_GIT_SERVICE_SOCKET == "/run/fleet-git-service/git.sock" and
     (.environment | has("FLEET_GIT_BIN") | not)
-  ' >/dev/null || fail 'amd-ws artifact toggle must enable both services'
-  pass 'Git service assertions, socket and slice limits, hub wiring, hardening, and host toggle'
+  ' >/dev/null; then
+    pass 'amd-ws artifacts work without fleetRepos, leaving repos and grants empty'
+  else
+    printf '%s\n' 'FAIL: amd-ws artifacts must work without fleetRepos, leaving repos and grants empty' >&2
+    invalid=1
+  fi
+  return "$invalid"
 }
 repo_principal_separation() {
   local case_name expected status rejected=0 cfg=$T/repo-principal.json err=$T/repo-principal.err launcher
@@ -2180,8 +2221,8 @@ repo_principal_separation() {
   evaluate "$T/no-runtime" operator-policy repoPrincipalSeparation | jq -e '.policyUnchanged == true' >/dev/null \
     || fail 'explicitly configured operator UID lost the direct route policy'
   if evaluate "$T/no-runtime" valid repoPrincipalSeparation > "$cfg" 2> "$err"; then
-    jq -e '(.repos | fromjson) == {demo:"/srv/demo"} and .BindReadOnlyPaths == ["/srv/demo"] and .ProtectHome == "tmpfs"' \
-      "$cfg" >/dev/null || fail 'expected exact Git service repo allowlist and read-only bind under ProtectHome=tmpfs'
+    jq -e '(.repos | fromjson) == {demo:"/srv/demo"} and .BindReadOnlyPaths == ["/srv/demo"]' \
+      "$cfg" >/dev/null || fail 'expected exact Git service repo allowlist and read-only bind for /srv/demo'
     launcher=$(jq -er .launcher "$cfg") || fail 'missing hub launcher derivation'
     script_from_drv "$launcher" > "$T/repo-principal-launcher" || fail 'cannot read hub launcher'
     grep -Fq '/bin/jq' "$T/repo-principal-launcher" &&
@@ -2191,6 +2232,12 @@ repo_principal_separation() {
     fail 'valid repo principal configuration did not evaluate'
   fi
   (( rejected == 0 )) || fail 'one or more repo principal assertions were not enforced'
+  evaluate "$T/no-runtime" home-repo repoPrincipalSeparation | jq -e '
+    (.repos | fromjson) == {demo:"/home/repo-owner/demo"} and
+    .ProtectHome == "tmpfs" and .BindReadOnlyPaths == ["/home/repo-owner/demo"]
+  ' >/dev/null || fail 'expected ProtectHome=tmpfs and an exact read-only bind for the home repo'
+  pass 'home repo uses ProtectHome=tmpfs and an exact read-only bind'
+  jq -e '.ProtectHome == true' "$cfg" >/dev/null || fail '/srv/demo must keep ProtectHome=true'
   pass 'repo principal separation: denied client, operator prerequisites, repo validation and launcher wiring'
 }
 workspace_parser() {
@@ -2723,6 +2770,7 @@ check 'hub providers' provider_config
 check 'hub credential paths' credential_paths
 check 'hub artifact prerequisite' artifact_requires_git
 check 'Git service assertions and wiring' git_service_contract
+check 'amd-ws artifact and repo wiring' amd_artifacts_wiring
 check 'repo-workspace principal separation' repo_principal_separation
 check 'mkFleetSocket constructor' mk_fleet_socket_contract
 check 'Git service socket hardening' git_socket_hardening

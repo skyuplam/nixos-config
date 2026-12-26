@@ -17,6 +17,10 @@
   enableFleetAutoRoute = config.fleet.host.autoRoute;
   enableFleetArtifacts = config.fleet.host.artifacts;
 
+  # `repoId` to host directory, from the private input so that no local path is
+  # checked in here.
+  fleetRepos = inputs.nix-secrets.fleetRepos or {};
+
   fleetTlaminiHost = inputs.nix-secrets.tlamini.host or "tlamini";
   # The hub's host alias grammar (pi-config fleet/transport-ssh/ssh-argv.ts). A
   # value outside it stops the shared hub at startup.
@@ -183,12 +187,13 @@ in {
     # Roll back: drain, set `false`, rebuild.
     autoRoute = lib.mkDefault true;
 
-    # Off here: artifact staging. All Git work on worker-supplied bundles then
-    # runs in the isolated `fleet-git-service` (pi-config ADR 0008), so this
-    # needs a pi-config input with that package.
+    # Artifact staging. All Git work on worker-supplied bundles runs in the
+    # isolated `fleet-git-service` (pi-config ADR 0008), so this needs a
+    # pi-config input with that package. `inputs.nix-secrets.fleetRepos` is the
+    # operator repo allowlist; while it is empty there is no repo grant.
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
-    artifacts = lib.mkDefault false;
+    artifacts = lib.mkDefault true;
   };
 
   # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.
@@ -394,6 +399,16 @@ in {
 
     enableArtifacts = enableFleetArtifacts;
 
+    operatorRepoGrants = lib.optionals (enableFleetArtifacts && fleetRepos != {}) [
+      {
+        projectScope = "proj:operator-repo";
+        model = "anthropic-vertex/${fleetSonnetModel}";
+        repos = builtins.attrNames fleetRepos;
+        refs = ["HEAD" "main"];
+        maxTasksPer24h = 500;
+      }
+    ];
+
     # Key names must match [A-Za-z0-9_-]{1,64}; string paths (NOT Nix path literals):
     sshKeyFiles =
       {
@@ -404,7 +419,10 @@ in {
       };
   };
 
-  services.fleetGitService.enable = enableFleetArtifacts;
+  services.fleetGitService = {
+    enable = enableFleetArtifacts;
+    repos = lib.mkIf enableFleetArtifacts fleetRepos;
+  };
 
   # `sudo -u fleet-operator` asks for the password every time. Keep it without
   # a NOPASSWD rule.

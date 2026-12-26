@@ -27,6 +27,8 @@
     != null
     && !(lib.any (s: s == "." || s == "..") (lib.splitString "/" p));
   memorySizeType = types.strMatching "[1-9][0-9]*[KMG]";
+  # ProtectHome=true hides these trees, bound repositories included.
+  needsHomeTmpfs = lib.any (p: p == "/home" || lib.hasPrefix "/home/" p || p == "/root" || lib.hasPrefix "/root/" p || p == "/run/user" || lib.hasPrefix "/run/user/" p) (lib.attrValues cfg.repos);
 
   # Resolve fleet-hub's numeric UID at start so the service accepts that exact
   # UID only. The job directory is the one systemd made for this instance.
@@ -217,9 +219,12 @@ in {
           UMask = "0077";
         }
         // lib.optionalAttrs (cfg.repos != {}) {
-          # ProtectHome=true would also hide bound repositories under /home; an
-          # empty tmpfs exposes only the allowlisted ones.
-          ProtectHome = "tmpfs";
+          # An empty tmpfs exposes only the allowlisted repositories of a home
+          # tree. Without one, keep the home trees inaccessible.
+          ProtectHome =
+            if needsHomeTmpfs
+            then "tmpfs"
+            else true;
           BindReadOnlyPaths = lib.attrValues cfg.repos;
         };
     };
