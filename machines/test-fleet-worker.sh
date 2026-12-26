@@ -108,6 +108,11 @@ cp -- machines/{tlamini,tlamini-fleet-worker,amd-ws}.nix "$fixture/machines/"
 mkdir -p -- "$fixture/machines/sandboxvm/windows"
 cp -- machines/sandboxvm/windows/install-vm.nix "$fixture/machines/sandboxvm/windows/"
 cp -- lib/ed25519.nix "$fixture/lib/"
+# In RED the helper may not exist yet. Its own check reports the absence
+# explicitly; unrelated groups still get to evaluate their fixtures.
+if [[ -f lib/mkFleetSocket.nix ]]; then
+  cp -- lib/mkFleetSocket.nix "$fixture/lib/"
+fi
 cp -- modules/services/{fleet-hub,fleet-recycler}.nix "$fixture/modules/services/"
 if [[ -f modules/services/fleet-git-service.nix ]]; then
   cp -- modules/services/fleet-git-service.nix "$fixture/modules/services/"
@@ -247,7 +252,7 @@ let
     workersJson = ./host.pub;
     allowedClientUids = [ 1000 ];
   };
-  gitServiceCase = hub: artifacts: enabled: gitPackage: eval [ linuxOptions ./modules/services/fleet-git-service.nix {
+  gitServiceCase = hub: artifacts: enabled: gitPackage: overrides: eval [ linuxOptions ./modules/services/fleet-git-service.nix {
     services.fleetHub = artifactHub // { enable = hub; enableArtifacts = artifacts; };
     services.fleetGitService = {
       enable = enabled;
@@ -257,8 +262,20 @@ let
       sliceMemoryMax = "256M";
       tasksMax = 32;
       runtimeMaxSec = 15;
-    };
+    } // overrides;
   } ];
+  defaultGitService = gitServiceCase true true true package {};
+  fleetSocketViolations = sockets: let
+    bounded = v: builtins.isInt v && v >= 1 && v <= 32;
+  in lib.mapAttrs (_: socket: let
+    cfg = socket.socketConfig;
+    mode = cfg.SocketMode or null;
+  in
+    lib.optional (!bounded (cfg.Backlog or null)) "Backlog"
+    ++ lib.optional (!bounded (cfg.MaxConnections or null)) "MaxConnections"
+    ++ lib.optional ((cfg.RemoveOnStop or false) != true) "RemoveOnStop"
+    ++ lib.optional (!(builtins.isString mode && builtins.match "^0[0-7]{2}0$" mode != null)) "SocketMode"
+  ) (lib.filterAttrs (_: socket: (socket.socketConfig.Accept or false) == true) sockets);
   summary = cfg: let
     proxy = cfg.systemd.services.fleet-llm-proxy;
     hub = cfg.systemd.services.fleet-hub;
@@ -367,22 +384,107 @@ in {
   artifactRequiresGit = failed (eval [ linuxOptions ./modules/services/fleet-hub.nix {
     services.fleetHub = artifactHub // { enableArtifacts = true; };
   } ]);
+  repoPrincipalSeparation = let
+    model = "anthropic-vertex/claude-sonnet-5-5";
+    projectScope = "proj:operator-repo";
+    routePolicy = builtins.toFile "fleet-repo-policy-fixture.json" (builtins.toJSON {
+      maxTasksPer24h = 50;
+      grants = [{
+        inherit model projectScope;
+        uid = 1000;
+        taskClasses = [ "repo-workspace" ];
+        repos = [{ repoId = "demo"; refs = [ "HEAD" ]; }];
+      }];
+    });
+    legacy = builtins.elem caseName [ "client-policy" "operator-policy" ];
+    cfg = eval [ linuxOptions ./modules/services/fleet-git-service.nix {
+      services.fleetHub = artifactHub // {
+        dedicatedOperatorUser = caseName != "no-dedicated";
+        enableArtifacts = caseName != "no-artifacts";
+        operatorUids = lib.optional (caseName == "operator-policy") 1000;
+      } // lib.optionalAttrs legacy { routePolicyJson = routePolicy; }
+        // lib.optionalAttrs (!legacy && caseName != "bad-key") {
+          operatorRepoGrants = [{
+            inherit model projectScope;
+            repos = [ (if caseName == "unknown-repo" then "missing" else "demo") ];
+            refs = [ "HEAD" ];
+            maxTasksPer24h = 50;
+          }];
+        };
+      services.fleetGitService = { enable = true; }
+        // lib.optionalAttrs (!legacy) {
+          repos = {
+            ${if caseName == "bad-key" then "../bad" else "demo"} =
+              if caseName == "root-path" then "/" else
+              if caseName == "relative-path" then "srv/demo" else "/srv/demo";
+          };
+        };
+    } ];
+    errors = failed cfg;
+    job = cfg.systemd.services."fleet-git-service@";
+    hub = cfg.systemd.services.fleet-hub;
+  # Like a NixOS toplevel, refuse failed module assertions before exposing outputs.
+  in if errors != [] then throw ("Failed Fleet assertions:\n" + lib.concatStringsSep "\n" errors)
+     else if legacy then { policyUnchanged = hub.environment.FLEET_HUB_ROUTE_POLICY == toString routePolicy; }
+     else {
+       repos = job.environment.FLEET_GIT_SERVICE_REPOS;
+       inherit (job.serviceConfig) BindReadOnlyPaths ProtectHome;
+       launcher = drvOf hub.serviceConfig.ExecStart;
+     };
+  mkFleetSocket = let
+    mkSocket = import ./lib/mkFleetSocket.nix;
+    good = { description = "Fixture socket"; listenStream = "/run/x.sock"; socketGroup = "g"; maxConnections = 2; backlog = 4; };
+    cases = {
+      valid = good;
+      lower-bound = good // { backlog = 1; maxConnections = 1; };
+      upper-bound = good // { backlog = 32; maxConnections = 32; };
+      missing-backlog = builtins.removeAttrs good [ "backlog" ];
+      zero-backlog = good // { backlog = 0; };
+      oversized-backlog = good // { backlog = 33; };
+      zero-connections = good // { maxConnections = 0; };
+      oversized-connections = good // { maxConnections = 33; };
+      world-writable = good // { socketMode = "0666"; };
+      world-readable = good // { socketMode = "0664"; };
+      relative-listener = good // { listenStream = "run/x.sock"; };
+      override-Backlog = good // { extraSocketConfig.Backlog = 8; };
+      override-Accept = good // { extraSocketConfig.Accept = false; };
+      override-MaxConnections = good // { extraSocketConfig.MaxConnections = 3; };
+      override-SocketMode = good // { extraSocketConfig.SocketMode = "0640"; };
+      override-RemoveOnStop = good // { extraSocketConfig.RemoveOnStop = false; };
+    };
+    socket = mkSocket cases.${caseName};
+  in {
+    inherit socket;
+    limitsAreIntegers = builtins.isInt socket.socketConfig.MaxConnections && builtins.isInt socket.socketConfig.Backlog;
+  };
+  fleetSocketInvariant = {
+    recycler = fleetSocketViolations ws.systemd.sockets;
+    git = fleetSocketViolations defaultGitService.systemd.sockets;
+    missingBacklog = fleetSocketViolations {
+      synthetic.socketConfig = { Accept = true; MaxConnections = 2; RemoveOnStop = true; SocketMode = "0660"; };
+    };
+  };
+  gitBacklog = let
+    cfg = gitServiceCase true true true package { backlog = builtins.fromJSON caseName; };
+    backlog = cfg.systemd.sockets.fleet-git-service.socketConfig.Backlog;
+  in { inherit backlog; isInteger = builtins.isInt backlog; };
   gitService = let
-    cfg = gitServiceCase true true true package;
+    cfg = defaultGitService;
     unit = cfg.systemd.services."fleet-git-service@";
     hub = cfg.systemd.services.fleet-hub;
     socket = cfg.systemd.sockets.fleet-git-service;
   in {
     errors = failed cfg;
-    disabled = failed (gitServiceCase true true false package);
-    noHub = failed (gitServiceCase false false true package);
-    noPackage = failed (gitServiceCase true false true null);
+    disabled = failed (gitServiceCase true true false package {});
+    noHub = failed (gitServiceCase false false true package {});
+    noPackage = failed (gitServiceCase true false true null {});
     groupExists = cfg.users.groups ? fleet-hub-git;
     hubGroups = cfg.users.users.fleet-hub.extraGroups;
     hubEnvironment = hub.environment;
     hubSupplementaryGroups = hub.serviceConfig.SupplementaryGroups;
     inherit (hub) after requires;
     inherit (socket) socketConfig wantedBy;
+    listenStreams = socket.listenStreams or [];
     inherit (cfg.systemd.slices.fleet-git-service) sliceConfig;
     service = unit.serviceConfig;
     serviceEnvironment = unit.environment or {};
@@ -1593,6 +1695,78 @@ artifact_requires_git() {
   ' >/dev/null || fail 'enableArtifacts must assert when fleetGitService is absent'
   pass 'hub artifacts require the Git service'
 }
+mk_fleet_socket_contract() {
+  local case_name backlog max_connections status
+  [[ -f $fixture/lib/mkFleetSocket.nix ]] || fail 'missing lib/mkFleetSocket.nix in the evaluation fixture'
+  for case_name in valid lower-bound upper-bound; do
+    case $case_name in
+      valid) backlog=4; max_connections=2 ;;
+      lower-bound) backlog=1; max_connections=1 ;;
+      upper-bound) backlog=32; max_connections=32 ;;
+    esac
+    evaluate "$fixture" "$T/no-runtime" "$case_name" mkFleetSocket | \
+      jq -e --argjson backlog "$backlog" --argjson connections "$max_connections" '
+        .limitsAreIntegers and (.socket == {
+          description:"Fixture socket", wantedBy:["sockets.target"], listenStreams:["/run/x.sock"],
+          socketConfig:{Accept:true, SocketUser:"root", SocketGroup:"g", SocketMode:"0660",
+            MaxConnections:$connections, Backlog:$backlog, RemoveOnStop:true}})
+      ' >/dev/null || fail "mkFleetSocket/$case_name did not return the expected socket definition"
+  done
+  for case_name in missing-backlog zero-backlog oversized-backlog zero-connections oversized-connections \
+    world-writable world-readable relative-listener override-{Backlog,Accept,MaxConnections,SocketMode,RemoveOnStop}; do
+    status=0
+    evaluate "$fixture" "$T/no-runtime" "$case_name" mkFleetSocket \
+      > "$T/mkFleetSocket.out" 2> "$T/mkFleetSocket.err" || status=$?
+    [[ $status == 1 && ! -s $T/mkFleetSocket.out ]] \
+      || fail "mkFleetSocket/$case_name did not fail Nix evaluation (exit $status)"
+  done
+  pass 'mkFleetSocket: exact safe defaults and bounds, invalid inputs and reserved overrides rejected'
+}
+git_socket_hardening() {
+  local wrong
+  wrong=$(evaluate "$fixture" "$T/no-runtime" good gitService | jq -r '
+    [ (if .listenStreams == ["/run/fleet-git-service/git.sock"] then empty else "listenStreams" end),
+      (if (.socketConfig | has("ListenStream")) then "legacy socketConfig.ListenStream" else empty end),
+      (if .socketConfig.Backlog == 8 then empty else "Backlog" end),
+      (if .socketConfig.RemoveOnStop == true then empty else "RemoveOnStop" end) ] | join(", ")
+  ') || fail 'cannot evaluate default Git service socket'
+  [[ -z $wrong ]] || fail "fleet-git-service.socket missing or incorrect: $wrong"
+  pass 'fleet-git-service.socket: singleton listener, explicit backlog 8, and removal on stop'
+}
+git_backlog_bounds() {
+  local value status stderr=$T/git-backlog.err
+  for value in 1 32 0 33 8.5 '"8"'; do
+    status=0
+    evaluate "$fixture" "$T/no-runtime" "$value" gitBacklog > "$T/git-backlog.json" 2> "$stderr" || status=$?
+    case $value in
+      1|32)
+        if (( status != 0 )) && grep -F 'services.fleetGitService.backlog' "$stderr" | grep -Fq 'does not exist'; then
+          fail 'missing services.fleetGitService.backlog option'
+        fi
+        [[ $status == 0 ]] && jq -e --argjson value "$value" \
+          '. == {isInteger:true, backlog:$value}' "$T/git-backlog.json" >/dev/null \
+          || fail "fleetGitService.backlog=$value did not reach socketConfig.Backlog"
+        ;;
+      *)
+        [[ $status == 1 ]] && grep -F 'not of type' "$stderr" | grep -Fq 'services.fleetGitService.backlog' \
+          || fail "fleetGitService.backlog=$value did not produce the expected Nix option type error"
+        ;;
+    esac
+  done
+  pass 'fleetGitService.backlog propagates 1 and 32, rejects 0, 33, fractions and strings'
+}
+fleet_socket_invariant() {
+  local sockets violations
+  sockets=$(evaluate "$T/recycle-on" "$T/no-runtime" good fleetSocketInvariant) || fail 'cannot evaluate Fleet socket invariants'
+  jq -e '.missingBacklog == {synthetic:["Backlog"]}' <<< "$sockets" >/dev/null \
+    || fail 'Fleet socket invariant must reject an Accept=true socket missing only Backlog'
+  pass 'Fleet socket invariant rejects the synthetic socket missing Backlog'
+  jq -e '(.recycler | has("fleet-vm-restart")) and (.git | has("fleet-git-service"))' <<< "$sockets" >/dev/null \
+    || fail 'Fleet socket invariant did not observe both expected Accept=true sockets'
+  violations=$(jq -r '[.recycler, .git][] | to_entries[] | select(.value != []) | "\(.key): \(.value | join(", "))"' <<< "$sockets")
+  [[ -z $violations ]] || fail "Fleet Accept=true socket invariant violations: $violations"
+  pass 'every Fleet Accept=true socket has bounded integer limits, removal on stop, and no world access'
+}
 git_service_contract() {
   local cfg=$T/git-service.json launcher state=$T/git-service-on
   [[ -f $fixture/modules/services/fleet-git-service.nix ]] || fail 'missing modules/services/fleet-git-service.nix'
@@ -1608,9 +1782,9 @@ git_service_contract() {
     (.requires | index("fleet-git-service.socket")) != null and
     .hubEnvironment.FLEET_GIT_SERVICE_SOCKET == "/run/fleet-git-service/git.sock" and
     .hubEnvironment.FLEET_ARTIFACT_DIR == "/var/lib/fleet-hub/artifacts" and
-    (.hubEnvironment | has("FLEET_GIT_BIN") | not) and (.serviceEnvironment | has("FLEET_GIT_BIN") | not) and
+    (.hubEnvironment | has("FLEET_GIT_BIN") | not) and (.serviceEnvironment | has("FLEET_GIT_BIN") or has("FLEET_GIT_SERVICE_REPOS") | not) and
     (.wantedBy | index("sockets.target")) != null and
-    (.socketConfig | contains({ListenStream:"/run/fleet-git-service/git.sock", Accept:true,
+    (.socketConfig | contains({Accept:true,
       SocketUser:"root", SocketGroup:"fleet-hub-git", SocketMode:"0660", DirectoryMode:"0750",
       MaxConnections:2, MaxConnectionsPerSource:2, TriggerLimitIntervalSec:0}) and
       (.ExecStartPre | test("^/nix/store/[a-z0-9]+-coreutils[^/ ]*/bin/install -d -m 0750 -o root -g fleet-hub-git -- /run/fleet-git-service$"))) and
@@ -1654,6 +1828,47 @@ git_service_contract() {
     (.environment | has("FLEET_GIT_BIN") | not)
   ' >/dev/null || fail 'amd-ws artifact toggle must enable both services'
   pass 'Git service assertions, socket and slice limits, hub wiring, hardening, and host toggle'
+}
+repo_principal_separation() {
+  local case_name expected status rejected=0 cfg=$T/repo-principal.json err=$T/repo-principal.err launcher
+  for case_name in client-policy no-dedicated no-artifacts unknown-repo bad-key root-path relative-path; do
+    case $case_name in
+      client-policy) expected='repo-workspace grants may only target operatorUids or operatorRepoGrants' ;;
+      no-dedicated) expected='operatorRepoGrants requires dedicatedOperatorUser = true' ;;
+      no-artifacts) expected='operatorRepoGrants requires enableArtifacts = true' ;;
+      unknown-repo) expected='operatorRepoGrants references unknown repoId' ;;
+      *) expected='' ;; # The contract does not prescribe repos assertion wording.
+    esac
+    status=0
+    evaluate "$fixture" "$T/no-runtime" "$case_name" repoPrincipalSeparation > "$cfg" 2> "$err" || status=$?
+    if [[ $status == 1 && ! -s $cfg ]] && grep -Fq 'error: Failed Fleet assertions:' "$err" &&
+      { [[ -z $expected ]] || grep -Fq "$expected" "$err"; }; then
+      continue
+    fi
+    rejected=1
+    if (( status == 0 )); then
+      printf 'FAIL: repo principal/%s was accepted by Nix evaluation\n' "$case_name" >&2
+    elif grep -Eq "services\.fleet(Hub\.operatorRepoGrants|GitService\.repos).+does not exist" "$err"; then
+      printf 'FAIL: repo principal/%s: required Nix option is not implemented\n' "$case_name" >&2
+    else
+      printf 'FAIL: repo principal/%s did not reach the expected module assertion (exit %s)\n' "$case_name" "$status" >&2
+    fi
+  done
+  evaluate "$fixture" "$T/no-runtime" operator-policy repoPrincipalSeparation | jq -e '.policyUnchanged == true' >/dev/null \
+    || fail 'explicitly configured operator UID lost the direct route policy'
+  if evaluate "$fixture" "$T/no-runtime" valid repoPrincipalSeparation > "$cfg" 2> "$err"; then
+    jq -e '(.repos | fromjson) == {demo:"/srv/demo"} and .BindReadOnlyPaths == ["/srv/demo"] and .ProtectHome == "tmpfs"' \
+      "$cfg" >/dev/null || fail 'expected exact Git service repo allowlist and read-only bind under ProtectHome=tmpfs'
+    launcher=$(jq -er .launcher "$cfg") || fail 'missing hub launcher derivation'
+    script_from_drv "$launcher" > "$T/repo-principal-launcher" || fail 'cannot read hub launcher'
+    grep -Fq '/bin/jq' "$T/repo-principal-launcher" &&
+      grep -Fq '/run/fleet-hub/route-policy.json' "$T/repo-principal-launcher" &&
+      grep -Fq 'FLEET_HUB_ROUTE_POLICY' "$T/repo-principal-launcher" || fail 'expected jq policy merge and hub route policy export'
+  else
+    fail 'valid repo principal configuration did not evaluate'
+  fi
+  (( rejected == 0 )) || fail 'one or more repo principal assertions were not enforced'
+  pass 'repo principal separation: denied client, operator prerequisites, repo validation and launcher wiring'
 }
 workspace_parser() {
   local state=$T/workspace-parser
@@ -1767,6 +1982,11 @@ check 'hub providers' provider_config
 check 'hub credential paths' credential_paths
 check 'hub artifact prerequisite' artifact_requires_git
 check 'Git service assertions and wiring' git_service_contract
+check 'repo-workspace principal separation' repo_principal_separation
+check 'mkFleetSocket constructor' mk_fleet_socket_contract
+check 'Git service socket hardening' git_socket_hardening
+check 'Git service backlog option' git_backlog_bounds
+check 'Fleet Accept=true socket invariant' fleet_socket_invariant
 check 'dedicated operator user (default)' dedicated_disabled default
 check 'dedicated operator user (explicit false)' dedicated_disabled off
 check 'dedicated operator user (without recycler)' dedicated_launcher standalone 1

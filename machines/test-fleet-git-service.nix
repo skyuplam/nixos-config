@@ -33,6 +33,12 @@
     if piConfig != null
     then piConfig
     else lockedPi;
+  # Check the effective pi-config input (override or locked), not the nullable argument.
+  hasRepoSnapshots = builtins.pathExists "${pi}/fleet/git-service/snapshot.ts";
+  repoPath = "/home/repo-owner/demo";
+  hiddenHomeFile = "/home/repo-owner/not-allowlisted";
+  repoScope = "proj:operator-repo";
+  repoModel = "anthropic-vertex/claude-sonnet-5-5";
   packages = pi.packages.${system};
   bun = "${packages.bun}/bin/bun";
   gitService = packages.fleet-git-service;
@@ -110,6 +116,36 @@
                 assert peer.recv(1) == b"", 'unexpected reply body'
             except ConnectionResetError:
                 assert mode == 'limit', 'SO_PEERCRED refusal should close without data'
+  '';
+
+  repoRouteCheck = pkgs.writeText "fleet-git-vm-route.py" ''
+    import json
+    import os
+    import socket
+    import struct
+    import sys
+
+    expected_uid = int(sys.argv[1])
+    assert os.geteuid() == expected_uid and expected_uid > 0
+    body = json.dumps({
+        'op': 'route_dispatch',
+        'input': {
+            'taskId': 'vm-repo-principal', 'projectScope': '${repoScope}',
+            'platform': 'linux', 'taskClass': 'repo-workspace',
+            'repo': {'repoId': 'demo', 'ref': 'HEAD'},
+            'untrustedData': [{'kind': 'fixture', 'provenance': 'vm-fixture', 'data': {'body': 'fixture'}}],
+        },
+    }).encode('utf-8')
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.settimeout(25)
+        peer.connect('/run/fleet-hub/control.sock')
+        peer.sendall(struct.pack('!I', len(body)) + body)
+        with peer.makefile('rb') as reply:
+            (size,) = struct.unpack('!I', reply.read(4))
+            assert 0 < size <= 262144, size
+            data = reply.read(size)
+            assert len(data) == size, 'short control response'
+            print(json.dumps(json.loads(data)))
   '';
 
   fakeGit = pkgs.writeScript "fleet-vm-fake-git" ''
@@ -335,7 +371,67 @@ in
     globalTimeout = 360;
     node.specialArgs.inputs.pi-config = pi;
     nodes.clean = {
-      imports = [common];
+      imports = [common] ++ lib.optional hasRepoSnapshots {
+        users.users.route-client = {
+          isNormalUser = true;
+          uid = 1000;
+          extraGroups = ["fleet-hub"];
+        };
+        users.users.repo-owner = {
+          isNormalUser = true;
+          uid = 1002;
+          homeMode = "755";
+        };
+        users.groups.fleet-recycler = {};
+        users.users.fleet-recycler = {
+          isSystemUser = true;
+          group = "fleet-recycler";
+        };
+        services.fleetGitService.repos.demo = repoPath;
+        # Check visibility inside systemd's real job sandbox without replacing
+        # the Git service executable or granting it any extra access.
+        systemd.services."fleet-git-service@".serviceConfig.ExecStartPre = pkgs.writeShellScript "fleet-git-vm-home-mask" ''
+          test -r ${repoPath}/note.txt && test ! -e ${hiddenHomeFile}
+        '';
+        services.fleetHub = {
+          dedicatedOperatorUser = true;
+          routePolicyJson = builtins.toFile "fleet-git-vm-route-policy.json" (builtins.toJSON {
+            maxTasksPer24h = 50;
+            grants = [{
+              uid = 1000;
+              projectScope = repoScope;
+              model = repoModel;
+              taskClasses = ["text" "scratch-workspace"];
+            }];
+          });
+          operatorRepoGrants = [{
+            projectScope = repoScope;
+            model = repoModel;
+            repos = ["demo"];
+            refs = ["HEAD"];
+            maxTasksPer24h = 50;
+          }];
+          # The hub requires an eligible worker before snapshotting. Use a
+          # configured Linux workspace worker with no SSH listener in this VM;
+          # the real dispatch should fail only downstream of successful staging.
+          recycler = {
+            workerId = "route-fixture";
+            unit = "microvm@route-fixture.service";
+          };
+          workersJson = lib.mkForce (pkgs.writeText "fleet-git-vm-route-workers.json" (builtins.toJSON [{
+            workerId = "route-fixture";
+            agentRole = "fixture";
+            isolationProfile = "shareless-vm";
+            platform = "linux";
+            toolProfile = "workspace";
+            ssh = {
+              hostAlias = "127.0.0.1";
+              knownHostsFile = "${pkgs.emptyFile}";
+              connectTimeoutSec = 2;
+            };
+          }]));
+        };
+      };
       services.fleetHub.enableArtifacts = true;
       users.users.git-peer = {
         isNormalUser = true;
@@ -425,6 +521,31 @@ in
           node.wait_for_unit(hub)
           node.wait_for_unit(sock)
           wait(node, ready)
+
+      ${lib.optionalString hasRepoSnapshots ''
+        with subtest('UID 1000 cannot stage a repo; fleet-operator dispatches after a real snapshot'):
+            clean.succeed('runuser -u repo-owner -- git clone --quiet --branch main -- ${bundles}/base.bundle ${repoPath}')
+            clean.succeed('install -m 0644 /dev/null ${hiddenHomeFile}')
+            clean.succeed('runuser -u nobody -- test -r ${hiddenHomeFile}')
+            route = '${python} ${repoRouteCheck}'
+            before = int(prop(clean, sock, 'NAccepted'))
+            denied = json.loads(clean.succeed(f'runuser -u route-client -- {route} 1000'))
+            assert denied['ok'] is False and denied['error']['code'] == 'UNAUTHORIZED', denied
+            assert int(prop(clean, sock, 'NAccepted')) == before, 'denial started a Git service job'
+
+            operator_uid = int(clean.succeed('id -u fleet-operator'))
+            assert operator_uid not in (0, 1000), operator_uid
+            allowed = json.loads(clean.succeed(f'runuser -u fleet-operator -- {route} {operator_uid}'))
+            # A dispatch result rather than a control error proves staging succeeded.
+            # The socket count proves the real Git service handled the snapshot.
+            assert allowed['ok'] is True, allowed
+            result = allowed['result']
+            assert (result['taskId'], result['state'], result['error']['code']) == (
+                'vm-repo-principal', 'failed', 'WORKER_UNREACHABLE',
+            ), result
+            assert int(prop(clean, sock, 'NAccepted')) == before + 1
+            wait(clean, empty)
+      ''}
 
       with subtest('real package verifies and diffs through the Unix socket as fleet-hub'):
           verify(clean, 'clean')

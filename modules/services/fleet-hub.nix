@@ -65,6 +65,40 @@
   hubStateDir = "/var/lib/fleet-hub";
   hubArtifactDir = "${hubStateDir}/artifacts";
 
+  # Operator grants as data for jq; never interpolated into the shell script.
+  operatorRepoGrantsFile = pkgs.writeText "fleet-operator-repo-grants.json" (builtins.toJSON cfg.operatorRepoGrants);
+  # The hub's policy schema is exact: repos carry their own refs, and there is
+  # one per-UID daily limit, so the merge takes the smallest one configured.
+  # Unknown keys of the base policy are kept for the hub to refuse.
+  routePolicyMerge = pkgs.writeText "fleet-route-policy-merge.jq" ''
+    $base[0] as $policy
+    | $operator[0] as $entries
+    | ([$entries[].maxTasksPer24h] | min) as $limit
+    | $policy + {
+        grants: ($policy.grants + [
+          $entries[]
+          | .refs as $refs
+          | {
+              uid: ($op_uid | tonumber),
+              projectScope,
+              model,
+              taskClasses: ["repo-workspace"],
+              repos: (.repos | map({repoId: ., refs: $refs}))
+            }
+        ]),
+        maxTasksPer24h: (
+          if ($policy | has("maxTasksPer24h") | not) then $limit
+          elif ($policy.maxTasksPer24h | type) == "number" then [$policy.maxTasksPer24h, $limit] | min
+          else $policy.maxTasksPer24h
+          end
+        )
+      }
+  '';
+  baseRoutePolicy =
+    if cfg.routePolicyJson != null
+    then cfg.routePolicyJson
+    else pkgs.writeText "fleet-route-policy-empty.json" (builtins.toJSON {grants = [];});
+
   # Shared syscall filter: the standard service set minus privileged,
   # resource-control, mount, reboot, swap, raw-I/O, debug and obsolete calls.
   syscallFilter = [
@@ -95,7 +129,8 @@
   '';
 
   # As the proxy launcher, for the UIDs only known at start: the recycler the
-  # hub accepts recycle requests from, and the dedicated operator.
+  # hub accepts recycle requests from, and the dedicated operator, whose repo
+  # grants are merged into a private route policy.
   hubLauncher = pkgs.writeShellScript "fleet-hub-launch" ''
     set -eu
     ${lib.optionalString (cfg.recycler != null) ''
@@ -124,6 +159,17 @@
         *",$op_uid,"*) ;;
         *) export FLEET_OPERATOR_UIDS="''${FLEET_OPERATOR_UIDS:+$FLEET_OPERATOR_UIDS,}$op_uid" ;;
       esac
+    ''}
+    ${lib.optionalString (cfg.operatorRepoGrants != []) ''
+      # A subshell: the hub must not inherit this umask for its socket.
+      (
+        umask 077
+        ${pkgs.jq}/bin/jq -cn --arg op_uid "$op_uid" \
+          --slurpfile base ${baseRoutePolicy} \
+          --slurpfile operator ${operatorRepoGrantsFile} \
+          -f ${routePolicyMerge} > /run/fleet-hub/route-policy.json
+      )
+      export FLEET_HUB_ROUTE_POLICY="/run/fleet-hub/route-policy.json"
     ''}
     exec ${cfg.package}/bin/fleet-hub
   '';
@@ -246,6 +292,44 @@ in {
         Hub route policy JSON (`FLEET_HUB_ROUTE_POLICY`): the grants that
         allow `route_dispatch`; without it the hub refuses every such request.
         Copied to the world-readable Nix store: it must not contain secrets.
+      '';
+    };
+
+    operatorRepoGrants = mkOption {
+      type = types.listOf (types.submodule {
+        options = {
+          projectScope = mkOption {
+            type = types.str;
+            description = "Exact project scope the grant applies to.";
+          };
+          model = mkOption {
+            type = types.str;
+            description = "`provider/model` that routed tasks use.";
+          };
+          repos = mkOption {
+            type = types.listOf types.str;
+            description = "Repo IDs of `services.fleetGitService.repos`; no wildcards.";
+          };
+          refs = mkOption {
+            type = types.listOf types.str;
+            description = "Refs allowed in each listed repo: exact refs or `/*` namespaces.";
+          };
+          maxTasksPer24h = mkOption {
+            type = types.ints.positive;
+            description = ''
+              Daily route limit. The hub has one limit per UID for the whole
+              policy, so the smallest of all these values and the one in
+              `routePolicyJson` applies to every client.
+            '';
+          };
+        };
+      });
+      default = [];
+      description = ''
+        `repo-workspace` route grants for the `fleet-operator` UID only, merged
+        with `routePolicyJson` at hub start into
+        `/run/fleet-hub/route-policy.json`. Requires `dedicatedOperatorUser`
+        and `enableArtifacts`.
       '';
     };
 
@@ -400,6 +484,34 @@ in {
       {
         assertion = !cfg.enableArtifacts || (config.services.fleetGitService.enable or false);
         message = "services.fleetHub: enableArtifacts = true requires services.fleetGitService.enable = true.";
+      }
+      {
+        assertion =
+          cfg.routePolicyJson
+          == null
+          || lib.all
+          (grant: !(lib.elem "repo-workspace" grant.taskClasses) || lib.elem grant.uid cfg.operatorUids)
+          (builtins.fromJSON (builtins.readFile cfg.routePolicyJson)).grants;
+        message = "services.fleetHub: routePolicyJson repo-workspace grants may only target operatorUids or operatorRepoGrants.";
+      }
+      {
+        assertion = cfg.operatorRepoGrants == [] || cfg.dedicatedOperatorUser;
+        message = "services.fleetHub: operatorRepoGrants requires dedicatedOperatorUser = true.";
+      }
+      {
+        assertion = cfg.operatorRepoGrants == [] || cfg.enableArtifacts;
+        message = "services.fleetHub: operatorRepoGrants requires enableArtifacts = true.";
+      }
+      {
+        assertion = lib.all (grant: lib.all (id: (config.services.fleetGitService.repos or {}) ? ${id}) grant.repos) cfg.operatorRepoGrants;
+        message = "services.fleetHub: operatorRepoGrants references unknown repoId (see services.fleetGitService.repos).";
+      }
+      {
+        assertion =
+          lib.all
+          (grant: grant.repos != [] && grant.refs != [] && !(lib.any (lib.hasInfix "*") grant.repos))
+          cfg.operatorRepoGrants;
+        message = "services.fleetHub: every operatorRepoGrants entry needs non-empty repos and refs, without `*` in repos.";
       }
     ];
 

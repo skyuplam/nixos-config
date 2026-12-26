@@ -20,6 +20,12 @@
   hubCfg = config.services.fleetHub;
 
   socketPath = "/run/fleet-git-service/git.sock";
+  # Canonical absolute path with no whitespace, `:` or `%`, so that one value
+  # stays exactly one mount in BindReadOnlyPaths=.
+  isRepoPath = p:
+    builtins.match "(/[A-Za-z0-9._-]+)+" p
+    != null
+    && !(lib.any (s: s == "." || s == "..") (lib.splitString "/" p));
   memorySizeType = types.strMatching "[1-9][0-9]*[KMG]";
 
   # Resolve fleet-hub's numeric UID at start so the service accepts that exact
@@ -58,6 +64,19 @@ in {
       description = "Immutable pi-config `fleet-git-service` package (`bin/fleet-git-service`).";
     };
 
+    repos = mkOption {
+      type = types.attrsOf types.str;
+      default = {};
+      example = {demo = "/srv/demo";};
+      description = ''
+        Read-only operator allowlist mapping `repoId` to the canonical host
+        directory of a repository a job may snapshot
+        (`FLEET_GIT_SERVICE_REPOS`). Each directory is bound read-only into the
+        job; it must be readable by the job's dynamic user. `/home` stays empty
+        apart from listed directories.
+      '';
+    };
+
     socketPath = mkOption {
       type = types.str;
       default = socketPath;
@@ -69,6 +88,12 @@ in {
       type = types.ints.between 1 32;
       default = 4;
       description = "Jobs that may run at once; further connections are refused.";
+    };
+
+    backlog = mkOption {
+      type = types.ints.between 1 32;
+      default = 8;
+      description = "Listen queue length (`Backlog=`) of the service socket.";
     };
 
     memoryMax = mkOption {
@@ -106,6 +131,14 @@ in {
         assertion = cfg.package != null;
         message = "services.fleetGitService: package is required (update pi-config input to a revision providing fleet-git-service).";
       }
+      {
+        assertion = lib.all (id: builtins.match "[a-z0-9][a-z0-9._-]{0,63}" id != null) (lib.attrNames cfg.repos);
+        message = "services.fleetGitService.repos: every repoId must match ^[a-z0-9][a-z0-9._-]{0,63}$.";
+      }
+      {
+        assertion = lib.all isRepoPath (lib.attrValues cfg.repos);
+        message = "services.fleetGitService.repos: every path must be a canonical absolute path other than /, using only [A-Za-z0-9._-] segments.";
+      }
     ];
 
     users.groups.fleet-hub-git = {};
@@ -120,20 +153,18 @@ in {
       };
     };
 
-    systemd.sockets.fleet-git-service = {
+    systemd.sockets.fleet-git-service = import ../../lib/mkFleetSocket.nix {
       description = "Fleet Git bundle service socket";
-      wantedBy = ["sockets.target"];
-      socketConfig = {
-        ListenStream = cfg.socketPath;
-        Accept = true;
-        SocketUser = "root";
-        SocketGroup = "fleet-hub-git";
-        SocketMode = "0660";
+      listenStream = cfg.socketPath;
+      socketGroup = "fleet-hub-git";
+      inherit (cfg) maxConnections backlog;
+      socketMode = "0660";
+      removeOnStop = true;
+      extraSocketConfig = {
         DirectoryMode = "0750";
         # DirectoryMode= alone leaves the directory root:root, which the hub
         # cannot enter. Make it before the socket is bound.
         ExecStartPre = "${pkgs.coreutils}/bin/install -d -m 0750 -o root -g fleet-hub-git -- ${dirOf cfg.socketPath}";
-        MaxConnections = cfg.maxConnections;
         MaxConnectionsPerSource = cfg.maxConnections;
         # A burst of jobs must not fail the socket; MaxConnections bounds them.
         TriggerLimitIntervalSec = 0;
@@ -142,6 +173,9 @@ in {
 
     systemd.services."fleet-git-service@" = {
       description = "Fleet Git bundle job";
+      environment = lib.optionalAttrs (cfg.repos != {}) {
+        FLEET_GIT_SERVICE_REPOS = builtins.toJSON cfg.repos;
+      };
       serviceConfig =
         hubCfg.hardening
         // {
@@ -181,6 +215,12 @@ in {
           TimeoutStartSec = "15s";
           TimeoutStopSec = "5s";
           UMask = "0077";
+        }
+        // lib.optionalAttrs (cfg.repos != {}) {
+          # ProtectHome=true would also hide bound repositories under /home; an
+          # empty tmpfs exposes only the allowlisted ones.
+          ProtectHome = "tmpfs";
+          BindReadOnlyPaths = lib.attrValues cfg.repos;
         };
     };
   };
