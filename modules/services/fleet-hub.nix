@@ -296,9 +296,9 @@ in {
         by a size-bounded `nosuid,nodev,noexec` kernel `tmpfs` mount for Git
         bundle staging and verified snapshots.
 
-        The hub then runs Git on worker-supplied bundles as its own user, with
-        access to the network, worker SSH keys and database. Leave this off
-        until Git runs in a separate, isolated service (pi-config ADR 0008).
+        The hub runs no Git on worker-supplied bundles: it hands them to the
+        isolated per-job service of `./fleet-git-service.nix`, which
+        `services.fleetGitService.enable` must turn on (pi-config ADR 0008).
       '';
     };
 
@@ -326,8 +326,8 @@ in {
       type = types.strMatching "[1-9][0-9]*[KMG]";
       default = "1G";
       description = ''
-        cgroup `MemoryMax=` cap for `fleet-hub.service` (bounds Bun and the
-        concurrent `git index-pack` / `fast-import` subprocesses).
+        cgroup `MemoryMax=` cap for `fleet-hub.service` (bounds Bun and its
+        `ssh` subprocesses).
       '';
     };
 
@@ -397,6 +397,10 @@ in {
         assertion = cfg.inputBundleRoot == null || cfg.enableArtifacts;
         message = "services.fleetHub: inputBundleRoot requires enableArtifacts = true.";
       }
+      {
+        assertion = !cfg.enableArtifacts || (config.services.fleetGitService.enable or false);
+        message = "services.fleetHub: enableArtifacts = true requires services.fleetGitService.enable = true.";
+      }
     ];
 
     # Kernel-enforced size bound for artifact staging: a runaway bundle fills
@@ -432,7 +436,7 @@ in {
         fleet-hub = {
           isSystemUser = true;
           group = "fleet-hub";
-          extraGroups = ["fleet-hub-llm"];
+          extraGroups = ["fleet-hub-llm"] ++ lib.optional cfg.enableArtifacts "fleet-hub-git";
           description = "Fleet hub (holds the worker SSH keys)";
           home = hubStateDir;
           shell = "${pkgs.shadow}/bin/nologin";
@@ -494,8 +498,10 @@ in {
     systemd.services.fleet-hub = {
       description = "Fleet hub";
       wantedBy = ["multi-user.target"];
-      after = ["fleet-llm-proxy.service" "network-online.target" "sops-install-secrets.service"];
-      requires = ["fleet-llm-proxy.service"];
+      after =
+        ["fleet-llm-proxy.service" "network-online.target" "sops-install-secrets.service"]
+        ++ lib.optional cfg.enableArtifacts "fleet-git-service.socket";
+      requires = ["fleet-llm-proxy.service"] ++ lib.optional cfg.enableArtifacts "fleet-git-service.socket";
       wants = ["network-online.target"];
 
       # The hub spawns `ssh` to reach workers.
@@ -520,6 +526,7 @@ in {
         }
         // lib.optionalAttrs cfg.enableArtifacts {
           FLEET_ARTIFACT_DIR = hubArtifactDir;
+          FLEET_GIT_SERVICE_SOCKET = config.services.fleetGitService.socketPath;
         }
         // lib.optionalAttrs (cfg.inputBundleRoot != null) {
           FLEET_INPUT_BUNDLE_ROOT = cfg.inputBundleRoot;
@@ -541,14 +548,14 @@ in {
             else "${cfg.package}/bin/fleet-hub";
           User = "fleet-hub";
           Group = "fleet-hub";
-          SupplementaryGroups = ["fleet-hub-llm"];
+          SupplementaryGroups = ["fleet-hub-llm"] ++ lib.optional cfg.enableArtifacts "fleet-hub-git";
           # PID 1 creates/chowns the artifacts dir (the tmpfs mount root) to
           # fleet-hub:fleet-hub 0700 before the unprivileged hub starts.
           StateDirectory = ["fleet-hub" "fleet-hub/receipts"] ++ lib.optional cfg.enableArtifacts "fleet-hub/artifacts";
           StateDirectoryMode = "0700";
           ReadWritePaths = lib.optional cfg.enableArtifacts hubArtifactDir;
           ReadOnlyPaths = lib.optional (cfg.inputBundleRoot != null) cfg.inputBundleRoot;
-          # Git parser / subprocess isolation (index-pack, fast-import, ssh).
+          # Resource bounds for the hub and its `ssh` subprocesses.
           MemoryMax = cfg.hubMemoryMax;
           CPUQuota = cfg.hubCpuQuota;
           TasksMax = 64;

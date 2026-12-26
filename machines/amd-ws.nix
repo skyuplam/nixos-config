@@ -57,6 +57,13 @@
   # Roll back: drain, set `false`, rebuild.
   enableFleetAutoRoute = true;
 
+  # Default-off artifact staging. All Git work on worker-supplied bundles then
+  # runs in the isolated `fleet-git-service` (pi-config ADR 0008), so this needs
+  # a pi-config input with that package.
+  # Enable: drain, set `true`, rebuild.
+  # Roll back: drain, set `false`, rebuild.
+  enableFleetArtifacts = false;
+
   # Exact numeric UID of `terrencelam` (check with `id -u terrencelam`), and the
   # Vertex model that routed tasks run on.
   fleetClientUid = 1000;
@@ -162,6 +169,7 @@ in {
     ./hardware/amd-ws.nix
     ./linux-shared.nix
     ./disko-config-ws.nix
+    ../modules/services/fleet-git-service.nix
     ../modules/services/fleet-hub.nix
     ../modules/services/fleet-recycler.nix
     ./tlamini-host.nix
@@ -377,9 +385,7 @@ in {
     dedicatedOperatorUser = true;
     operatorUids = [];
 
-    # Keep off: the hub would run Git on worker-supplied bundles next to its
-    # SSH keys and database. pi-config ADR 0008 lists what must exist first.
-    enableArtifacts = false;
+    enableArtifacts = enableFleetArtifacts;
 
     # Key names must match [A-Za-z0-9_-]{1,64}; string paths (NOT Nix path literals):
     sshKeyFiles =
@@ -390,6 +396,8 @@ in {
         fleet_tlamini_ssh = config.sops.secrets.fleet-tlamini-worker-key.path;
       };
   };
+
+  services.fleetGitService.enable = enableFleetArtifacts;
 
   # `sudo -u fleet-operator` asks for the password every time. Keep it without
   # a NOPASSWD rule.

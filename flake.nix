@@ -151,6 +151,14 @@
           piConfig = inputs.pi-config;
           piAgent = inputs.pi-agent;
         };
+      }
+      # A real-systemd test as above; also runs without KVM, slowly. Older
+      # pi-config revisions have no Git service.
+      // nixpkgs.lib.optionalAttrs (builtins.pathExists "${inputs.pi-config}/fleet/git-service/main.ts") {
+        fleet-git-service = import ./machines/test-fleet-git-service.nix {
+          nixpkgsSource = nixpkgs.outPath;
+          piConfig = inputs.pi-config;
+        };
       };
   };
 }

@@ -109,6 +109,9 @@ mkdir -p -- "$fixture/machines/sandboxvm/windows"
 cp -- machines/sandboxvm/windows/install-vm.nix "$fixture/machines/sandboxvm/windows/"
 cp -- lib/ed25519.nix "$fixture/lib/"
 cp -- modules/services/{fleet-hub,fleet-recycler}.nix "$fixture/modules/services/"
+if [[ -f modules/services/fleet-git-service.nix ]]; then
+  cp -- modules/services/fleet-git-service.nix "$fixture/modules/services/"
+fi
 for key in worker agent admin host; do
   ssh-keygen -q -t ed25519 -N '' -C fixture -f "$T/$key" || fail 'could not generate public key fixture'
   cp -- "$T/$key.pub" "$fixture/$key.pub"
@@ -153,7 +156,7 @@ let
     nix-secrets = import ./nix-secrets.nix caseName;
     pi-config = {
       __toString = _: source;
-      packages.${system} = { fleet-runtime = package; fleet-cli = package; };
+      packages.${system} = { fleet-runtime = package; fleet-cli = package; fleet-git-service = package; };
     };
   };
   eval = modules: (lib.evalModules { inherit modules; specialArgs = { inherit inputs lib pkgs; }; }).config;
@@ -179,12 +182,16 @@ let
   linux = args@{ config, ... }: let
     host = import ./machines/amd-ws.nix (args // { inherit pkgs lib inputs; });
     recycler = ./modules/services/fleet-recycler.nix;
+    gitService = ./modules/services/fleet-git-service.nix;
+    hasGitService = builtins.pathExists gitService;
   in {
     # Keep the host's actual Fleet definitions and module import. Exclude
     # unrelated hardware, desktop, personal and microVM configuration.
-    imports = assert builtins.elem recycler host.imports; [ recycler ];
+    imports = assert builtins.elem recycler host.imports;
+      [ recycler ] ++ lib.optionals hasGitService (assert builtins.elem gitService host.imports; [ gitService ]);
     inherit (host) assertions sops;
-    services = { inherit (host.services) fleetHub fleetRecycler; };
+    services = { inherit (host.services) fleetHub fleetRecycler; }
+      // lib.optionalAttrs hasGitService { inherit (host.services) fleetGitService; };
     microvm.vms = lib.optionalAttrs (caseName != "missing-vm") { fleet-fixture = {}; };
   };
   linuxOptions = {
@@ -198,6 +205,7 @@ let
       systemd.package = opt types.package pkgs.systemd;
       systemd.services = attrs;
       systemd.sockets = attrs;
+      systemd.slices = attrs;
       systemd.mounts = opt (types.listOf types.raw) [];
       sops.secrets = opt (types.attrsOf (types.submodule ({ name, ... }: {
         options = {
@@ -230,6 +238,26 @@ let
       operatorUids = builtins.genList (n: 1001 + n) operatorCount;
     } // lib.optionalAttrs (flag != null) { dedicatedOperatorUser = flag; };
     services.fleetRecycler = { enable = recycler; workerId = "fleet-fixture"; vmName = "fleet-fixture"; };
+  } ];
+  artifactHub = {
+    enable = true;
+    vertexCredentialsFile = "/fixture/vertex";
+    vertexProject = "fixture-project";
+    allowedModelsJson = ./host.pub;
+    workersJson = ./host.pub;
+    allowedClientUids = [ 1000 ];
+  };
+  gitServiceCase = hub: artifacts: enabled: gitPackage: eval [ linuxOptions ./modules/services/fleet-git-service.nix {
+    services.fleetHub = artifactHub // { enable = hub; enableArtifacts = artifacts; };
+    services.fleetGitService = {
+      enable = enabled;
+      package = gitPackage;
+      maxConnections = 2;
+      memoryMax = "128M";
+      sliceMemoryMax = "256M";
+      tasksMax = 32;
+      runtimeMaxSec = 15;
+    };
   } ];
   summary = cfg: let
     proxy = cfg.systemd.services.fleet-llm-proxy;
@@ -335,6 +363,36 @@ in {
     environment = hub.environment;
     coreutils = toString pkgs.coreutils;
     inherit direct;
+  };
+  artifactRequiresGit = failed (eval [ linuxOptions ./modules/services/fleet-hub.nix {
+    services.fleetHub = artifactHub // { enableArtifacts = true; };
+  } ]);
+  gitService = let
+    cfg = gitServiceCase true true true package;
+    unit = cfg.systemd.services."fleet-git-service@";
+    hub = cfg.systemd.services.fleet-hub;
+    socket = cfg.systemd.sockets.fleet-git-service;
+  in {
+    errors = failed cfg;
+    disabled = failed (gitServiceCase true true false package);
+    noHub = failed (gitServiceCase false false true package);
+    noPackage = failed (gitServiceCase true false true null);
+    groupExists = cfg.users.groups ? fleet-hub-git;
+    hubGroups = cfg.users.users.fleet-hub.extraGroups;
+    hubEnvironment = hub.environment;
+    hubSupplementaryGroups = hub.serviceConfig.SupplementaryGroups;
+    inherit (hub) after requires;
+    inherit (socket) socketConfig wantedBy;
+    inherit (cfg.systemd.slices.fleet-git-service) sliceConfig;
+    service = unit.serviceConfig;
+    serviceEnvironment = unit.environment or {};
+    launcher = drvOf unit.serviceConfig.ExecStart;
+  };
+  amdArtifacts = {
+    errors = failed ws;
+    inherit (ws.services.fleetHub) enableArtifacts;
+    gitEnabled = ws.services.fleetGitService.enable or false;
+    inherit (ws.systemd.services.fleet-hub) environment;
   };
   amdOperator = {
     dedicatedOperatorUser = ws.services.fleetHub.dedicatedOperatorUser or false;
@@ -1529,6 +1587,74 @@ auto_route_gates() {
   done
   pass 'auto-routing prerequisites: independently missing recycler, workspace, the route file, or daily-limit support'
 }
+artifact_requires_git() {
+  evaluate "$fixture" "$T/no-runtime" good artifactRequiresGit | jq -e '
+    . == ["services.fleetHub: enableArtifacts = true requires services.fleetGitService.enable = true."]
+  ' >/dev/null || fail 'enableArtifacts must assert when fleetGitService is absent'
+  pass 'hub artifacts require the Git service'
+}
+git_service_contract() {
+  local cfg=$T/git-service.json launcher state=$T/git-service-on
+  [[ -f $fixture/modules/services/fleet-git-service.nix ]] || fail 'missing modules/services/fleet-git-service.nix'
+  evaluate "$fixture" "$T/no-runtime" good gitService > "$cfg" || fail 'Git service module evaluation'
+  jq -e '
+    .errors == [] and
+    .disabled == ["services.fleetHub: enableArtifacts = true requires services.fleetGitService.enable = true."] and
+    .noHub == ["services.fleetGitService requires services.fleetHub.enable = true."] and
+    .noPackage == ["services.fleetGitService: package is required (update pi-config input to a revision providing fleet-git-service)."] and
+    .groupExists and (.hubGroups | index("fleet-hub-git")) != null and
+    (.hubSupplementaryGroups | index("fleet-hub-git")) != null and
+    (.after | index("fleet-git-service.socket")) != null and
+    (.requires | index("fleet-git-service.socket")) != null and
+    .hubEnvironment.FLEET_GIT_SERVICE_SOCKET == "/run/fleet-git-service/git.sock" and
+    .hubEnvironment.FLEET_ARTIFACT_DIR == "/var/lib/fleet-hub/artifacts" and
+    (.hubEnvironment | has("FLEET_GIT_BIN") | not) and (.serviceEnvironment | has("FLEET_GIT_BIN") | not) and
+    (.wantedBy | index("sockets.target")) != null and
+    (.socketConfig | contains({ListenStream:"/run/fleet-git-service/git.sock", Accept:true,
+      SocketUser:"root", SocketGroup:"fleet-hub-git", SocketMode:"0660", DirectoryMode:"0750",
+      MaxConnections:2, MaxConnectionsPerSource:2, TriggerLimitIntervalSec:0}) and
+      (.ExecStartPre | test("^/nix/store/[a-z0-9]+-coreutils[^/ ]*/bin/install -d -m 0750 -o root -g fleet-hub-git -- /run/fleet-git-service$"))) and
+    (.sliceConfig | contains({MemoryMax:"256M", MemorySwapMax:"0", TasksMax:256, CPUQuota:"200%"})) and
+    (.service | (has("User") or has("Group") | not) and
+      ((.Environment // [] | tostring) | contains("FLEET_GIT_BIN") | not) and
+      .PrivatePIDs == true and .KeyringMode == "private" and
+      .TemporaryFileSystem == "/run/fleet-git-service-jobs:ro" and
+      contains({DynamicUser:true, Slice:"fleet-git-service.slice", StandardInput:"socket",
+        StandardOutput:"socket", StandardError:"journal", RuntimeDirectory:"fleet-git-service-jobs/%i",
+        RuntimeDirectoryMode:"0700", PrivateNetwork:true, PrivateTmp:true, PrivateDevices:true, PrivateIPC:true,
+        ProtectSystem:"strict", ProtectHome:true, ProtectProc:"invisible", ProcSubset:"pid",
+        NoNewPrivileges:true, RestrictNamespaces:true, LockPersonality:true, RestrictSUIDSGID:true,
+        CapabilityBoundingSet:"", AmbientCapabilities:"", ProtectKernelTunables:true, ProtectKernelModules:true,
+        ProtectKernelLogs:true, ProtectControlGroups:true, ProtectClock:true, ProtectHostname:true,
+        RestrictRealtime:true, RemoveIPC:true, SystemCallArchitectures:"native", SystemCallErrorNumber:"EPERM",
+        MemoryMax:"128M", MemorySwapMax:"0", TasksMax:32, LimitNOFILE:256, RuntimeMaxSec:15,
+        KillMode:"control-group", TimeoutStartSec:"15s", TimeoutStopSec:"5s", UMask:"0077"}) and
+      .RestrictAddressFamilies == ["AF_UNIX"] and
+      (.InaccessiblePaths | sort) == (["-/var/lib/fleet-hub", "-/run/fleet-hub", "-/run/fleet-llm-proxy",
+        "-/run/fleet-git-service", "-/run/credentials"] | sort) and
+      (.SystemCallFilter | if type == "array" then . else split("\n") end |
+        map((startswith("~")) as $deny | sub("^~"; "") |
+          [splits("\\s+") | select(length > 0) | if $deny then "~" + . else . end]) | add | sort) ==
+        (["@system-service", "~@privileged", "~@resources", "~@mount", "~@reboot", "~@swap",
+          "~@raw-io", "~@debug", "~@obsolete"] | sort))
+  ' "$cfg" >/dev/null || fail 'Git service assertions, hub/socket wiring, or sandbox options'
+  launcher=$(jq -er .launcher "$cfg")
+  script_from_drv "$launcher" > "$T/git-service-launcher" || fail 'cannot read Git service launcher'
+  if grep -Fq 'FLEET_GIT_BIN' "$T/git-service-launcher"; then fail 'module launcher must not set FLEET_GIT_BIN'; fi
+
+  evaluate "$T/f000" "$T/no-runtime" good amdArtifacts | jq -e '
+    .errors == [] and .enableArtifacts == false and .gitEnabled == false and
+    (.environment | has("FLEET_GIT_SERVICE_SOCKET") or has("FLEET_ARTIFACT_DIR") or has("FLEET_GIT_BIN") | not)
+  ' >/dev/null || fail 'amd-ws must leave artifacts and the Git service disabled by default'
+  cp -R -- "$T/f000" "$state"
+  force_toggle "$state/machines/amd-ws.nix" enableFleetArtifacts 1
+  evaluate "$state" "$T/no-runtime" good amdArtifacts | jq -e '
+    .errors == [] and .enableArtifacts and .gitEnabled and
+    .environment.FLEET_GIT_SERVICE_SOCKET == "/run/fleet-git-service/git.sock" and
+    (.environment | has("FLEET_GIT_BIN") | not)
+  ' >/dev/null || fail 'amd-ws artifact toggle must enable both services'
+  pass 'Git service assertions, socket and slice limits, hub wiring, hardening, and host toggle'
+}
 workspace_parser() {
   local state=$T/workspace-parser
   workspace_state "$state" 1 1
@@ -1639,6 +1765,8 @@ check 'path guard' guard_test
 check 'Ed25519 grammar' nix_keys
 check 'hub providers' provider_config
 check 'hub credential paths' credential_paths
+check 'hub artifact prerequisite' artifact_requires_git
+check 'Git service assertions and wiring' git_service_contract
 check 'dedicated operator user (default)' dedicated_disabled default
 check 'dedicated operator user (explicit false)' dedicated_disabled off
 check 'dedicated operator user (without recycler)' dedicated_launcher standalone 1
