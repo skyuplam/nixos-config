@@ -2,12 +2,7 @@
   isWSL,
   inputs,
   ...
-}: {
-  config,
-  lib,
-  pkgs,
-  ...
-}: {
+}: {...}: {
   imports = [
     (import ./linux-desktop.nix {
       inherit inputs;

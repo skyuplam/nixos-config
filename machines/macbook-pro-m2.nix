@@ -1,4 +1,4 @@
-{pkgs, ...}: {
+{...}: {
   imports = [./tart-host.nix ./tlamini-host.nix];
 
   # Give Tart's VirtioFS shares headroom in the host-wide file and vnode tables

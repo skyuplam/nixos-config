@@ -1,4 +1,4 @@
-{config, ...}: {
+{...}: {
   imports = [
     ./hardware/vm-aarch64-utm.nix
     ./linux-shared.nix

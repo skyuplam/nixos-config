@@ -3,8 +3,6 @@
   inputs,
   ...
 }: {
-  config,
-  lib,
   pkgs,
   ...
 }: {

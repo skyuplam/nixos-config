@@ -5,12 +5,13 @@ export GIT_OPTIONAL_LOCKS=0 LC_ALL=C
 if [[ -n ${CI:-} ]]; then : "${REQUIRE_STRACE=1}"; fi
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
-readonly REPO_ROOT="$(pwd -P)"
+REPO_ROOT=$(pwd -P)
+readonly REPO_ROOT
 source "$REPO_ROOT/machines/sandboxvm/test-lib.sh"
 require_non_root
 init_test_workspace sandboxvm-share-test 1
 
-nix_test() { NIX_PATH= nix --extra-experimental-features 'nix-command flakes' "$@"; }
+nix_test() { NIX_PATH='' nix --extra-experimental-features 'nix-command flakes' "$@"; }
 
 # Run independent contract checks in subshells with errexit still active.
 check_contract() {
@@ -342,7 +343,9 @@ test_nix_assertions() (
 }
 NIX
   } > "$fixture/flake.nix"
-  export SANDBOXVM_TEST_REPO=$REPO_ROOT SANDBOXVM_TEST_PATHS=$runtime SANDBOXVM_TEST_UID="$(id -u)"
+  local uid
+  uid=$(id -u)
+  export SANDBOXVM_TEST_REPO=$REPO_ROOT SANDBOXVM_TEST_PATHS=$runtime SANDBOXVM_TEST_UID=$uid
   nix_test eval --impure --no-update-lock-file --json "path:$fixture#checksForTest" > "$tmp/eval.json" \
     || fail 'NixOS evaluation failed'
   jq -e '.lean | .fixture as $lean |
@@ -546,7 +549,7 @@ NIX
     grep -Fq -- "$socket" "$script" || fail "cannot locate Windows $share socket in built waiter"
     # Relocate only the socket path. Do not start a VM, touch a live /run
     # socket or let the artifact change permissions outside this fixture.
-    sed "s|/run/sandboxvm-win-agent/virtiofs-$share[.]sock|$work/socket|g" "$script" > "$fixture"
+    sed "s|/run/sandboxvm-win-agent/virtiofs-${share}[.]sock|$work/socket|g" "$script" > "$fixture"
     bash -n -- "$fixture" || fail "built Windows $share socket waiter does not parse"
     cat > "$work/bin/chgrp" <<'SH'
 #!/usr/bin/env bash
@@ -1011,7 +1014,7 @@ SH
   # Inject findmnt JSON, optional stat results, and private procfs in a copy of the built guard.
   # Neither simulator changes the host mount table or starts a virtiofsd.
   local fake_proc=$tmp/proc simulated_guard=$tmp/sim-guard
-  local SIM_STAT= SIM_LIST_OVERRIDE=
+  local SIM_STAT='' SIM_LIST_OVERRIDE=''
   local -a sim_runner=()
   mkdir -p -- "$tmp/mount-shim" "$fake_proc"
   awk -v proc="$fake_proc" '
@@ -1158,7 +1161,7 @@ SH
       case $case_name in
         trusted|symlink) mode=trusted; target=$pi; other=$input ;;
         writable*) mode=writable; target=$input; other=$pi ;;
-        *) mode=readonly; target=$input; other=$pi ;;
+        *) mode='readonly'; target=$input; other=$pi ;;
       esac
       printf 'pinned fixture bytes\n' > "$target/file"
       actual=$target
@@ -1469,14 +1472,14 @@ SH
     }
     run_linux_wrapper_case() {
       local -a args=(--socket-path=/run/test-virtiofs.sock --cache=never)
-      local target= mode= expected_ro=0 expected_shared=0 status
+      local target='' mode='' expected_ro=0 expected_shared=0 status
       case $case_name in
         linux-input) target=$runtime/linux-input; mode=writable ;;
         linux-shared-input) target=$runtime/linux-input; mode=writable; expected_shared=1 ;;
         linux-shared-pi) target=$linux_pi; mode=writable ;;
         linux-pi) target=$linux_pi; mode=writable ;;
-        linux-gcloud) target=$runtime/linux-gcloud; mode=readonly ;;
-        linux-hostkey) target=$runtime/linux-hostkey; mode=readonly ;;
+        linux-gcloud) target=$runtime/linux-gcloud; mode='readonly' ;;
+        linux-hostkey) target=$runtime/linux-hostkey; mode='readonly' ;;
         swap) target=$runtime/linux-input; mode=writable ;;
         store) args+=(--shared-dir=/nix/store --readonly) ;;
         unexpected) target=$runtime/unconfigured ;;
@@ -1925,7 +1928,7 @@ SH
       write_mounts '0:1' / / ext4
       write_daemon "$exe_dir/virtiofsd" "--shared-dir=$export_dir"
       if command -v strace > /dev/null 2>&1 && strace -qq -e trace=open,openat,openat2 -o "$trace" true; then
-        local -a sim_runner=(strace -f -qq -e trace=open,openat,openat2 -s 4096 -o "$trace")
+        local -a sim_runner=(strace -f -qq -e 'trace=open,openat,openat2' -s 4096 -o "$trace")
         run_sim_pair trusted || fail 'injected /proc: non-owned PID caused guard rejection'
         grep -Fq -- "\"$pid_dir/cmdline\"" "$trace" || fail 'trace did not observe the owned PID positive control'
         grep -Fq -- "\"$foreign_pid/cmdline\"" "$trace" || trace_status=$?

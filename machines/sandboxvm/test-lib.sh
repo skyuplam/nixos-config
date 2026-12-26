@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared workspace and diagnostics for the sandboxvm Bash tests.
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 pass() { printf 'PASS: %s\n' "$*"; }

@@ -148,19 +148,14 @@ in {
     # On a stopped VM the command returns at once, so a flood could reach
     # TriggerLimit and fail the socket until `systemctl reset-failed` and start.
     # Only root and the recycler can do that, and it only stops recycling.
-    systemd.sockets.fleet-vm-restart = {
+    systemd.sockets.fleet-vm-restart = import ../../lib/mkFleetSocket.nix {
       description = "Restart requests for the Fleet worker VM";
-      wantedBy = ["sockets.target"];
-      listenStreams = [restartSocket];
-      socketConfig = {
-        Accept = true;
-        SocketUser = "root";
-        SocketGroup = "fleet-recycler";
-        SocketMode = "0660";
-        MaxConnections = 1;
-        Backlog = 4;
-        RemoveOnStop = true;
-      };
+      listenStream = restartSocket;
+      socketGroup = "fleet-recycler";
+      maxConnections = 1;
+      backlog = 4;
+      socketMode = "0660";
+      removeOnStop = true;
     };
 
     # Runs as root: one fixed command, no shell, no specifiers, nothing read

@@ -9,17 +9,14 @@
     ${inputs.nix-secrets.sandboxvmFleet.guestAddress} ${inputs.nix-secrets.sandboxvmFleet.sshHostPublicKey}
   '';
 
-  # Default-on Copilot upstream for the Fleet LLM proxy. Draining and the
-  # microVM restart after a pi-config update: machines/tlamini.md, section 7.
-  # Enable: add a dedicated Copilot OAuth refresh token as `fleet-copilot-oauth`
-  # in the nix-secrets sops file, confirm the two model IDs below with the
-  # Copilot account, drain, set `true`, rebuild.
-  # Roll back: drain, set `false`, rebuild.
-  enableFleetCopilot = true;
+  # Checked-in values are in `fleet.host` below.
+  enableFleetCopilot = config.fleet.host.copilot;
+  enableFleetTlamini = config.fleet.host.tlamini;
+  enableFleetAutoRecycle = config.fleet.host.autoRecycle;
+  enableFleetWorkspaceTools = config.fleet.host.workspaceTools;
+  enableFleetAutoRoute = config.fleet.host.autoRoute;
+  enableFleetArtifacts = config.fleet.host.artifacts;
 
-  # Default-off `tlamini` canary worker: machines/tlamini.md, section 7.
-  # Enable it on tlamini first. Independent of `enableFleetCopilot`.
-  enableFleetTlamini = true;
   fleetTlaminiHost = inputs.nix-secrets.tlamini.host or "tlamini";
   # The hub's host alias grammar (pi-config fleet/transport-ssh/ssh-argv.ts). A
   # value outside it stops the shared hub at startup.
@@ -31,38 +28,6 @@
   fleetTlaminiKnownHosts = pkgs.writeText "fleet-tlamini-known-hosts" ''
     ${lib.optionalString fleetTlaminiHostValid "${fleetTlaminiHost} ${inputs.nix-secrets.tlamini.sshHostPublicKey or ""}"}
   '';
-
-  # Automatic recycling of `fleet-linux` (pi-config ADR 0009): after
-  # each task its VM restarts and the worker is available again. `tlamini` stays
-  # manual. While on, `fleet confirm fleet-linux` is refused.
-  # Enable: drain, set `true`, rebuild.
-  # Roll back: drain, set `false`, rebuild, then recycle by hand.
-  enableFleetAutoRecycle = true;
-
-  # Workspace tools for `fleet-linux`: its tasks may then use Pi's
-  # file and shell tools inside the guest. `tlamini` never has them. Needs
-  # `enableFleetAutoRecycle` and a pi-config input with the tool catalog:
-  # machines/tlamini.md, section 7.
-  # Enable: drain, set `true`, rebuild.
-  # Roll back: drain, set `false`, rebuild.
-  enableFleetWorkspaceTools = true;
-
-  # Automatic routing: a Pi session of `terrencelam` with `FLEET_AUTO_ROUTE=1`
-  # sends a task to a worker chosen by platform, with no approval step. Only
-  # `fleet-linux` takes such tasks, at most 500 per user in any 24 hours. Needs
-  # `enableFleetAutoRecycle`, `enableFleetWorkspaceTools` and a pi-config input
-  # whose fleet/hub/route.ts has `maxTasksPer24h`: machines/tlamini.md,
-  # section 7.
-  # Enable: drain, set `true`, rebuild.
-  # Roll back: drain, set `false`, rebuild.
-  enableFleetAutoRoute = true;
-
-  # Default-off artifact staging. All Git work on worker-supplied bundles then
-  # runs in the isolated `fleet-git-service` (pi-config ADR 0008), so this needs
-  # a pi-config input with that package.
-  # Enable: drain, set `true`, rebuild.
-  # Roll back: drain, set `false`, rebuild.
-  enableFleetArtifacts = false;
 
   # Exact numeric UID of `terrencelam` (check with `id -u terrencelam`), and the
   # Vertex model that routed tasks run on.
@@ -82,9 +47,12 @@
   '';
 
   ed25519KeyData = import ../lib/ed25519.nix;
-  # First in the pi-config revision that has the hub's platform binding and the
-  # reviewed Copilot upstream.
-  piConfigSupported = builtins.pathExists "${inputs.pi-config}/fleet/llm-proxy/io.ts";
+  # `llmProxy` also stands for the hub's platform binding and the reviewed
+  # Copilot upstream.
+  piCompat = import ../lib/pi-config-compat.nix {
+    inherit lib;
+    piConfig = inputs.pi-config;
+  };
 
   fleetPolicyJson = pkgs.writeText "fleet-llm-policy.json" (builtins.toJSON {
     allowedModels =
@@ -170,11 +138,58 @@ in {
     ./linux-shared.nix
     ./disko-config-ws.nix
     ../modules/services/fleet-git-service.nix
+    ../modules/services/fleet-host-options.nix
     ../modules/services/fleet-hub.nix
     ../modules/services/fleet-recycler.nix
     ./tlamini-host.nix
     ./sandboxvm
   ];
+
+  # This host's Fleet opt-ins; the module defaults are all off.
+  fleet.host = {
+    # Copilot upstream for the Fleet LLM proxy. Draining and the microVM
+    # restart after a pi-config update: machines/tlamini.md, section 7.
+    # Enable: add a dedicated Copilot OAuth refresh token as `fleet-copilot-oauth`
+    # in the nix-secrets sops file, confirm the two model IDs in `fleetPolicyJson`
+    # with the Copilot account, drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild.
+    copilot = lib.mkDefault true;
+
+    # `tlamini` canary worker: machines/tlamini.md, section 7.
+    # Enable it on tlamini first. Independent of `copilot`.
+    tlamini = lib.mkDefault true;
+
+    # Automatic recycling of `fleet-linux` (pi-config ADR 0009): after
+    # each task its VM restarts and the worker is available again. `tlamini`
+    # stays manual. While on, `fleet confirm fleet-linux` is refused.
+    # Enable: drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild, then recycle by hand.
+    autoRecycle = lib.mkDefault true;
+
+    # Workspace tools for `fleet-linux`: its tasks may then use Pi's
+    # file and shell tools inside the guest. `tlamini` never has them. Needs
+    # `autoRecycle` and a pi-config input with the tool catalog:
+    # machines/tlamini.md, section 7.
+    # Enable: drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild.
+    workspaceTools = lib.mkDefault true;
+
+    # Automatic routing: a Pi session of `terrencelam` with `FLEET_AUTO_ROUTE=1`
+    # sends a task to a worker chosen by platform, with no approval step. Only
+    # `fleet-linux` takes such tasks, at most 500 per user in any 24 hours. Needs
+    # `autoRecycle`, `workspaceTools` and a pi-config input whose
+    # fleet/hub/route.ts has `maxTasksPer24h`: machines/tlamini.md, section 7.
+    # Enable: drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild.
+    autoRoute = lib.mkDefault true;
+
+    # Off here: artifact staging. All Git work on worker-supplied bundles then
+    # runs in the isolated `fleet-git-service` (pi-config ADR 0008), so this
+    # needs a pi-config input with that package.
+    # Enable: drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild.
+    artifacts = lib.mkDefault false;
+  };
 
   # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.
   sandboxvm.vms.${inputs.nix-secrets.sandboxvm.name}.nixos.enableLean = true;
@@ -276,16 +291,16 @@ in {
   assertions =
     lib.optionals enableFleetCopilot [
       {
-        assertion = piConfigSupported;
-        message = "amd-ws: enableFleetCopilot needs a pi-config input at 8a6ee9e or newer.";
+        assertion = piCompat.llmProxy;
+        message = "amd-ws: enableFleetCopilot needs a pi-config input with llmProxy support.";
       }
     ]
     ++ lib.optionals enableFleetTlamini [
       {
         # An older hub ignores `isolationProfile` and would treat tlamini as an
         # ordinary worker.
-        assertion = piConfigSupported;
-        message = "amd-ws: enableFleetTlamini needs a pi-config input at 8a6ee9e or newer.";
+        assertion = piCompat.llmProxy;
+        message = "amd-ws: enableFleetTlamini needs a pi-config input with llmProxy support.";
       }
       {
         assertion = ed25519KeyData (inputs.nix-secrets.tlamini.sshHostPublicKey or null) != null;
@@ -299,11 +314,7 @@ in {
     ++ lib.optionals enableFleetAutoRecycle [
       {
         # An older recycler does not restart through the module's socket.
-        assertion = let
-          main = "${inputs.pi-config}/fleet/recycler/main.ts";
-        in
-          builtins.pathExists main
-          && lib.hasInfix "FLEET_RECYCLER_RESTART_SOCKET" (builtins.readFile main);
+        assertion = piCompat.recyclerSocket;
         message = "amd-ws: enableFleetAutoRecycle needs a pi-config input whose recycler uses the restart socket (FLEET_RECYCLER_RESTART_SOCKET in fleet/recycler/main.ts).";
       }
       {
@@ -319,7 +330,7 @@ in {
       }
       {
         # An older hub rejects `toolProfile` and stops at startup.
-        assertion = builtins.pathExists "${inputs.pi-config}/agent/lib/fleet-protocol/tool-catalog.ts";
+        assertion = piCompat.toolCatalog;
         message = "amd-ws: enableFleetWorkspaceTools needs a pi-config input with agent/lib/fleet-protocol/tool-catalog.ts.";
       }
     ]
@@ -336,11 +347,7 @@ in {
       }
       {
         # An older hub rejects `platform` or `maxTasksPer24h` and stops at startup.
-        assertion = let
-          route = "${inputs.pi-config}/fleet/hub/route.ts";
-        in
-          builtins.pathExists route
-          && lib.hasInfix "maxTasksPer24h" (builtins.readFile route);
+        assertion = piCompat.autoRouteDailyLimit;
         message = "amd-ws: enableFleetAutoRoute needs a pi-config input whose fleet/hub/route.ts has the daily limit (maxTasksPer24h).";
       }
     ];

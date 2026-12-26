@@ -141,10 +141,10 @@ aliases use the same key, host-key pin, and `ForwardAgent no`.
 
 Activation installs a root-owned Device Policy at
 `/Library/Application Support/rex/device-policy.jsonc`. It disables remote
-access and browser origins, and `agent` cannot change it. Rex `1.0.1` does not
-read it yet and has no `rex server device-policy` subcommand. The file is in
-place for a later Rex release. Until then, check that the server listens only
-on the local socket:
+access and browser origins, and only an administrator can change it. The file is
+there for a later Rex release: Rex `1.0.1` ignores it and has no
+`rex server device-policy` subcommand. Until then, check that the server listens
+only on the local socket:
 
 ```sh
 tlamini-ssh agent -- rex server status
@@ -192,23 +192,43 @@ Afterwards, revoke any task-scoped tokens from the old session and enter the
 
 ## 7. Fleet canary worker (opt-in)
 
-`enableFleetWorker` in `machines/tlamini-fleet-worker.nix` adds a hidden,
-non-admin `fleet-worker` account that the Fleet hub on `tlamws` (`amd-ws`)
-reaches over SSH. It runs supervised text-only `pi` turns with no tools, one
-task per reset. Its key can only run a fixed wrapper, with no TTY and no
-forwarding.
+`fleet.tlamini.enable` adds a hidden, non-admin `fleet-worker` account that the
+Fleet hub on `tlamws` (`amd-ws`) reaches over SSH.
+`machines/tlamini-fleet-worker.nix` declares the option, off by default, and
+`machines/tlamini.nix` turns it on. The hub features are `fleet.host.*` options
+(`modules/services/fleet-host-options.nix`, off by default) that
+`machines/amd-ws.nix` sets.
 
-It is not a sandbox. It shares the kernel and host with `agent`. Files written
-outside `/Users/fleet-worker` (such as in `/private/tmp`, `/Users/Shared`, or
-`/private/var/folders`) survive a reset. Send it non-sensitive data only. Its
-network access is not restricted on the host, so apply the **Network** rule in
-[Known gaps and boundaries](#known-gaps-and-boundaries).
+The worker runs supervised, text-only `pi` turns with tools disabled, one task
+per reset. `sshd` forces every session of its key into a fixed wrapper, and
+refuses a TTY and forwarding.
+
+The worker is a Unix account on the real host, not a sandbox, so send it
+non-sensitive data only:
+
+- It shares the kernel and host with `agent`.
+- A reset replaces `/Users/fleet-worker`. Files written elsewhere, such as in
+  `/private/tmp`, `/Users/Shared`, or `/private/var/folders`, persist.
+- It has the host's network access. Restrict it on the router with the
+  **Network** rule in [Known gaps and boundaries](#known-gaps-and-boundaries).
 
 To **drain** the hub, stop dispatching and wait until every running Fleet task
 and workflow has finished.
 
 To test this section's Nix code offline, run
 `FLEET_PI_CONFIG=<pi-config checkout> bash machines/test-fleet-worker.sh`.
+
+The suite tests the reset against `launchctl` transcripts in
+`machines/fixtures/tlamini-launchd-transcripts.json`. To record a transcript from
+real macOS, drain the hub, then run this script as root on `tlamini`:
+
+```sh
+sudo ./machines/capture-tlamini-launchd-fixture.sh --uid <fleet-worker uid> --out <file>
+```
+
+The script ends every process of that UID, so use it only on a disposable account
+such as `fleet-worker`. It writes one observed case to `<file>`. Use a new file,
+and compare it with the checked-in fixture before you change the fixture.
 
 ### Provision
 
@@ -236,8 +256,9 @@ To test this section's Nix code offline, run
 
 ### Update pi-config
 
-Fleet needs `pi-config` `8a6ee9e` or newer, and Copilot needs `4a86d9e` or
-newer. After every `pi-config` update:
+Nix evaluation checks that the `pi-config` input has the capabilities that the
+enabled Fleet features need (`lib/pi-config-compat.nix`), and fails with a
+message if one is missing. After every `pi-config` update:
 
 1. Drain the hub.
 2. Run `nix flake update pi-config` and rebuild `amd-ws`.
@@ -248,8 +269,8 @@ newer. After every `pi-config` update:
    sudo systemctl restart microvm@<name>
    ```
 
-4. If `enableFleetWorker` is `true`, deploy tlamini too (section 3). Its worker
-   comes from the same `pi-config` input.
+4. If `fleet.tlamini.enable` is `true`, deploy tlamini too (section 3). Its
+   worker comes from the same `pi-config` input.
 
 The microVM has `restartIfChanged = false`, so the rebuild leaves the old worker
 running. The new hub refuses the old worker until you restart it.
@@ -260,7 +281,8 @@ Enable tlamini first, then `amd-ws`.
 
 1. [Update pi-config](#update-pi-config).
 2. Open a spare admin session (`tlamini-ssh terrencelam`) and keep it open.
-3. Set `enableFleetWorker = true` and deploy (section 3).
+3. Set `fleet.tlamini.enable` to `true` in `machines/tlamini.nix`, and deploy
+   (section 3).
 4. In the spare session, check the `sshd` configuration:
 
    ```sh
@@ -296,8 +318,8 @@ Enable tlamini first, then `amd-ws`.
    It shows that the reset works on this macOS version, and it replaces the new
    home, which may carry an access control list that the wrapper refuses. If the
    reset fails, stop here.
-7. Drain the hub, set `enableFleetTlamini = true` in `machines/amd-ws.nix`, and
-   rebuild `amd-ws`. The switch restarts `fleet-hub`.
+7. Drain the hub, set `fleet.host.tlamini` to `true` in `machines/amd-ws.nix`,
+   and rebuild `amd-ws`. The switch restarts `fleet-hub`.
 8. Run [Check the worker key](#check-the-worker-key), then the
    [acceptance checklist](#acceptance-checklist) with the
    [hub commands](#hub-commands).
@@ -369,8 +391,9 @@ sudo -u fleet-operator fleet claim <worker>
 sudo -u fleet-operator fleet confirm <worker> <generation>
 ```
 
-`<model>` is `vertex` (`anthropic-vertex/claude-sonnet-5-5`), `copilot`
-(`github-copilot/claude-sonnet-5.6`), or a full `provider/model`. `<taskId>` is
+`<model>` is `vertex`, `copilot`, or a full `provider/model`. `fleetPolicyJson`
+in `machines/amd-ws.nix` lists the models that the hub allows, and
+`fleet --help` describes the command. `<taskId>` is
 the `taskId` in the printed result of a canary or a dispatch. `<workflowId>` is
 the ID that `fleet dag` prints before it waits for the workflow to end. Hub
 errors print as `<CODE>: <message>`. Only the `fleet-operator` system user can
@@ -388,8 +411,8 @@ suggests it. For `tlamini`, [reset and confirm](#reset-after-each-task).
 
 `fleet receipt` accepts only the models in the `worker` allowlist of the
 `agent/settings.json` in its own package. If it reports
-`observed model github-copilot/claude-sonnet-5.6 is not allowed for agent worker`,
-the installed command is too old to list the Copilot 5.6 models.
+`observed model <provider/model> is not allowed for agent worker` for a model in
+`fleetPolicyJson`, the installed command is too old to list that model.
 [Update pi-config](#update-pi-config) and run it again.
 
 ### Acceptance checklist
@@ -443,7 +466,7 @@ Each reset allows one canary. Run the steps in order.
    and repeat this step with a different duration.
 6. Run `sudo -u fleet-operator fleet claim tlamini` to get the generation, then
    [reset and confirm](#reset-after-each-task).
-7. Only if `enableFleetCopilot` is `true`: run one canary on Copilot, check its
+7. Only if `fleet.host.copilot` is `true`: run one canary on Copilot, check its
    receipt, then [reset and confirm](#reset-after-each-task).
 
    ```sh
@@ -483,7 +506,7 @@ by hand, because the next task would run on a home that was not reset.
 
 ### Recycle the Linux worker
 
-When `enableFleetAutoRecycle` is `true` in `machines/amd-ws.nix`, the hub's
+When `fleet.host.autoRecycle` is `true` in `machines/amd-ws.nix`, the hub's
 recycler restarts the microVM and confirms the recycle after each task. Wait
 until this prints `fleet-linux is free`:
 
@@ -505,7 +528,7 @@ sudo systemctl restart microvm@<name>
 sudo -u fleet-operator fleet confirm fleet-linux <generation>
 ```
 
-`enableFleetWorkspaceTools` in `machines/amd-ws.nix` lets tasks on
+`fleet.host.workspaceTools` in `machines/amd-ws.nix` lets tasks on
 `fleet-linux`, never on `tlamini`, use Pi's file and shell tools inside the
 microVM. A task gets them only with `--tools workspace`:
 
@@ -513,13 +536,13 @@ microVM. A task gets them only with `--tools workspace`:
 fleet dispatch fleet-linux vertex "<task>" --tools workspace
 ```
 
-It needs `enableFleetAutoRecycle` and a `pi-config` input that has
+It needs `fleet.host.autoRecycle` and a `pi-config` input that has
 `agent/lib/fleet-protocol/tool-catalog.ts`. To roll it back, drain the hub, set
-it to `false`, and rebuild `amd-ws`.
+`fleet.host.workspaceTools` to `false`, and rebuild `amd-ws`.
 
 ### Automatic routing
 
-`enableFleetAutoRoute` in `machines/amd-ws.nix` lets Pi send a task to
+`fleet.host.autoRoute` in `machines/amd-ws.nix` lets Pi send a task to
 `fleet-linux` by platform, with no approval step. The hub accepts such a task
 only from UID 1000 (`terrencelam`), for the project `proj:auto-route`, in the
 classes `text` and `scratch-workspace`, and runs it on
@@ -531,14 +554,14 @@ count across a restart. A task counts even if it fails later. Over the limit,
 counted or limited. To change the limit, edit `maxTasksPer24h` in
 `machines/amd-ws.nix` and rebuild `amd-ws`.
 
-It needs `enableFleetAutoRecycle`, `enableFleetWorkspaceTools`, and a
+It needs `fleet.host.autoRecycle`, `fleet.host.workspaceTools`, and a
 `pi-config` input whose `fleet/hub/route.ts` has `maxTasksPer24h`
 ([Update pi-config](#update-pi-config)).
 
 To enable it on the hub:
 
 1. Drain the hub.
-2. Set `enableFleetAutoRoute = true` in `machines/amd-ws.nix`, and rebuild
+2. Set `fleet.host.autoRoute` to `true` in `machines/amd-ws.nix`, and rebuild
    `amd-ws`.
 
 Then run Pi on `tlamws` (`amd-ws`) as `terrencelam`, with these variables set
@@ -563,17 +586,17 @@ and `/fleet <task>` uses it. `fleet_route` refuses a session outside the listed
 folders. The worker sees only the prompt that Pi writes, not your files.
 
 To roll it back for one shell, run `set -e FLEET_AUTO_ROUTE` and restart Pi. To
-roll it back on the hub, drain the hub, set `enableFleetAutoRoute = false`, and
-rebuild `amd-ws`.
+roll it back on the hub, drain the hub, set `fleet.host.autoRoute` to `false`,
+and rebuild `amd-ws`.
 
 Roll back the hub and the route policy together. A hub without the daily limit
 rejects a policy that has `maxTasksPer24h`, and stops at startup. To go back to
-such a `pi-config`, drain the hub. Then set `enableFleetAutoRoute = false`,
+such a `pi-config`, drain the hub. Then set `fleet.host.autoRoute` to `false`,
 restore the older `pi-config` input, and rebuild `amd-ws`.
 
 ### Copilot upstream (opt-in)
 
-`enableFleetCopilot` in `machines/amd-ws.nix` adds `claude-opus-5.6` and
+`fleet.host.copilot` in `machines/amd-ws.nix` adds `claude-opus-5.6` and
 `claude-sonnet-5.6` from GitHub Copilot to the hub's LLM proxy, next to Vertex.
 It does not depend on tlamini.
 
@@ -583,11 +606,12 @@ To enable it:
    `nix-secrets` `secrets.yaml` with `sops`. Commit, then run
    `nix flake update nix-secrets`.
 2. Confirm that the Copilot account offers both model IDs.
-3. [Update pi-config](#update-pi-config) if it is older than `4a86d9e`.
-4. Drain the hub, set `enableFleetCopilot = true`, and rebuild `amd-ws`.
-5. Run `sudo -u fleet-operator fleet claim fleet-linux`. If it does not print
+3. Drain the hub, set `fleet.host.copilot` to `true`, and rebuild `amd-ws`. If
+   evaluation reports a missing `pi-config` capability,
+   [update pi-config](#update-pi-config) first.
+4. Run `sudo -u fleet-operator fleet claim fleet-linux`. If it does not print
    `fleet-linux is free`, [recycle the worker](#recycle-the-linux-worker).
-6. Run one ordinary Copilot turn. `state` must be `completed`, and
+5. Run one ordinary Copilot turn. `state` must be `completed`, and
    `fleet receipt` must print `ok`. Then
    [recycle the worker](#recycle-the-linux-worker).
 
@@ -596,7 +620,7 @@ To enable it:
    fleet receipt <taskId> copilot
    ```
 
-7. Check that Vertex still works. `fleet receipt` must print `ok`. Then
+6. Check that Vertex still works. `fleet receipt` must print `ok`. Then
    [recycle the worker](#recycle-the-linux-worker) again.
 
    ```sh
@@ -604,7 +628,7 @@ To enable it:
    fleet receipt <taskId> vertex
    ```
 
-To roll back, drain the hub, set `enableFleetCopilot = false`, and rebuild
+To roll back, drain the hub, set `fleet.host.copilot` to `false`, and rebuild
 `amd-ws`.
 
 ### Workflows and two-step jobs
@@ -679,11 +703,10 @@ After a tlamini host key change:
 
 ### Roll back
 
-1. Drain the hub, set `enableFleetTlamini` back to `false`, and rebuild
-   `amd-ws`.
+1. Drain the hub, set `fleet.host.tlamini` to `false`, and rebuild `amd-ws`.
 2. Reset the worker. The next step removes the reset command.
-3. Set `enableFleetWorker` back to `false`. Deploy with a spare admin session
-   open, then test new admin and `agent` logins.
+3. Set `fleet.tlamini.enable` to `false` in `machines/tlamini.nix`. Deploy with
+   a spare admin session open, then test new admin and `agent` logins.
 4. nix-darwin no longer manages `fleet-worker`, so expect the account to stay.
    Remove it on tlamini. Skip the first command if the `com.apple.access_ssh`
    group does not exist. If macOS refuses a command over SSH, run it on the Mac

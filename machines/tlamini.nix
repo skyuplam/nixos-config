@@ -142,6 +142,8 @@
 in {
   imports = [./tlamini-fleet-worker.nix];
 
+  fleet.tlamini.enable = lib.mkDefault true;
+
   nixpkgs = {
     hostPlatform = "aarch64-darwin";
     overlays = [

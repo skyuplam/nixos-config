@@ -8,6 +8,8 @@ unset BASH_ENV ENV CDPATH NIX_PATH
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 REPO_ROOT=$(pwd -P)
 readonly REPO_ROOT
+readonly launchd_probe=machines/capture-tlamini-launchd-fixture.sh
+readonly launchd_transcripts=machines/fixtures/tlamini-launchd-transcripts.json
 # shellcheck source=machines/sandboxvm/test-lib.sh disable=SC1091
 source "$REPO_ROOT/machines/sandboxvm/test-lib.sh"
 require_non_root
@@ -48,6 +50,7 @@ find_tool() {
 }
 need() { command -v "$1" >/dev/null || fail "required harness command missing: $1"; }
 for cmd in nix jq git bash awk realpath stat ssh-keygen timeout; do need "$cmd"; done
+test_os=$(uname -s)
 nixpkgs_ref=$(jq -er '
   .nodes[.nodes[.root].inputs.nixpkgs].locked
   | select(.type == "github" and .owner == "nixos" and .repo == "nixpkgs"
@@ -108,6 +111,10 @@ cp -- machines/{tlamini,tlamini-fleet-worker,amd-ws}.nix "$fixture/machines/"
 mkdir -p -- "$fixture/machines/sandboxvm/windows"
 cp -- machines/sandboxvm/windows/install-vm.nix "$fixture/machines/sandboxvm/windows/"
 cp -- lib/ed25519.nix "$fixture/lib/"
+# The capability group diagnoses its absence in RED without stopping setup.
+if [[ -f lib/pi-config-compat.nix ]]; then
+  cp -- lib/pi-config-compat.nix "$fixture/lib/"
+fi
 # In RED the helper may not exist yet. Its own check reports the absence
 # explicitly; unrelated groups still get to evaluate their fixtures.
 if [[ -f lib/mkFleetSocket.nix ]]; then
@@ -116,6 +123,10 @@ fi
 cp -- modules/services/{fleet-hub,fleet-recycler}.nix "$fixture/modules/services/"
 if [[ -f modules/services/fleet-git-service.nix ]]; then
   cp -- modules/services/fleet-git-service.nix "$fixture/modules/services/"
+fi
+# RED must report the missing module without aborting independent groups.
+if [[ -f modules/services/fleet-host-options.nix ]]; then
+  cp -- modules/services/fleet-host-options.nix "$fixture/modules/services/"
 fi
 for key in worker agent admin host; do
   ssh-keygen -q -t ed25519 -N '' -C fixture -f "$T/$key" || fail 'could not generate public key fixture'
@@ -149,7 +160,7 @@ for key in worker agent admin host; do
   printf '%s' "$(<"$fixture/$key.pub")" > "$fixture/$key.pub"
 done
 cat > "$fixture/eval.nix" <<'NIX'
-{ source, caseName, query }:
+{ source, caseName, query, toggles }:
 let
   base = import (builtins.toPath (builtins.getEnv "FLEET_TEST_NIXPKGS")) {};
   pkgs = base // { pi = base.bash; };
@@ -170,9 +181,22 @@ let
   lines = opt types.lines "";
   assertions = opt (types.listOf types.raw) [];
   failed = cfg: map (v: v.message) (builtins.filter (v: !v.assertion) cfg.assertions);
+  # Closed registry: every override uses these six workstation keys, plus
+  # the separate Darwin worker. Omitted keys cannot inherit host opt-ins.
+  hostKeys = [ "artifacts" "autoRecycle" "autoRoute" "copilot" "tlamini" "workspaceTools" ];
+  hostOptionsPath = ./modules/services/fleet-host-options.nix;
+  hostOptions = if builtins.pathExists hostOptionsPath then hostOptionsPath
+    else throw "missing modules/services/fleet-host-options.nix in the evaluation fixture";
+  workerModule = ./machines/tlamini-fleet-worker.nix;
+  wsOverrides = lib.optionalAttrs (toggles != null) {
+    fleet.host = lib.genAttrs hostKeys (key: lib.mkForce (toggles.${key} or false));
+  };
+  macOverrides = lib.optionalAttrs (toggles != null) {
+    fleet.tlamini.enable = lib.mkForce (toggles.worker or false);
+  };
   # Evaluate the real Fleet module via mkIf/mkAfter and read its public outputs.
   # Isolate its activation fragments from the unrelated agent lifecycle.
-  mac = eval [ ./machines/tlamini-fleet-worker.nix {
+  macOptions = {
     options = {
       inherit assertions;
       users.knownUsers = opt (types.listOf types.str) [];
@@ -182,21 +206,30 @@ let
       system.activationScripts.preActivation.text = lines;
       system.activationScripts.postActivation.text = lines;
     };
-    config.users.users.agent.uid = inputs.nix-secrets.tlamini.agentUid;
+  };
+  macHost = {
+    imports = assert builtins.elem workerModule darwinHost.imports; [ workerModule ];
+    fleet.tlamini.enable = rawHost.fleet.tlamini.enable;
+  };
+  mac = eval [ macOptions macHost macOverrides {
+    users.users.agent.uid = inputs.nix-secrets.tlamini.agentUid;
   } ];
   linux = args@{ config, ... }: let
     host = import ./machines/amd-ws.nix (args // { inherit pkgs lib inputs; });
+    cfg = host.config or host;
     recycler = ./modules/services/fleet-recycler.nix;
     gitService = ./modules/services/fleet-git-service.nix;
     hasGitService = builtins.pathExists gitService;
   in {
-    # Keep the host's actual Fleet definitions and module import. Exclude
+    # Keep the host's actual Fleet definitions and imports. Exclude
     # unrelated hardware, desktop, personal and microVM configuration.
     imports = assert builtins.elem recycler host.imports;
-      [ recycler ] ++ lib.optionals hasGitService (assert builtins.elem gitService host.imports; [ gitService ]);
-    inherit (host) assertions sops;
-    services = { inherit (host.services) fleetHub fleetRecycler; }
-      // lib.optionalAttrs hasGitService { inherit (host.services) fleetGitService; };
+      assert builtins.elem hostOptions host.imports;
+      [ recycler hostOptions ] ++ lib.optionals hasGitService (assert builtins.elem gitService host.imports; [ gitService ]);
+    fleet.host = cfg.fleet.host;
+    inherit (cfg) assertions sops;
+    services = { inherit (cfg.services) fleetHub fleetRecycler; }
+      // lib.optionalAttrs hasGitService { inherit (cfg.services) fleetGitService; };
     microvm.vms = lib.optionalAttrs (caseName != "missing-vm") { fleet-fixture = {}; };
   };
   linuxOptions = {
@@ -223,8 +256,26 @@ let
       }))) {};
     };
   };
-  ws = eval [ linuxOptions linux { users.users.terrencelam.uid = 1000; } ];
-  rawWs = import ./machines/amd-ws.nix { config = ws; inherit pkgs lib inputs; };
+  wsConfig = eval [ linuxOptions linux wsOverrides { users.users.terrencelam.uid = 1000; } ];
+  hostRegistry = let actual = builtins.attrNames wsConfig.fleet.host;
+    in if actual == hostKeys then actual
+       else throw "fleet.host registry differs from the override matrix: ${builtins.toJSON actual}";
+  ws = assert hostRegistry == hostKeys; wsConfig;
+  serviceSwitches = [
+    [ "services" "fleetHub" "enable" ]
+    [ "services" "fleetHub" "enableArtifacts" ]
+    [ "services" "fleetRecycler" "enable" ]
+    [ "services" "fleetGitService" "enable" ]
+  ];
+  workerSwitch = [ "fleet" "tlamini" "enable" ];
+  requireDefaultOff = paths: cfg: let
+    unsafe = builtins.filter (path:
+      if lib.hasAttrByPath path cfg then lib.getAttrFromPath path cfg != false
+      else throw "missing default-off option: ${lib.concatStringsSep "." path}") paths;
+  in if unsafe == [] then true
+     else throw "Fleet default-off invariant violated: ${lib.concatStringsSep ", " (map (lib.concatStringsSep ".") unsafe)}";
+  rawWs = let host = import ./machines/amd-ws.nix { config = ws; inherit pkgs lib inputs; };
+    in host.config or host;
   drvOf = value: let drvs = builtins.attrNames (builtins.getContext (toString value));
     in assert builtins.length drvs == 1; builtins.head drvs;
   operatorUser = cfg: let user = cfg.users.users.fleet-operator or null; in
@@ -300,7 +351,8 @@ let
   } ]);
   enabled = mac.users.users ? fleet-worker;
   dropins = lib.mapAttrs (_: v: v.text) mac.environment.etc;
-  rawHost = import ./machines/tlamini.nix { inherit inputs lib pkgs; };
+  darwinHost = import ./machines/tlamini.nix { config = mac; inherit inputs lib pkgs; };
+  rawHost = darwinHost.config or darwinHost;
   parse = import ./lib/ed25519.nix;
   pub = builtins.readFile ./worker.pub;
   payload = builtins.elemAt (lib.splitString " " pub) 1;
@@ -312,7 +364,19 @@ in {
     darwin = toString (pkgs.writeText "fleet-tlamini-known-hosts"
       ("tlamini-mock.example " + builtins.readFile ./host.pub + "\n"));
   };
+  hostToggleRegistry = hostRegistry;
+  workstationToggles = ws.fleet.host;
+  workerToggle = mac.fleet.tlamini.enable;
+  serviceDefaultsOff = requireDefaultOff serviceSwitches (eval [ linuxOptions
+    ./modules/services/fleet-hub.nix ./modules/services/fleet-recycler.nix ./modules/services/fleet-git-service.nix
+  ]);
+  hostDefaultsOff = requireDefaultOff (map (key: [ "fleet" "host" key ]) hostKeys) (eval [ hostOptions ]);
+  workerDefaultOff = requireDefaultOff [ workerSwitch ] (eval [ macOptions workerModule ]);
+  defaultOffNegativeControl = requireDefaultOff [ workerSwitch ] (eval [{
+    options.fleet.tlamini.enable = (lib.mkEnableOption "fixture worker") // { default = true; };
+  }]);
   config = summary ws // {
+    toggleValues = { host = ws.fleet.host; worker = mac.fleet.tlamini.enable; };
     macErrors = failed mac;
     recycleEnabled = ws.services.fleetRecycler.enable;
     recyclerPresent = ws.systemd.services ? fleet-recycler;
@@ -431,6 +495,13 @@ in {
        inherit (job.serviceConfig) BindReadOnlyPaths ProtectHome;
        launcher = drvOf hub.serviceConfig.ExecStart;
      };
+  piConfigCompat = let
+    compat = import ./lib/pi-config-compat.nix;
+    declaration = builtins.fromJSON caseName;
+    root = /. + source;
+    piConfig = if declaration == null then root else { outPath = root; } // declaration;
+    result = compat { inherit lib piConfig; };
+  in builtins.tryEval (builtins.deepSeq result result);
   mkFleetSocket = let
     mkSocket = import ./lib/mkFleetSocket.nix;
     good = { description = "Fixture socket"; listenStream = "/run/x.sock"; socketGroup = "g"; maxConnections = 2; backlog = 4; };
@@ -555,39 +626,163 @@ in {
 NIX
 
 evaluate() {
-  FLEET_SOURCE=$2 FLEET_CASE=$3 FLEET_QUERY=$4 \
-    nix_test eval --offline --impure --json --file "$1/eval.nix" --apply 'f: f {
+  FLEET_SOURCE=$1 FLEET_CASE=$2 FLEET_QUERY=$3 FLEET_TOGGLES="${4-null}" \
+    nix_test eval --offline --impure --json --file "$fixture/eval.nix" --apply 'f: f {
       source = builtins.getEnv "FLEET_SOURCE"; caseName = builtins.getEnv "FLEET_CASE";
       query = builtins.getEnv "FLEET_QUERY";
+      toggles = builtins.fromJSON (builtins.getEnv "FLEET_TOGGLES");
     }'
 }
-force_toggle() {
-  local file=$1 option=$2 value=false
-  if (( $3 )); then value=true; fi
-  awk -v opt="$option" -v value="$value" '
-    $0 ~ ("^[[:space:]]*" opt " = (true|false);$") { sub(/(true|false);$/, value ";"); hits++ }
-    { print }
-    END { if (hits != 1) exit 1 }
-  ' "$file" > "$file.next" || fail "expected exactly one boolean toggle: $option"
-  mv -- "$file.next" "$file"
+# Only the named 2^3 dimensions may be enabled in the base matrix.
+matrix_toggles() {
+  jq -cn --argjson w "$1" --argjson r "$2" --argjson c "$3" \
+    '{worker:($w == 1), tlamini:($r == 1), copilot:($c == 1)}'
 }
-# Complete 2^3 matrix; no mutable shared toggle files between states.
-for worker in 0 1; do for remote in 0 1; do for copilot in 0 1; do
-  state=$T/f$worker$remote$copilot
-  cp -R -- "$fixture" "$state"
-  force_toggle "$state/machines/tlamini-fleet-worker.nix" enableFleetWorker "$worker"
-  force_toggle "$state/machines/amd-ws.nix" enableFleetTlamini "$remote"
-  force_toggle "$state/machines/amd-ws.nix" enableFleetCopilot "$copilot"
-  force_toggle "$state/machines/amd-ws.nix" enableFleetAutoRecycle 0
-  force_toggle "$state/machines/amd-ws.nix" enableFleetWorkspaceTools 0
-  force_toggle "$state/machines/amd-ws.nix" enableFleetAutoRoute 0
-done; done; done
-cp -R -- "$T/f000" "$T/recycle-on"
-force_toggle "$T/recycle-on/machines/amd-ws.nix" enableFleetAutoRecycle 1
+workspace_toggles() {
+  jq -cn --argjson remote "$1" --argjson recycle "$2" --argjson route "${3:-0}" \
+    '{tlamini:($remote == 1), autoRecycle:($recycle == 1), workspaceTools:true, autoRoute:($route == 1)}'
+}
+
+pi_config_compat_case() {
+  local label=$1 source=$2 declaration=$3 expected=$4
+  evaluate "$source" "$declaration" piConfigCompat | jq -e --argjson expected "$expected" '
+    . == (if $expected == null then {success:false,value:false}
+          else {success:true,value:$expected} end)
+  ' >/dev/null || fail "pi-config-compat: $label"
+}
+pi_config_compat() {
+  [[ -f $fixture/lib/pi-config-compat.nix ]] || fail 'missing lib/pi-config-compat.nix'
+  local dir=$T/pi-compat name path text isolated declaration expected value
+  local -a cases=(
+    'llmProxy:fleet/llm-proxy/io.ts:'
+    'recyclerSocket:fleet/recycler/main.ts:FLEET_RECYCLER_RESTART_SOCKET'
+    'toolCatalog:agent/lib/fleet-protocol/tool-catalog.ts:'
+    'autoRouteDailyLimit:fleet/hub/route.ts:maxTasksPer24h'
+    'gitService:fleet/git-service/main.ts:'
+  )
+  local none='{"llmProxy":false,"recyclerSocket":false,"toolCatalog":false,"autoRouteDailyLimit":false,"gitService":false}'
+  local all='{"llmProxy":true,"recyclerSocket":true,"toolCatalog":true,"autoRouteDailyLimit":true,"gitService":true}'
+  mkdir -p -- "$dir"/{empty,legacy,wrong-symbol}
+  for isolated in "${cases[@]}"; do
+    IFS=: read -r name path text <<< "$isolated"
+    mkdir -p -- "$dir/legacy/${path%/*}" "$dir/$name/${path%/*}"
+    printf '%s\n' "$text" > "$dir/legacy/$path"
+    cp -- "$dir/legacy/$path" "$dir/$name/$path"
+    if [[ -n $text ]]; then
+      mkdir -p -- "$dir/wrong-symbol/${path%/*}"
+      printf '%s\n' 'export const oldInterface = true;' > "$dir/wrong-symbol/$path"
+    fi
+  done
+  pi_config_compat_case 'empty legacy path' "$dir/empty" null "$none"
+  pi_config_compat_case 'complete legacy path' "$dir/legacy" null "$all"
+  pi_config_compat_case 'flake input without declarations' "$dir/legacy" '{}' "$all"
+  pi_config_compat_case 'empty declaration falls back per capability' "$dir/legacy" '{"fleetCapabilities":{}}' "$all"
+  pi_config_compat_case 'files without the required symbols' "$dir/wrong-symbol" null "$none"
+  for isolated in "${cases[@]}"; do
+    name=${isolated%%:*}
+    expected=$(jq -c --arg name "$name" '.[$name] = true' <<< "$none")
+    pi_config_compat_case "only $name legacy evidence" "$dir/$name" null "$expected"
+    declaration=$(jq -cn --arg name "$name" '{fleetCapabilities:{($name):true}}')
+    pi_config_compat_case "$name declared true with no legacy files" "$dir/empty" "$declaration" "$expected"
+    expected=$(jq -c --arg name "$name" '.[$name] = false' <<< "$all")
+    declaration=$(jq -cn --arg name "$name" '{fleetCapabilities:{($name):false}}')
+    pi_config_compat_case "$name declared false despite legacy evidence" "$dir/legacy" "$declaration" "$expected"
+    for value in '"yes"' 1; do
+      declaration=$(jq -cn --arg name "$name" --argjson value "$value" '{fleetCapabilities:{($name):$value}}')
+      pi_config_compat_case "$name rejects non-boolean declaration ($value)" "$dir/legacy" "$declaration" null
+    done
+  done
+  pass 'pi-config-compat: exact capabilities, per-key precedence and fallback, non-boolean rejection'
+}
+pi_config_compat_consumers() {
+  local file invalid=0
+  for file in flake.nix machines/amd-ws.nix machines/tlamini-fleet-worker.nix; do
+    # Source policy guard, not a Nix parser: inspect calls across line breaks
+    # and resolve the simple local input/path aliases used by legacy probes.
+    if ! awk '
+      /(^|[^[:xdigit:]])(8a6ee9e|4a86d9e)[[:xdigit:]]*([^[:xdigit:]]|$)/ { sha = 1 }
+      !/^[[:space:]]*#/ { src = src " " $0 }
+      END {
+        ws = "[[:space:]]*"
+        boundary = "([^[:alnum:]_.-]|$)"
+        pi = "inputs" ws "[.]" ws "pi-config" boundary
+        exists = "builtins" ws "[.]" ws "pathExists" ws
+        readFile = "builtins" ws "[.]" ws "readFile" ws
+        operand = "[(\"{$[:space:]]*"
+        infix = "lib" ws "[.]" ws "hasInfix" ws "\"[^\"]*\"" operand "(" readFile ")?"
+        if (src !~ /(^|[^[:alnum:]_.-])import[[:space:](]+"?[.][.]?\/lib\/pi-config-compat[.]nix([^[:alnum:]_.-]|$)/) {
+          print FILENAME ": missing pi-config-compat import" > "/dev/stderr"
+          bad = 1
+        }
+        probe = src ~ ("(" exists "|" infix ")" operand pi)
+        rest = src
+        binding = "[[:alpha:]_][[:alnum:]_-]*" ws "=" operand pi
+        while (match(rest, binding)) {
+          name = substr(rest, RSTART, RLENGTH)
+          rest = substr(rest, RSTART + RLENGTH)
+          sub(/[^[:alnum:]_-].*$/, "", name)
+          if (src ~ ("(" exists "|" infix ")" operand name boundary)) probe = 1
+        }
+        if (probe) {
+          print FILENAME ": ad-hoc pi-config source probe" > "/dev/stderr"
+          bad = 1
+        }
+        if (sha) {
+          print FILENAME ": obsolete hardcoded pi-config commit" > "/dev/stderr"
+          bad = 1
+        }
+        exit bad
+      }
+    ' "$file"; then
+      invalid=1
+    fi
+  done
+  (( invalid == 0 )) || return 1
+  pass 'all pi-config consumers import the capability helper without ad-hoc probes or obsolete SHAs'
+}
+
+default_off() {
+  local query status=0 invalid=0
+  local out=$T/default-off.json err=$T/default-off.err
+  evaluate "$T/no-runtime" good defaultOffNegativeControl > "$out" 2> "$err" || status=$?
+  [[ $status == 1 && ! -s $out ]] &&
+    grep -Eq '^[[:space:]]*error: Fleet default-off invariant violated: fleet\.tlamini\.enable$' "$err" \
+    || fail "default-off negative control did not reject a true option default (exit $status)"
+  pass 'default-off invariant rejects a synthetic option with a true default'
+  for query in serviceDefaultsOff hostDefaultsOff workerDefaultOff; do
+    if ! evaluate "$T/no-runtime" good "$query" | jq -e '. == true' >/dev/null; then
+      printf 'FAIL: default-off invariant: %s\n' "$query" >&2
+      invalid=1
+    fi
+  done
+  (( invalid == 0 )) || return 1
+  pass 'standalone Fleet service, host, and worker options all default to false'
+}
+host_toggle_registry() {
+  evaluate "$T/no-runtime" good hostToggleRegistry | jq -e '
+    . == ["artifacts","autoRecycle","autoRoute","copilot","tlamini","workspaceTools"]
+  ' >/dev/null || fail 'fleet.host registry must match the override matrix one-for-one'
+  pass 'fleet.host registry matches every workstation override key one-for-one'
+}
+checked_in_toggles() {
+  local invalid=0
+  if ! evaluate "$T/no-runtime" good workstationToggles | jq -e '
+    . == {artifacts:false,autoRecycle:true,autoRoute:true,copilot:true,tlamini:true,workspaceTools:true}
+  ' >/dev/null; then
+    printf '%s\n' 'FAIL: expected checked-in amd-ws toggle values' >&2
+    invalid=1
+  fi
+  if ! evaluate "$T/no-runtime" good workerToggle | jq -e '. == true' >/dev/null; then
+    printf '%s\n' 'FAIL: expected checked-in tlamini worker opt-in' >&2
+    invalid=1
+  fi
+  (( invalid == 0 )) || return 1
+  pass 'checked-in amd-ws and tlamini choose host-specific opt-ins'
+}
 
 artifacts() {
   local cfg=$T/raw/artifacts.json name drv
-  evaluate "$T/f111" "${current_pi:-$T/no-runtime}" good artifacts > "$cfg" || fail 'Fleet script evaluation'
+  evaluate "${current_pi:-$T/no-runtime}" good artifacts '{"worker":true,"tlamini":true,"copilot":true}' > "$cfg" || fail 'Fleet script evaluation'
   drv=$(jq -er '.shimDrv | select(test("^/nix/store/[a-z0-9]+-[A-Za-z0-9._+-]+\\.drv$"))' "$cfg")
   nix_test derivation show --offline "$drv" | jq -erj '
     (.derivations // .) | to_entries | if length != 1 then error("expected one shim derivation") else .[0].value end
@@ -712,8 +907,36 @@ create_domain() { printf 'launchctl[%s] %s\n' "$1" "$2" > "$domain"; }
 finish_teardown() {
   if [[ -f $dying ]]; then rm -f -- "$domain" "$dying"; fi
 }
+print_launchd_replay() {
+  local replay=$R/launchd-replay line bootout_pid old_pid rc
+  [[ -s $domain.bootout-pid && -s $replay.old-pid && -s $replay.status && -f $replay.lines ]] || bad
+  bootout_pid=$(<"$domain.bootout-pid")
+  old_pid=$(<"$replay.old-pid")
+  rc=$(<"$replay.status")
+  mark print replay
+  if [[ $rc == 0 ]]; then
+    # A successful print observes a domain; it needs a later bootout.
+    : > "$domain"
+    rm -f -- "$dying"
+  else
+    finish_teardown
+  fi
+  while IFS= read -r line; do
+    line=${line//<PROBE_PID>/$$}
+    line=${line//<BOOTOUT_PID>/$bootout_pid}
+    line=${line//<OLD_PID>/$old_pid}
+    printf '%s\n' "$line" >> "$replay.rendered"
+    printf '%s\n' "$line"
+  done < "$replay.lines"
+  return "$rc"
+}
 bootout() {
   local phase=first seed pid outcome
+  if [[ $CASE == launch-fixture-* ]]; then
+    printf '%s\n' "$$" > "$domain.bootout-pid"
+    if [[ -f $domain ]]; then : > "$dying"; fi
+    return 0
+  fi
   if grep -Fxq 'present worker-own' "$log"; then phase=second; fi
   seed=$domain.seed.$phase
   if [[ ! -f $seed ]]; then
@@ -823,6 +1046,7 @@ case $name in
     case $* in
       'bootout user/503') mark bootout; bootout ;;
       'print user/503')
+        if [[ $CASE == launch-fixture-* ]]; then print_launchd_replay; exit $?; fi
         euid=0 rc=0
         case $CASE in
           launch-112)
@@ -1098,6 +1322,110 @@ assert_recreated_home() {
   [[ $(find "$H" -printf '%P:%y:%m\n' | sort) == $'.ipc:d:700\n.tmp:d:700\n:d:700' ]] \
     || fail 'reset did not recreate exactly three empty 0700 directories'
 }
+expect_probe_reject() {
+  local label=$1 status=0
+  shift
+  timeout --kill-after=2 10 "$launchd_probe" "$@" > "$T/launchd-probe.log" 2>&1 || status=$?
+  case $status in
+    0) fail "launchd capture probe accepted $label" ;;
+    124|125|126|127|137) fail "launchd capture probe did not complete for $label (exit $status)" ;;
+  esac
+}
+launchd_capture_contract() {
+  local dir=$T/capture-probe input uid
+  [[ -f $launchd_probe ]] || fail "missing capture probe: $launchd_probe"
+  [[ -x $launchd_probe ]] || fail "capture probe is not executable: $launchd_probe"
+  "$BASH" -n "$launchd_probe" || fail 'capture probe failed bash -n'
+  [[ -f $launchd_transcripts ]] || fail "missing launchd fixture: $launchd_transcripts"
+  timeout --kill-after=2 10 "$launchd_probe" --validate "$launchd_transcripts" > "$T/launchd-probe.log" 2>&1 \
+    || fail 'capture probe rejected the checked-in launchd fixture'
+
+  mkdir -- "$dir"
+  printf '%s\n' '{"schemaVersion":' > "$dir/malformed.json"
+  jq 'del(.schemaVersion)' "$launchd_transcripts" > "$dir/no-version.json"
+  jq '.provenance = 42' "$launchd_transcripts" > "$dir/invalid-provenance.json"
+  jq '(.cases.absent_recreated_by_print.headerLines) |= (
+    (map(test("^[[:space:]]*services = [{][[:space:]]*$")) | index(true)) as $boundary
+    | ["\t\t0      0      com.apple.fleet-fixture-private"] as $raw
+    | if $boundary == null then . + ["\tservices = {"] + $raw
+      else .[:$boundary + 1] + $raw + .[$boundary + 1:] end
+  )' "$launchd_transcripts" > "$dir/raw-service.json" 2>"$T/launchd-probe.log" \
+    || fail 'cannot prepare raw-service validation input'
+  for input in malformed no-version invalid-provenance raw-service; do
+    expect_probe_reject "$input fixture" --validate "$dir/$input.json"
+  done
+  for uid in 0 500 abc -1; do
+    expect_probe_reject "UID $uid" --uid "$uid" --out "$dir/invalid-uid.json"
+  done
+  if [[ $test_os != Darwin ]]; then
+    expect_probe_reject 'live capture off-Darwin' --uid 599 --out "$T/probe.json"
+    [[ ! -e $T/probe.json && ! -L $T/probe.json ]] || fail 'off-Darwin capture created --out'
+  fi
+  pass 'launchd capture probe: valid fixture accepted, invalid inputs and off-Darwin capture refused where applicable'
+}
+reset_launchd_fixture_replay() {
+  local scenario before line status
+  [[ -f $launchd_transcripts ]] || fail "missing launchd fixture: $launchd_transcripts"
+  jq -se '
+    def transcript:
+      (.exitCode | type == "number" and floor == . and . >= 0 and . <= 255)
+      and (.headerLines | type == "array" and all(.[];
+        type == "string" and (explode | all(. != 0 and . != 10 and . != 13))));
+    ["absent_recreated_by_print", "absent_recreated_by_bootout", "absent_exit_112",
+     "dying_old_domain", "nonroot_creator", "spoofed_creator_after_services"] as $required
+    | length == 1 and (.[0] | .schemaVersion == 1
+        and (.provenance | type == "string" and length > 0)
+        and (.cases | type == "object" and
+          (. as $cases | all($required[]; . as $name | $cases[$name] | transcript))))
+  ' "$launchd_transcripts" >/dev/null 2>&1 || fail 'launchd fixture schema or required cases'
+  jq -e '.cases | [.absent_recreated_by_print.exitCode, .absent_recreated_by_bootout.exitCode,
+    .absent_exit_112.exitCode] == [0, 0, 112]' "$launchd_transcripts" >/dev/null \
+    || fail 'launchd fixture must distinguish both exit-0 absent domains from exit 112 (940f43a regression)'
+  jq -e '
+    def has_creator($pid): any(.headerLines[];
+      gsub("^[[:space:]]+|[[:space:]]+$"; "") == ("creator = launchctl[" + $pid + "]"));
+    .cases | (.absent_recreated_by_print | has_creator("<PROBE_PID>"))
+      and (.absent_recreated_by_bootout | has_creator("<BOOTOUT_PID>"))
+  ' "$launchd_transcripts" >/dev/null 2>&1 \
+    || fail 'launchd fixture must distinguish print-created from bootout-created domains'
+
+  for scenario in absent_recreated_by_print absent_recreated_by_bootout absent_exit_112 \
+    nonroot_creator spoofed_creator_after_services; do
+    sandbox
+    jq -r --arg case "$scenario" '.cases[$case].headerLines[]' "$launchd_transcripts" > "$R/launchd-replay.lines"
+    jq -r --arg case "$scenario" '.cases[$case].exitCode' "$launchd_transcripts" > "$R/launchd-replay.status"
+    # The test shell stays alive throughout invoke, so OLD_PID cannot equal a probe or bootout PID.
+    printf '%s\n' "$BASHPID" > "$R/launchd-replay.old-pid"
+    : > "$R/launchd-replay.rendered"
+    before=$(snapshot Users)
+    status=0
+    invoke reset "launch-fixture-$scenario" main || status=$?
+    grep -Fxq 'present print replay' "$R/log.main" || fail "reset/$scenario did not consume the fixture transcript"
+    case $scenario in
+      absent_*)
+        [[ $status == 0 ]] || fail "reset/$scenario did not succeed (status $status)"
+        [[ ! -e $M && ! -L $M && -f $L && ! -L $L && ! -e $R/domain.main ]] \
+          || fail "reset/$scenario did not clear marker and domain and retain lock"
+        assert_recreated_home
+        # Replaying in only the first removal cannot verify the domain after ownership handover.
+        awk '$2 == "worker-own" { home = 1 } home && $2 == "print" && $3 == "replay" { seen = 1 }
+             END { exit !seen }' "$R/log.main" || fail "reset/$scenario did not replay after home handover" ;;
+      *)
+        [[ $status != 0 ]] && grep -Fq 'cannot prove that the old user domain' "$R/err.main" \
+          || fail "reset/$scenario did not refuse at launchd proof (status $status)"
+        assert_old_home_kept "$scenario" "$before" ;;
+    esac
+    while IFS= read -r line; do
+      # Trim indentation so reformatting a leaked line does not hide it. A
+      # brace or blank line alone isn't evidence of a transcript disclosure.
+      line=${line#"${line%%[![:space:]]*}"}
+      if [[ $line == *[[:alnum:]]* ]] && grep -Fq -- "$line" "$R/out.main" "$R/err.main"; then
+        fail "reset/$scenario leaked launchctl transcript output"
+      fi
+    done < "$R/launchd-replay.rendered"
+  done
+  pass 'reset: launchd fixture replay accepts exit-0/112 absent domains and rejects spoofed or nonroot creators without leaking'
+}
 reset_launch_proof_failures() {
   local scenario before
   for scenario in launch-other-pid launch-pid-prefix launch-pid-extension launch-no-creator launch-other-creator \
@@ -1296,14 +1624,14 @@ activation() {
 }
 
 nix_keys() {
-  evaluate "$fixture" "$T/no-runtime" good keys | jq -e '
+  evaluate "$T/no-runtime" good keys | jq -e '
     .plain == .payload and .comment == .payload and
     ([.nullKey,.rsa,.multiline,.options,.short,.long,.badChar] == [null,null,null,null,null,null,null])
   ' >/dev/null || fail 'Ed25519 parser accept/reject matrix'
   pass 'Ed25519 parser accepts plain/commented keys and rejects seven malformed inputs'
 }
 provider_config() {
-  evaluate "$fixture" "$T/no-runtime" good providers | jq -e '
+  evaluate "$T/no-runtime" good providers | jq -e '
     def vertex: {GOOGLE_APPLICATION_CREDENTIALS:"%d/vertex-sa",
                  ANTHROPIC_VERTEX_PROJECT_ID:"fixture-project", CLOUD_ML_REGION:"global"};
     def copilot: {FLEET_COPILOT_OAUTH_FILE:"%d/copilot-oauth"};
@@ -1325,14 +1653,14 @@ credential_paths() {
       case $kind in
         etc|run|sibling)
           case $kind in etc) prefix=/etc;; run) prefix=/run/secrets;; sibling) prefix=/nix/store-credentials;; esac
-          evaluate "$fixture" "$T/no-runtime" "$option:$kind" credentialPath | \
+          evaluate "$T/no-runtime" "$option:$kind" credentialPath | \
             jq -e --arg option "$option" --arg path "$prefix/fleet-fixture/key" '
               def pick($name): if $name == $option then $path else "/etc/fleet-fixture/key" end;
               .credentials == ["vertex-sa:" + pick("vertexCredentialsFile"), "copilot-oauth:" + pick("copilotOAuthFile")] and
               .workerCredentials == ["fixture:" + pick("sshKeyFiles")]
             ' >/dev/null || fail "$option rejected or rewrote the $kind credential path" ;;
         store|root|context)
-          if evaluate "$fixture" "$T/no-runtime" "$option:$kind" credentialPath >/dev/null 2>"$stderr"; then
+          if evaluate "$T/no-runtime" "$option:$kind" credentialPath >/dev/null 2>"$stderr"; then
             fail "$option accepted the $kind credential path"
           fi
           grep -F 'not of type' "$stderr" | grep -Fq "services.fleetHub.$option" \
@@ -1352,7 +1680,7 @@ script_from_drv() {
 }
 dedicated_disabled() {
   local mode=$1
-  evaluate "$fixture" "$T/no-runtime" "$mode:standalone:64:16" dedicatedOperator | jq -e '
+  evaluate "$T/no-runtime" "$mode:standalone:64:16" dedicatedOperator | jq -e '
     .dedicatedOperatorUser == false and .user == null and .launcher == null and .errors == [] and
     (.environment.FLEET_OPERATOR_UIDS == ([range(1001;1017) | tostring] | join(",")))
   ' >/dev/null || fail "$mode: expected no dedicated user or launcher and legacy UID caps"
@@ -1371,7 +1699,7 @@ dedicated_launcher() {
   local mode=$1 count=$2 dir=$T/launcher-$1-$2 cfg drv script id hub uid want extra seen status
   cfg=$dir/config.json
   mkdir -p -- "$dir/bin"
-  evaluate "$fixture" "$T/no-runtime" "on:$mode:2:$count" dedicatedOperator > "$cfg" \
+  evaluate "$T/no-runtime" "on:$mode:2:$count" dedicatedOperator > "$cfg" \
     || fail "$mode: dedicated operator module evaluation"
   jq -e '
     .dedicatedOperatorUser == true and .errors == [] and
@@ -1427,28 +1755,28 @@ SH
 dedicated_bounds() {
   local counts
   for counts in 63:15 64:15 63:16; do
-    evaluate "$fixture" "$T/no-runtime" "on:standalone:$counts" dedicatedOperator | jq -e --arg counts "$counts" '
+    evaluate "$T/no-runtime" "on:standalone:$counts" dedicatedOperator | jq -e --arg counts "$counts" '
       .dedicatedOperatorUser == true and ((.errors == []) == ($counts == "63:15"))
     ' >/dev/null || fail "dedicated UID capacity at allowed:operator counts $counts"
   done
   pass 'dedicated operator user: allows 63/15, rejects 64 allowed or 16 operator UIDs independently'
 }
 amd_operator() {
-  evaluate "$T/f000" "$T/no-runtime" good amdOperator | jq -e '
+  evaluate "$T/no-runtime" good amdOperator '{}' | jq -e '
     .dedicatedOperatorUser == true and .operatorUids == [] and .allowedClientUids == [1000] and .user != null
   ' >/dev/null || fail 'amd-ws did not opt in or split client and operator UIDs'
   pass 'dedicated operator user: amd-ws UID configuration'
 }
 amd_operator_wrapper() {
   local drv
-  drv=$(evaluate "$T/f000" "$T/no-runtime" good amdFleetWrapper | jq -er .) || fail 'amd-ws wrapper evaluation'
+  drv=$(evaluate "$T/no-runtime" good amdFleetWrapper '{}' | jq -er .) || fail 'amd-ws wrapper evaluation'
   script_from_drv "$drv" > "$T/amd-fleet-wrapper" || fail 'cannot read amd-ws fleet wrapper'
   grep -Exq "[[:space:]]*export[[:space:]]+FLEET_OPERATOR_USER=(fleet-operator|'fleet-operator'|\"fleet-operator\")[[:space:]]*" \
     "$T/amd-fleet-wrapper" || fail 'amd-ws fleet wrapper does not export the operator user'
   pass 'dedicated operator user: amd-ws fleet wrapper export'
 }
 amd_operator_sudo() {
-  evaluate "$T/f000" "$T/no-runtime" good amdSudo | jq -e '
+  evaluate "$T/no-runtime" good amdSudo '{}' | jq -e '
     def active: gsub("\\\\\\n"; "") | split("\n") | map(sub("#.*$"; ""));
     def timeout: any(active[]; test("^\\s*Defaults>fleet-operator\\s+timestamp_timeout=0\\s*$"));
     def no_nopasswd: all(active[]; (contains("fleet-operator") and test("NOPASSWD\\s*:")) | not);
@@ -1458,12 +1786,15 @@ amd_operator_sudo() {
   pass 'dedicated operator user: amd-ws NixOS sudo option evaluation'
 }
 config_state() {
-  local w=$1 r=$2 c=$3 state=$1$2$3 cfg=$T/config-$1$2$3.json src old=false
+  local w=$1 r=$2 c=$3 state=$1$2$3 cfg=$T/config-$1$2$3.json src toggles old=false
   src=${current_pi:-${old_pi:-$T/no-runtime}}
   [[ -n $current_pi ]] || old=true
-  evaluate "$T/f$state" "$src" good config > "$cfg" || fail "cannot evaluate state $state"
+  toggles=$(matrix_toggles "$w" "$r" "$c")
+  evaluate "$src" good config "$toggles" > "$cfg" || fail "cannot evaluate state $state"
   jq -e --argjson w "$w" --argjson r "$r" --argjson c "$c" --argjson old "$old" '
     def enabled($n; $v): if $n == 1 then [$v] else [] end;
+    .toggleValues == {host:{artifacts:false,autoRecycle:false,autoRoute:false,copilot:($c == 1),
+      tlamini:($r == 1),workspaceTools:false},worker:($w == 1)} and
     (.errors | length) == (if $old then $r + $c else 0 end) and
     (.macErrors | length) == (if $old then $w else 0 end) and
     .recycleEnabled == false and .recyclerPresent == false and .restartHelperPresent == false and
@@ -1508,7 +1839,7 @@ assertions() {
       bad-alias|non-string-alias) hub="tlamini.host must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}, the hub's host alias grammar." ;;
       collision) mac='tlamini.fleetWorkerUid must be an integer >= 501 that differs from agentUid.' ;;
     esac
-    evaluate "$T/f111" "$src" "$case_name" config | jq -e --arg mac "$mac" --arg hub "$hub" '
+    evaluate "$src" "$case_name" config '{"worker":true,"tlamini":true,"copilot":true}' | jq -e --arg mac "$mac" --arg hub "$hub" '
       def list($s): if $s == "" then [] else [$s] end;
       def no_version: map(select(contains("needs a pi-config input") | not));
       (.macErrors | no_version) == list($mac) and (.errors | no_version) == list($hub)
@@ -1518,8 +1849,10 @@ assertions() {
 }
 old_assertions() {
   local state=$1 w=${1:0:1} r=${1:1:1} c=${1:2:1}
-  evaluate "$T/f$state" "$old_pi" good config | jq -e --arg w "$w" --arg r "$r" --arg c "$c" '
-    def gated($n; $msg): if $n == "1" then [$msg + " needs a pi-config input at 8a6ee9e or newer."] else [] end;
+  local toggles
+  toggles=$(matrix_toggles "$w" "$r" "$c")
+  evaluate "$old_pi" good config "$toggles" | jq -e --arg w "$w" --arg r "$r" --arg c "$c" '
+    def gated($n; $msg): if $n == "1" then [$msg + " needs a pi-config input with llmProxy support."] else [] end;
     .macErrors == gated($w; "tlamini: enableFleetWorker") and
     (.errors | sort) == (gated($r; "amd-ws: enableFleetTlamini") + gated($c; "amd-ws: enableFleetCopilot") | sort)
   ' >/dev/null || fail "old pi-config assertion(s) missing or incorrect for state $state"
@@ -1531,19 +1864,19 @@ recycle_toggle() {
   mkdir -p -- "$pre_socket/fleet/recycler" "$socket_capable/fleet/recycler"
   printf '%s\n' 'export const oldInterface = true;' > "$pre_socket/fleet/recycler/main.ts"
   for source in "$pre_socket" "$T/no-runtime"; do
-    evaluate "$T/recycle-on" "$source" good config | jq -e --arg gate "$gate" '
+    evaluate "$source" good config '{"autoRecycle":true}' | jq -e --arg gate "$gate" '
       .recycleEnabled == true and .recyclerPresent == true and .errors == [$gate]
     ' >/dev/null || fail 'missing or incompatible pi-config recycle assertion missing or incorrect'
   done
   # Isolate the missing-VM assertion from the independent version gate.
   printf '%s\n' 'export const socketEnv = "FLEET_RECYCLER_RESTART_SOCKET";' > "$socket_capable/fleet/recycler/main.ts"
-  evaluate "$T/recycle-on" "$socket_capable" missing-vm config | jq -e '
+  evaluate "$socket_capable" missing-vm config '{"autoRecycle":true}' | jq -e '
     .errors == ["amd-ws: enableFleetAutoRecycle needs the sandboxvmFleet VM in microvm.vms."]
   ' >/dev/null || fail 'missing VM recycle assertion missing or incorrect'
   pass 'amd-ws recycler: absent or pre-socket pi-config and missing VM refused'
 }
 recycle_enabled() {
-  evaluate "$T/recycle-on" "$current_pi" good config | jq -e '
+  evaluate "$current_pi" good config '{"autoRecycle":true}' | jq -e '
     .errors == [] and .recycleEnabled and .recyclerPresent and .restartHelperPresent and
     .hubEnv.FLEET_RECYCLER_WORKERS == "fleet-linux=microvm@fleet-fixture.service" and
     .recycle.env.FLEET_RECYCLER_WORKER == "fleet-linux" and
@@ -1557,16 +1890,9 @@ recycle_enabled() {
   ' >/dev/null || fail 'enabled recycler environment, helper ExecStart, service limits or socket ownership/mode/limits differ from contract'
   pass 'amd-ws recycler: exact worker, VM, root commands and socket permissions'
 }
-# Build explicit workspace-on variants without modifying the checked-in fixture.
-workspace_state() {
-  local state=$1 remote=$2 recycle=$3
-  cp -R -- "$T/f0${remote}0" "$state"
-  force_toggle "$state/machines/amd-ws.nix" enableFleetWorkspaceTools 1
-  force_toggle "$state/machines/amd-ws.nix" enableFleetAutoRecycle "$recycle"
-}
 workspace_off() {
-  local state=$1 file=$T/workspace-off-$1 known linux darwin config
-  known=$(evaluate "$T/f0${state}0" "$locked_pi" good workspaceKnownHosts)
+  local state=$1 file=$T/workspace-off-$1 known linux darwin recycle toggles
+  known=$(evaluate "$locked_pi" good workspaceKnownHosts)
   linux=$(jq -er .linux <<< "$known")
   darwin=$(jq -er .darwin <<< "$known")
   # Frozen pre-toggle bytes (except for the per-run key-derived store paths).
@@ -1575,10 +1901,10 @@ workspace_off() {
     printf '%s' ',{"agentRole":"worker","isolationProfile":"darwin-canary-user","ssh":{"connectTimeoutSec":3,"hostAlias":"tlamini-mock.example","identityFile":"/run/credentials/fleet-hub.service/fleet_tlamini_ssh","knownHostsFile":"'"$darwin"'","remoteCommand":["pi-worker-shim","--stdio"],"user":"fleet-worker"},"workerId":"tlamini"}' >> "$file.expected"
   fi
   printf ']' >> "$file.expected"
-  cp -R -- "$T/f0${state}0" "$file.recycle-on"
-  force_toggle "$file.recycle-on/machines/amd-ws.nix" enableFleetAutoRecycle 1
-  for config in "$T/f0${state}0" "$file.recycle-on"; do
-    evaluate "$config" "$locked_pi" good config | jq -erj '
+  for recycle in 0 1; do
+    toggles=$(jq -cn --argjson remote "$state" --argjson recycle "$recycle" \
+      '{tlamini:($remote == 1), autoRecycle:($recycle == 1)}')
+    evaluate "$locked_pi" good config "$toggles" | jq -erj '
       if .errors == [] then .workers else error("old-lock host assertions failed") end
     ' > "$file.actual"
     cmp -s -- "$file.expected" "$file.actual" || fail 'workspace-off workers JSON is not byte-identical to the old-lock artifact'
@@ -1587,7 +1913,7 @@ workspace_off() {
 }
 workspace_checked_in() {
   local config
-  config=$(evaluate "$fixture" "$current_pi" good config) || fail 'cannot evaluate checked-in Fleet toggles'
+  config=$(evaluate "$current_pi" good config) || fail 'cannot evaluate checked-in Fleet toggles'
   jq -e '.errors == [] and .macErrors == []' <<< "$config" >/dev/null \
     || fail 'checked-in Fleet toggles have failed assertions'
   jq -e '
@@ -1598,9 +1924,9 @@ workspace_checked_in() {
   pass 'workspace as checked in: no failed assertions, toolProfile "workspace" only on fleet-linux'
 }
 workspace_on() {
-  local state=$T/workspace-on
-  workspace_state "$state" 1 1
-  evaluate "$state" "$current_pi" good config | jq -e '
+  local toggles
+  toggles=$(workspace_toggles 1 1)
+  evaluate "$current_pi" good config "$toggles" | jq -e '
     .errors == [] and
     (.workers | fromjson | map([.workerId, has("toolProfile"), .toolProfile])) ==
       [["fleet-linux", true, "workspace"], ["tlamini", false, null]]
@@ -1608,16 +1934,16 @@ workspace_on() {
   pass 'workspace on: fleet-linux only, both prerequisites satisfied'
 }
 workspace_gates() {
-  local enabled=$T/workspace-gates/recycle-on disabled=$T/workspace-gates/recycle-off
+  local enabled disabled
   local no_catalog=$T/workspace-gates/no-catalog missing_recycle missing_catalog missing_both
   mkdir -p -- "$no_catalog/fleet/recycler"
   # Deliberately hold the existing recycler compatibility gate open in this input.
   printf '%s\n' FLEET_RECYCLER_RESTART_SOCKET > "$no_catalog/fleet/recycler/main.ts"
-  workspace_state "$enabled" 0 1
-  workspace_state "$disabled" 0 0
-  missing_recycle=$(evaluate "$disabled" "$current_pi" good config | jq -ce '.errors')
-  missing_catalog=$(evaluate "$enabled" "$no_catalog" good config | jq -ce '.errors')
-  missing_both=$(evaluate "$disabled" "$no_catalog" good config | jq -ce '.errors')
+  enabled=$(workspace_toggles 0 1)
+  disabled=$(workspace_toggles 0 0)
+  missing_recycle=$(evaluate "$current_pi" good config "$disabled" | jq -ce '.errors')
+  missing_catalog=$(evaluate "$no_catalog" good config "$enabled" | jq -ce '.errors')
+  missing_both=$(evaluate "$no_catalog" good config "$disabled" | jq -ce '.errors')
   jq -en --argjson recycle "$missing_recycle" --argjson catalog "$missing_catalog" --argjson both "$missing_both" '
     def fixed_message: startswith("amd-ws: enableFleetWorkspaceTools needs") and
       length > ("amd-ws: enableFleetWorkspaceTools needs" | length);
@@ -1628,11 +1954,10 @@ workspace_gates() {
   pass 'workspace prerequisite assertions: independently absent recycler and catalog, then both'
 }
 auto_route_outputs() {
-  local state=$T/route-on workspace_on_route_off=$T/route-off-workspace-on config
-  workspace_state "$workspace_on_route_off" 1 1
-  workspace_state "$state" 1 1
-  force_toggle "$state/machines/amd-ws.nix" enableFleetAutoRoute 1
-  evaluate "$state" "$current_pi" good config | jq -e '
+  local route_on workspace_on_route_off toggles
+  workspace_on_route_off=$(workspace_toggles 1 1)
+  route_on=$(workspace_toggles 1 1 1)
+  evaluate "$current_pi" good config "$route_on" | jq -e '
     .errors == [] and
     (.routePolicy.path | startswith("/nix/store/")) and
     .hubEnv.FLEET_HUB_ROUTE_POLICY == .routePolicy.path and
@@ -1644,20 +1969,19 @@ auto_route_outputs() {
     (.workers | fromjson | map([.workerId, has("platform"), .platform])) ==
       [["fleet-linux", true, "linux"], ["tlamini", false, null]]
   ' >/dev/null || fail 'auto-routing policy environment, JSON limit/grants, or worker platform differs from contract'
-  for config in "$T/f010" "$workspace_on_route_off"; do
-    evaluate "$config" "$current_pi" good config | jq -e '
+  for toggles in '{"tlamini":true}' "$workspace_on_route_off"; do
+    evaluate "$current_pi" good config "$toggles" | jq -e '
       .errors == [] and
       .routePolicy == null and (.hubEnv | has("FLEET_HUB_ROUTE_POLICY") | not) and
       (.workers | fromjson | all(.[]; has("platform") | not))
-    ' >/dev/null || fail "auto-route artifacts leaked into a routing-off configuration: ${config##*/}"
+    ' >/dev/null || fail "auto-route artifacts leaked into a routing-off configuration: $toggles"
   done
   pass 'auto-routing: exact policy and hub environment, platform only on fleet-linux, no effects when off'
 }
 auto_route_gates() {
-  local root=$T/route-gates case_name state source errors expected
+  local root=$T/route-gates case_name source errors expected workspace recycle toggles
   mkdir -p -- "$root"
   for case_name in enabled no-recycle no-workspace old-route no-route; do
-    state=$root/state-$case_name
     source=$root/source-$case_name
     mkdir -p -- "$source"/{fleet/{hub,recycler},agent/lib/fleet-protocol}
     printf '%s\n' FLEET_RECYCLER_RESTART_SOCKET > "$source/fleet/recycler/main.ts"
@@ -1668,19 +1992,20 @@ auto_route_gates() {
       no-route) ;;
       *) printf '%s\n' 'export const maxTasksPer24h = 500;' > "$source/fleet/hub/route.ts" ;;
     esac
-    workspace_state "$state" 0 1
-    force_toggle "$state/machines/amd-ws.nix" enableFleetAutoRoute 1
+    recycle=true workspace=true
     expected=''
     case $case_name in
       no-recycle)
-        force_toggle "$state/machines/amd-ws.nix" enableFleetAutoRecycle 0
+        recycle=false
         expected=enableFleetAutoRecycle ;;
       no-workspace)
-        force_toggle "$state/machines/amd-ws.nix" enableFleetWorkspaceTools 0
+        workspace=false
         expected=enableFleetWorkspaceTools ;;
       old-route|no-route) expected=pi-config ;;
     esac
-    errors=$(evaluate "$state" "$source" good config | jq -ce '
+    toggles=$(jq -cn --argjson recycle "$recycle" --argjson workspace "$workspace" \
+      '{autoRecycle:$recycle, workspaceTools:$workspace, autoRoute:true}')
+    errors=$(evaluate "$source" good config "$toggles" | jq -ce '
       .errors | map(select(startswith("amd-ws: enableFleetAutoRoute needs ")))
     ') || fail "cannot evaluate auto-route prerequisites: $case_name"
     jq -e --arg expected "$expected" '
@@ -1690,7 +2015,7 @@ auto_route_gates() {
   pass 'auto-routing prerequisites: independently missing recycler, workspace, the route file, or daily-limit support'
 }
 artifact_requires_git() {
-  evaluate "$fixture" "$T/no-runtime" good artifactRequiresGit | jq -e '
+  evaluate "$T/no-runtime" good artifactRequiresGit | jq -e '
     . == ["services.fleetHub: enableArtifacts = true requires services.fleetGitService.enable = true."]
   ' >/dev/null || fail 'enableArtifacts must assert when fleetGitService is absent'
   pass 'hub artifacts require the Git service'
@@ -1704,7 +2029,7 @@ mk_fleet_socket_contract() {
       lower-bound) backlog=1; max_connections=1 ;;
       upper-bound) backlog=32; max_connections=32 ;;
     esac
-    evaluate "$fixture" "$T/no-runtime" "$case_name" mkFleetSocket | \
+    evaluate "$T/no-runtime" "$case_name" mkFleetSocket | \
       jq -e --argjson backlog "$backlog" --argjson connections "$max_connections" '
         .limitsAreIntegers and (.socket == {
           description:"Fixture socket", wantedBy:["sockets.target"], listenStreams:["/run/x.sock"],
@@ -1715,7 +2040,7 @@ mk_fleet_socket_contract() {
   for case_name in missing-backlog zero-backlog oversized-backlog zero-connections oversized-connections \
     world-writable world-readable relative-listener override-{Backlog,Accept,MaxConnections,SocketMode,RemoveOnStop}; do
     status=0
-    evaluate "$fixture" "$T/no-runtime" "$case_name" mkFleetSocket \
+    evaluate "$T/no-runtime" "$case_name" mkFleetSocket \
       > "$T/mkFleetSocket.out" 2> "$T/mkFleetSocket.err" || status=$?
     [[ $status == 1 && ! -s $T/mkFleetSocket.out ]] \
       || fail "mkFleetSocket/$case_name did not fail Nix evaluation (exit $status)"
@@ -1724,7 +2049,7 @@ mk_fleet_socket_contract() {
 }
 git_socket_hardening() {
   local wrong
-  wrong=$(evaluate "$fixture" "$T/no-runtime" good gitService | jq -r '
+  wrong=$(evaluate "$T/no-runtime" good gitService | jq -r '
     [ (if .listenStreams == ["/run/fleet-git-service/git.sock"] then empty else "listenStreams" end),
       (if (.socketConfig | has("ListenStream")) then "legacy socketConfig.ListenStream" else empty end),
       (if .socketConfig.Backlog == 8 then empty else "Backlog" end),
@@ -1737,7 +2062,7 @@ git_backlog_bounds() {
   local value status stderr=$T/git-backlog.err
   for value in 1 32 0 33 8.5 '"8"'; do
     status=0
-    evaluate "$fixture" "$T/no-runtime" "$value" gitBacklog > "$T/git-backlog.json" 2> "$stderr" || status=$?
+    evaluate "$T/no-runtime" "$value" gitBacklog > "$T/git-backlog.json" 2> "$stderr" || status=$?
     case $value in
       1|32)
         if (( status != 0 )) && grep -F 'services.fleetGitService.backlog' "$stderr" | grep -Fq 'does not exist'; then
@@ -1757,7 +2082,7 @@ git_backlog_bounds() {
 }
 fleet_socket_invariant() {
   local sockets violations
-  sockets=$(evaluate "$T/recycle-on" "$T/no-runtime" good fleetSocketInvariant) || fail 'cannot evaluate Fleet socket invariants'
+  sockets=$(evaluate "$T/no-runtime" good fleetSocketInvariant '{"autoRecycle":true}') || fail 'cannot evaluate Fleet socket invariants'
   jq -e '.missingBacklog == {synthetic:["Backlog"]}' <<< "$sockets" >/dev/null \
     || fail 'Fleet socket invariant must reject an Accept=true socket missing only Backlog'
   pass 'Fleet socket invariant rejects the synthetic socket missing Backlog'
@@ -1768,9 +2093,9 @@ fleet_socket_invariant() {
   pass 'every Fleet Accept=true socket has bounded integer limits, removal on stop, and no world access'
 }
 git_service_contract() {
-  local cfg=$T/git-service.json launcher state=$T/git-service-on
+  local cfg=$T/git-service.json launcher
   [[ -f $fixture/modules/services/fleet-git-service.nix ]] || fail 'missing modules/services/fleet-git-service.nix'
-  evaluate "$fixture" "$T/no-runtime" good gitService > "$cfg" || fail 'Git service module evaluation'
+  evaluate "$T/no-runtime" good gitService > "$cfg" || fail 'Git service module evaluation'
   jq -e '
     .errors == [] and
     .disabled == ["services.fleetHub: enableArtifacts = true requires services.fleetGitService.enable = true."] and
@@ -1816,13 +2141,11 @@ git_service_contract() {
   script_from_drv "$launcher" > "$T/git-service-launcher" || fail 'cannot read Git service launcher'
   if grep -Fq 'FLEET_GIT_BIN' "$T/git-service-launcher"; then fail 'module launcher must not set FLEET_GIT_BIN'; fi
 
-  evaluate "$T/f000" "$T/no-runtime" good amdArtifacts | jq -e '
+  evaluate "$T/no-runtime" good amdArtifacts '{}' | jq -e '
     .errors == [] and .enableArtifacts == false and .gitEnabled == false and
     (.environment | has("FLEET_GIT_SERVICE_SOCKET") or has("FLEET_ARTIFACT_DIR") or has("FLEET_GIT_BIN") | not)
   ' >/dev/null || fail 'amd-ws must leave artifacts and the Git service disabled by default'
-  cp -R -- "$T/f000" "$state"
-  force_toggle "$state/machines/amd-ws.nix" enableFleetArtifacts 1
-  evaluate "$state" "$T/no-runtime" good amdArtifacts | jq -e '
+  evaluate "$T/no-runtime" good amdArtifacts '{"artifacts":true}' | jq -e '
     .errors == [] and .enableArtifacts and .gitEnabled and
     .environment.FLEET_GIT_SERVICE_SOCKET == "/run/fleet-git-service/git.sock" and
     (.environment | has("FLEET_GIT_BIN") | not)
@@ -1840,7 +2163,7 @@ repo_principal_separation() {
       *) expected='' ;; # The contract does not prescribe repos assertion wording.
     esac
     status=0
-    evaluate "$fixture" "$T/no-runtime" "$case_name" repoPrincipalSeparation > "$cfg" 2> "$err" || status=$?
+    evaluate "$T/no-runtime" "$case_name" repoPrincipalSeparation > "$cfg" 2> "$err" || status=$?
     if [[ $status == 1 && ! -s $cfg ]] && grep -Fq 'error: Failed Fleet assertions:' "$err" &&
       { [[ -z $expected ]] || grep -Fq "$expected" "$err"; }; then
       continue
@@ -1854,9 +2177,9 @@ repo_principal_separation() {
       printf 'FAIL: repo principal/%s did not reach the expected module assertion (exit %s)\n' "$case_name" "$status" >&2
     fi
   done
-  evaluate "$fixture" "$T/no-runtime" operator-policy repoPrincipalSeparation | jq -e '.policyUnchanged == true' >/dev/null \
+  evaluate "$T/no-runtime" operator-policy repoPrincipalSeparation | jq -e '.policyUnchanged == true' >/dev/null \
     || fail 'explicitly configured operator UID lost the direct route policy'
-  if evaluate "$fixture" "$T/no-runtime" valid repoPrincipalSeparation > "$cfg" 2> "$err"; then
+  if evaluate "$T/no-runtime" valid repoPrincipalSeparation > "$cfg" 2> "$err"; then
     jq -e '(.repos | fromjson) == {demo:"/srv/demo"} and .BindReadOnlyPaths == ["/srv/demo"] and .ProtectHome == "tmpfs"' \
       "$cfg" >/dev/null || fail 'expected exact Git service repo allowlist and read-only bind under ProtectHome=tmpfs'
     launcher=$(jq -er .launcher "$cfg") || fail 'missing hub launcher derivation'
@@ -1871,9 +2194,9 @@ repo_principal_separation() {
   pass 'repo principal separation: denied client, operator prerequisites, repo validation and launcher wiring'
 }
 workspace_parser() {
-  local state=$T/workspace-parser
-  workspace_state "$state" 1 1
-  evaluate "$state" "$current_pi" good config | jq -erj '.workers' > "$T/workspace-workers.json"
+  local toggles
+  toggles=$(workspace_toggles 1 1)
+  evaluate "$current_pi" good config "$toggles" | jq -erj '.workers' > "$T/workspace-workers.json"
   cat > "$T/workspace-parser.ts" <<'TS'
 import { deepStrictEqual } from 'node:assert';
 import { readFileSync } from 'node:fs';
@@ -1976,6 +2299,424 @@ ssh_config() {
   pass 'sshd -T: exact AllowUsers and worker restrictions, other users unchanged'
 }
 
+# Inspect evaluated builders as data; do not execute their shell bodies or
+# instantiate/build the VM tests just to determine the static checks' wiring.
+flake_checks_and_devshell() {
+  local script lint system out=$T/slice5-flake.json err=$T/slice5-flake.err
+  local root=$T/slice5-flake command
+  mkdir -- "$root"
+  cp -R -- "$fixture"/. "$root/"
+  cp -- flake.nix statix.toml "$root/"
+  if [[ -f machines/test-fleet-invariants.nix ]]; then
+    cp -- machines/test-fleet-invariants.nix "$root/machines/"
+  fi
+  find machines -type f -name '*.sh' -print0 > "$T/slice5-scripts"
+  while IFS= read -r -d '' script; do
+    mkdir -p -- "$root/${script%/*}"
+    cp -- "$script" "$root/$script"
+  done < "$T/slice5-scripts"
+  cat > "$root/flake-wiring.nix" <<'NIX'
+let
+  src = builtins.toPath (builtins.getEnv "FLEET_TEST_NIXPKGS");
+  lib = import (src + "/lib");
+  expected = {
+    x86_64-linux = [ "statix" "deadnix" "shellcheck" "fleet-invariants" "fast" ];
+    aarch64-darwin = [ "statix" "deadnix" "shellcheck" "fast" ];
+  };
+  systems = builtins.attrNames expected;
+  nixpkgs = {
+    inherit lib;
+    outPath = src;
+    legacyPackages = lib.genAttrs systems (system: import src { inherit system; });
+  };
+  outputs = (import ./flake.nix).outputs {
+    inherit nixpkgs;
+    self = outputs // { outPath = ./.; };
+    nixpkgs-stable = { };
+    darwin = { };
+    home-manager = { };
+    disko = { };
+    sops-nix = { };
+    noctalia = { };
+    lanzaboote = { };
+    nil = { };
+    nix-secrets = { };
+    playwright = { };
+    microvm = { };
+    pi-agent = { };
+    rex = { };
+    pi-config.outPath = builtins.toPath (builtins.getEnv "FLEET_SLICE5_EMPTY_PI");
+  };
+  checks = system: outputs.checks.${system} or { };
+  devShell = system: outputs.devShells.${system}.default or null;
+  validCheckApp = system: let
+    app = outputs.apps.${system}.check or null;
+    program = if builtins.isAttrs app then app.program or null else null;
+  in builtins.isAttrs app && (app.type or null) == "app"
+    && builtins.isString program && program != "" && lib.hasSuffix "/bin/nixos-config-check" program;
+  invalidApps = map (system: "apps.${system}.check") (builtins.filter (system: !validCheckApp system) systems);
+  missing = lib.concatMap (system:
+    map (name: "checks.${system}.${name}") (builtins.filter
+      (name: !lib.isDerivation ((checks system).${name} or null)) expected.${system})
+    ++ lib.optional (!lib.isDerivation (devShell system)) "devShells.${system}.default"
+  ) systems;
+  builderText = drv: lib.concatStringsSep "\n" (lib.concatMap
+    (name: lib.optional (builtins.isString (drv.${name} or null)) drv.${name})
+    [ "buildCommand" "buildPhase" "checkPhase" "installPhase" ]);
+in {
+  inherit missing invalidApps;
+  systems = if missing != [ ] then { } else lib.genAttrs systems (system: let shell = devShell system; in {
+    # Nixpkgs can report the upstream package name ShellCheck for the
+    # shellcheck tool. Keep the other package names exact.
+    tools = map (pkg: let name = lib.getName pkg; in
+      if name == "ShellCheck" then "shellcheck" else name
+    ) ((shell.nativeBuildInputs or [ ]) ++ (shell.buildInputs or [ ]));
+    commands = lib.genAttrs [ "statix" "deadnix" "shellcheck" ]
+      (name: builderText (checks system).${name});
+  });
+}
+NIX
+  FLEET_SLICE5_EMPTY_PI=$T/no-runtime nix_test eval --offline --impure --json \
+    --file "$root/flake-wiring.nix" > "$out" 2> "$err" \
+    || fail 'flake wiring evaluation failed before producing a result'
+  if ! jq -e '.missing == []' "$out" >/dev/null; then
+    # Only the harness's fixed attribute names can appear in the diagnostic.
+    jq -r '.missing[] | "  missing derivation: " + .' "$out" >&2
+    fail 'expected static-check and devShell derivations for both platforms'
+  fi
+  if ! jq -e '.invalidApps == []' "$out" >/dev/null; then
+    jq -r '.invalidApps[] | "  missing or invalid check app: " + .' "$out" >&2
+    fail 'expected check apps with a program ending in /bin/nixos-config-check for both platforms'
+  fi
+  for system in x86_64-linux aarch64-darwin; do
+    jq -e --arg system "$system" '
+      (["statix","deadnix","shellcheck","alejandra","jq"] - .systems[$system].tools) == []
+    ' "$out" >/dev/null || {
+      jq -r --arg system "$system" '
+        (["statix","deadnix","shellcheck","alejandra","jq"] - .systems[$system].tools)[] | "  missing tool: " + .
+      ' "$out" >&2
+      fail "$system devShell is missing required tools"
+    }
+    for lint in statix deadnix shellcheck; do
+      command=$(jq -er --arg system "$system" --arg lint "$lint" '.systems[$system].commands[$lint]' "$out")
+      # Join shell continuations; ignore comments. A config mention elsewhere
+      # in the derivation does not satisfy the statix command contract.
+      command=$(awk '{ if (sub(/\\$/, "")) { printf "%s", $0; next } print }' <<< "$command" |
+        grep -vE '^[[:space:]]*#') || fail "$system $lint has no inspectable lint command"
+      case $lint in
+        statix)
+          grep -Eq '(^|[[:space:]/";])statix["'"'"']?[[:space:]]+check[[:space:]]+([^;|]*[[:space:]])?(-c[[:space:]]+|--config([[:space:]]+|=))[^[:space:];]*statix\.toml(["'"'"']|[[:space:];]|$)' <<< "$command" \
+            || fail "$system statix check does not use statix.toml"
+          ;;
+        deadnix)
+          grep -Eq '(^|[[:space:]/";])deadnix["'"'"']?[[:space:]]+([^;|]*[[:space:]])?--fail([[:space:];|]|$)' <<< "$command" \
+            || fail "$system deadnix check does not pass --fail"
+          ;;
+        shellcheck)
+          grep -Eq '(^|[[:space:]/";])shellcheck["'"'"']?[[:space:]]' <<< "$command" \
+            || fail "$system is not invoking ShellCheck"
+          # A recursive source selector covers future scripts as well. Accept
+          # a concrete manifest too, but then demand all actual script paths.
+          if ! grep -Eq '(^|[[:space:];/])find[[:space:]]+[^;|]*machines([/"'"'"'[:space:]]|$)[^;|]*-name[[:space:]]+["'"'"']?\*\.sh(["'"'"'[:space:]]|$)' <<< "$command" &&
+            ! { grep -Eq 'shopt[[:space:]]+-s[[:space:]]+([^;]*[[:space:]])?globstar([[:space:];]|$)' <<< "$command" &&
+              grep -Fq 'machines/**/*.sh' <<< "$command"; }; then
+            while IFS= read -r -d '' script; do
+              grep -Fq -- "$script" <<< "$command" || fail "$system ShellCheck omits a checked-in machines shell script"
+            done < "$T/slice5-scripts"
+          fi
+          ;;
+      esac
+    done
+  done
+  pass 'both flake check sets (including fast), check apps, and devShell static lint inputs'
+}
+
+slice5_invariant_eval() {
+  FLEET_SLICE5_MUTATION=$2 nix_test eval --offline --impure --json --file "$1/invariant-probe.nix" \
+    > "$T/slice5-invariants.json" 2> "$T/slice5-invariants.err"
+}
+
+slice5_invariant_accepts() {
+  slice5_invariant_eval "$1" none &&
+    jq -e 'type == "string" and test("^/nix/store/[^/]+\\.drv$")' "$T/slice5-invariants.json" >/dev/null \
+    || fail "Fleet invariant check did not produce a derivation: $2"
+}
+
+slice5_invariant_rejects() {
+  local status=0
+  slice5_invariant_eval "$1" "$2" || status=$?
+  [[ $status == 1 && ! -s $T/slice5-invariants.json ]] || fail "Fleet invariant check did not reject: $3"
+}
+
+fleet_invariants_flake_check() {
+  local root=$T/slice5-invariants
+  [[ -f machines/test-fleet-invariants.nix ]] || fail 'missing machines/test-fleet-invariants.nix'
+  mkdir -- "$root"
+  cp -R -- "$fixture"/. "$root/"
+  cp -- machines/test-fleet-invariants.nix "$root/machines/"
+  cat > "$root/invariant-probe.nix" <<'NIX'
+let
+  pkgs = import (builtins.toPath (builtins.getEnv "FLEET_TEST_NIXPKGS")) { system = "x86_64-linux"; };
+  check = import ./machines/test-fleet-invariants.nix { inherit pkgs; inherit (pkgs) lib; };
+in assert pkgs.lib.isDerivation check; check.drvPath
+NIX
+  slice5_invariant_accepts "$root" 'unchanged modules and helpers'
+
+  # A passing derivation alone is insufficient: independently disable each
+  # safety behavior in its dependency. All mutations stay in the fixture.
+  mv -- "$root/lib/mkFleetSocket.nix" "$root/lib/mkFleetSocket-original.nix"
+  cat > "$root/lib/mkFleetSocket.nix" <<'NIX'
+args: let
+  mutation = builtins.getEnv "FLEET_SLICE5_MUTATION";
+  mutate =
+    if mutation == "missing-backlog" && !(args ? backlog) then { backlog = 1; }
+    else if mutation == "invalid-backlog" && args ? backlog && builtins.isInt args.backlog
+      && (args.backlog < 1 || args.backlog > 32) then { backlog = 1; }
+    else if mutation == "world-socket" && args ? socketMode
+      && builtins.isString args.socketMode && builtins.match "0[0-7]{2}[1-7]" args.socketMode != null
+      then { socketMode = "0660"; }
+    else { };
+in import ./mkFleetSocket-original.nix (args // mutate)
+NIX
+  slice5_invariant_accepts "$root" 'transparent socket constructor wrapper'
+  slice5_invariant_rejects "$root" missing-backlog 'a constructor that accepts missing backlog'
+  slice5_invariant_rejects "$root" invalid-backlog 'a constructor that accepts out-of-range backlog'
+  slice5_invariant_rejects "$root" world-socket 'a constructor that accepts world access'
+  mv -- "$root/lib/mkFleetSocket-original.nix" "$root/lib/mkFleetSocket.nix"
+
+  mv -- "$root/lib/pi-config-compat.nix" "$root/lib/pi-config-compat-original.nix"
+  cat > "$root/lib/pi-config-compat.nix" <<'NIX'
+args@{ lib, piConfig }: let
+  mutation = builtins.getEnv "FLEET_SLICE5_MUTATION";
+  declared = piConfig.fleetCapabilities or null;
+  mutate =
+    if mutation == "ignore-declarations" then lib.filterAttrs (_: v: !builtins.isBool v) declared
+    else if mutation == "allow-non-boolean" then builtins.mapAttrs (_: v: if builtins.isBool v then v else false) declared
+    else declared;
+  input = if builtins.isAttrs declared then piConfig // { fleetCapabilities = mutate; } else piConfig;
+in import ./pi-config-compat-original.nix (args // { piConfig = input; })
+NIX
+  slice5_invariant_accepts "$root" 'transparent pi-config compatibility wrapper'
+  slice5_invariant_rejects "$root" ignore-declarations 'a compatibility helper that ignores declared booleans'
+  slice5_invariant_rejects "$root" allow-non-boolean 'a compatibility helper that accepts non-boolean declarations'
+  mv -- "$root/lib/pi-config-compat-original.nix" "$root/lib/pi-config-compat.nix"
+
+  # Inject a socket into the real module graph, not into a duplicate of the
+  # check. The positive control distinguishes invariant rejection from a
+  # malformed module fixture or a missing module argument.
+  mv -- "$root/modules/services/fleet-recycler.nix" "$root/modules/services/fleet-recycler-original.nix"
+  cat > "$root/modules/services/fleet-recycler.nix" <<'NIX'
+{ config, lib, ... }: {
+  imports = [ ./fleet-recycler-original.nix ];
+  config = lib.mkIf config.services.fleetRecycler.enable {
+    systemd.sockets.slice5-invariant-control = {
+      listenStreams = [ "/run/slice5-invariant-control.sock" ];
+      socketConfig = {
+        Accept = true;
+        Backlog = 1;
+        MaxConnections = 1;
+        RemoveOnStop = true;
+        SocketMode = "0660";
+      };
+    };
+  };
+}
+NIX
+  slice5_invariant_accepts "$root" 'synthetic Accept=true socket with valid Backlog'
+  sed -i '/^        Backlog = 1;$/d' "$root/modules/services/fleet-recycler.nix"
+  slice5_invariant_rejects "$root" none 'synthetic Accept=true socket without Backlog'
+
+  mv -- "$root/modules/services/fleet-recycler-original.nix" "$root/modules/services/fleet-recycler.nix"
+  mv -- "$root/modules/services/fleet-host-options.nix" "$root/modules/services/fleet-host-options-original.nix"
+  cat > "$root/modules/services/fleet-host-options.nix" <<'NIX'
+args@{ lib, ... }: (import ./fleet-host-options-original.nix args) // {
+  options.fleet.host = (import ./fleet-host-options-original.nix args).options.fleet.host // {
+    artifacts = (lib.mkEnableOption "Slice 5 synthetic default") // { default = false; };
+  };
+}
+NIX
+  slice5_invariant_accepts "$root" 'synthetic false option default'
+  sed -i 's/default = false;/default = true;/' "$root/modules/services/fleet-host-options.nix"
+  slice5_invariant_rejects "$root" none 'synthetic true option default'
+  pass 'Fleet invariant derivation rejects regressions in helpers, sockets, and opt-in defaults'
+}
+
+verify_nixos_config_skill() {
+  local dir=.pi/skills/verify-nixos-config file paths python site
+  local features=0
+  for file in .pi .pi/skills "$dir" "$dir/features"; do
+    [[ -d $file && ! -L $file ]] || fail "missing or symlinked skill directory: $file"
+  done
+  for file in "$dir/SKILL.md" "$dir/features/README.md"; do
+    [[ -f $file && ! -L $file ]] || fail "missing or symlinked skill document: $file"
+  done
+  for file in "$dir/"* "$dir/features/"*; do
+    [[ ! -L $file ]] || fail 'the skill directory contains a symlink'
+  done
+  for file in "$dir/features/"*; do
+    if [[ $file == *.md && $file != "$dir/features/README.md" ]]; then
+      [[ -f $file ]] || fail 'a skill feature document is not a regular file'
+      features=$((features + 1))
+    fi
+  done
+  (( features >= 3 )) || fail 'expected at least three skill feature documents besides README.md'
+
+  # Use a real YAML parser from pinned nixpkgs; no installation, downloads,
+  # or execution of any shell examples in the skill is permitted here.
+  paths=$(nix_test eval --offline --impure --json --expr '
+    let pkgs = import (builtins.toPath (builtins.getEnv "FLEET_TEST_NIXPKGS")) {};
+    in { python = "${pkgs.python3}/bin/python3";
+         site = "${pkgs.python3Packages.pyyaml}/${pkgs.python3.sitePackages}"; }
+  ') || fail 'cannot resolve the pinned YAML parser'
+  python=$(jq -er .python <<< "$paths")
+  site=$(jq -er .site <<< "$paths")
+  [[ -x $python && -d $site ]] || fail 'pinned Python and PyYAML must be available offline to validate SKILL.md'
+  PYTHONNOUSERSITE=1 PYTHONPATH="$site" "$python" -P - "$dir/SKILL.md" <<'PYTHON' || fail 'invalid verify-nixos-config skill content'
+import re
+import sys
+
+import yaml
+
+
+def require(condition, message):
+    if not condition:
+        sys.exit(message)
+
+
+class FrontmatterLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        require(len(mapping) == len(node.value), "Duplicate YAML frontmatter key")
+        return mapping
+
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    text = source.read(65537)
+require(len(text) <= 65536, "SKILL.md exceeds the validation size limit")
+front = re.match(r"\A---[ \t]*\n(.*?)\n---[ \t]*\n", text, re.S)
+require(front is not None, "Missing delimited YAML frontmatter")
+try:
+    require(not any(isinstance(t, (yaml.AliasToken, yaml.AnchorToken))
+                    for t in yaml.scan(front[1])), "Frontmatter may not use YAML aliases or anchors")
+    meta = yaml.load(front[1], Loader=FrontmatterLoader)
+except (yaml.YAMLError, RecursionError):
+    sys.exit("Invalid YAML frontmatter")
+require(isinstance(meta, dict) and meta.get("name") == "verify-nixos-config"
+        and isinstance(meta.get("description"), str) and meta["description"].strip(),
+        "Wrong skill name or missing YAML description")
+require(not re.search(r"\b(?:TODO|TBD)\b|<app>", text, re.I), "Placeholder marker in SKILL.md")
+body = text[front.end():]
+headings = list(re.finditer(r"^#{1,6}[ \t]+(.+)$", body, re.M))
+sections = [(h[1].lower(), body[h.end():headings[i + 1].start() if i + 1 < len(headings) else len(body)])
+            for i, h in enumerate(headings)]
+for title, terms, label in (
+    (r"safety|trust", (r"untrusted",), "untrusted-repository safety gate"),
+    (r"static|eval|lint", (r"\bnix flake check\b",), "static/eval checks"),
+    (r"offline|suite", (r"\bCI=1\b", r"machines/test-fleet-worker\.sh",
+                         r"machines/sandboxvm/test-share-isolation\.sh"), "offline Fleet and SandboxVM suites"),
+    (r"kvm|vm checks|virtual", (r"\bKVM\b", r"fleet-recycler", r"fleet-git-service"), "KVM Fleet checks"),
+    (r"evidence|bundle", (r"\bumask 077\b", r"SHA[ -]?256|sha256sum|shasum\s+-a\s+256"), "evidence bundling"),
+    (r"clean[ -]?up", (), "cleanup"),
+):
+    section = "\n".join(heading + "\n" + content for heading, content in sections
+                        if re.search(title, heading) and content.strip())
+    require(section and all(re.search(term, section, re.I) for term in terms), "Missing grounded section: " + label)
+PYTHON
+  pass 'verification skill paths, YAML metadata, sections, and placeholder policy'
+}
+
+runbook_and_readme_hygiene() {
+  local bad=0 disko_locked=0
+  if ! awk '
+    BEGIN {
+      count = split("fleet.tlamini.enable fleet.host.copilot fleet.host.tlamini fleet.host.autoRecycle fleet.host.workspaceTools fleet.host.autoRoute", options)
+    }
+    /enableFleet(Worker|Copilot|Tlamini|AutoRecycle|WorkspaceTools|AutoRoute|Artifacts)/ {
+      printf "%s:%d: obsolete private Fleet toggle\n", FILENAME, FNR > "/dev/stderr"
+      bad = 1
+    }
+    /8a6ee9e|4a86d9e/ {
+      printf "%s:%d: obsolete hardcoded pi-config commit\n", FILENAME, FNR > "/dev/stderr"
+      bad = 1
+    }
+    {
+      for (i in options) {
+        option = options[i]
+        gsub(/[.]/, "[.]", option)
+        if ($0 ~ ("(^|[^[:alnum:]_.-])" option "([^[:alnum:]_.-]|$)")) seen[i] = 1
+      }
+    }
+    END {
+      for (i = 1; i <= count; i++) if (!seen[i]) {
+        printf "%s: missing typed option %s\n", FILENAME, options[i] > "/dev/stderr"
+        bad = 1
+      }
+      exit bad
+    }
+  ' machines/tlamini.md; then bad=1; fi
+
+  # A README can use this checkout's lock instead of duplicating a revision.
+  if jq -e '.nodes[.nodes[.root].inputs.disko].locked
+    | ((.rev // "") | test("^[0-9a-f]{40}$")) or ((.narHash // "") | test("^sha256-[A-Za-z0-9+/]{43}=$"))' \
+    flake.lock >/dev/null 2>&1; then disko_locked=1; fi
+
+  # Static Markdown guard: inspect commands and references as data only.
+  if ! awk -v disko_locked="$disko_locked" '
+    function violation(message) {
+      printf "%s:%d: %s\n", FILENAME, FNR, message > "/dev/stderr"
+      bad = 1
+    }
+    function inspect(block, unchecked) {
+      gsub(/\\[ \t]*\n[ \t]*/, " ", block)
+      if (block ~ /(^|\n)[ \t]*(sudo[ \t]+)?nix[ \t]+[^\n;|]*run[ \t]+[^\n;|]*github:nix-community\/disko([#"\047[:space:]]|$)/) {
+        print FILENAME ": nix run uses a disko flake without a ref" > "/dev/stderr"
+        bad = 1
+      }
+      # Only excuse a mutable archive when its own fetch specifies the hash.
+      unchecked = block
+      if (gsub(hashed_fetch, "", unchecked)) pinned = 1
+      if (unchecked ~ /disko\/archive\/(refs\/heads\/)?master[.]tar[.]gz/) {
+        print FILENAME ": unpinned disko master archive" > "/dev/stderr"
+        bad = 1
+      }
+      if (block ~ ("github:nix-community/disko(/(" ref ")|[?&](rev|ref)=(refs/tags/)?(" ref "))" endref) ||
+          block ~ ("github[.]com/nix-community/disko/archive/(refs/tags/)?(" ref ")[.](tar[.]gz|zip)" endref) ||
+          (disko_locked && block ~ /(^|[^[:alnum:]_-])disko([^[:alnum:]_-]|$)/ && block ~ /flake[.]lock/)) pinned = 1
+      if (block ~ /(^|[^[:alnum:]_-])nix[[:space:]]+(flake[[:space:]]+check|develop)([^[:alnum:]_-]|$)/) dev = 1
+    }
+    BEGIN {
+      ref = "[[:xdigit:]]{40}|v?[0-9]+[.][0-9]+([.][0-9]+)?([-+][[:alnum:].-]+)?"
+      endref = "([^[:alnum:]_./-]|$)"
+      url = "url[[:space:]]*=[[:space:]]*\"https://github[.]com/nix-community/disko/"
+      hash = "(sha256|hash)[[:space:]]*=[[:space:]]*\"(sha256-[A-Za-z0-9+/]{43}=|[0-9a-z]{52}|[[:xdigit:]]{64})\""
+      fetch = "fetchTarball[[:space:]]*[{][^{}]*"
+      hashed_fetch = fetch "(" url "[^{}]*" hash "|" hash "[^{}]*" url ")[^{}]*[}]"
+    }
+    /nixos-23[.]11/ { violation("stale NixOS 23.11 ISO reference") }
+    /raw[.]githubusercontent[.]com\/[^\/[:space:]]+\/[^\/[:space:]]+\/(refs\/heads\/)?main\// {
+      violation("mutable raw GitHub main URL")
+    }
+    /^[[:space:]]*$/ { inspect(paragraph); paragraph = ""; next }
+    { paragraph = paragraph $0 "\n" }
+    END {
+      inspect(paragraph)
+      if (!pinned) { print FILENAME ": missing disko pin or lock-backed instructions" > "/dev/stderr"; bad = 1 }
+      if (!dev) { print FILENAME ": missing nix flake check or nix develop" > "/dev/stderr"; bad = 1 }
+      exit bad
+    }
+  ' README.md; then bad=1; fi
+
+  (( bad == 0 )) || return 1
+  pass 'runbook and README hygiene: typed options, current install references, pinned disko, and verification entry point'
+}
+
+check 'runbook and README hygiene' runbook_and_readme_hygiene
+check 'flake checks and devShell wiring' flake_checks_and_devshell
+check 'fleet-invariants flake check' fleet_invariants_flake_check
+check 'verify-nixos-config skill structure' verify_nixos_config_skill
+check 'Fleet module default-off invariant' default_off
+check 'fleet.host override registry' host_toggle_registry
+check 'checked-in Fleet host opt-ins' checked_in_toggles
 check 'path guard' guard_test
 check 'Ed25519 grammar' nix_keys
 check 'hub providers' provider_config
@@ -1996,6 +2737,8 @@ check 'dedicated operator user (amd-ws)' amd_operator
 check 'dedicated operator user (amd-ws wrapper)' amd_operator_wrapper
 check 'dedicated operator user (amd-ws sudo)' amd_operator_sudo
 check 'host assertions' assertions
+check 'pi-config-compat' pi_config_compat
+check 'pi-config-compat consumers' pi_config_compat_consumers
 for state in 000 001 010 011 100 101 110 111; do
   check "toggle state $state" config_state "${state:0:1}" "${state:1:1}" "${state:2:1}"
   if [[ -n $old_pi ]]; then check "old input state $state" old_assertions "$state"; fi
@@ -2019,24 +2762,63 @@ else
 fi
 if [[ -n $current_pi ]]; then check 'amd-ws auto-route outputs' auto_route_outputs; fi
 check 'amd-ws auto-route prerequisites' auto_route_gates
-if [[ -n $bun_bin && -n $current_pi ]]; then check 'runtime parsers' parse_runtime; fi
-artifacts
-check 'worker SSH keys' worker_keys
-make_dispatcher
-check 'bash syntax' static_scripts
-if [[ -n $shellcheck_bin ]]; then check ShellCheck check_shellcheck; fi
-if [[ -n $sshd_bin ]]; then check sshd ssh_config; fi
-if [[ -n $flock_bin ]]; then
-  check 'concurrent reset' concurrency
-  check 'reset refusals' reset_refusals
-  check 'reset failures' reset_failures
-  check 'reset launchd proof refusals' reset_launch_proof_failures
-  check 'reset late rechecks' reset_rechecks
-  check 'reset success and rerun' reset_success
+if [[ -n $bun_bin && -n $current_pi ]]; then
+  matrix_ready=true
+  for state in 000 001 010 011 100 101 110 111; do
+    if [[ ! -s $T/config-$state.json ]]; then matrix_ready=false; break; fi
+  done
+  if [[ $matrix_ready == true ]]; then check 'runtime parsers' parse_runtime
+  else skip 'runtime parsers (toggle matrix did not produce all JSON artifacts)'; fi
 fi
-check 'forced wrapper' wrapper
-check 'activation' activation
+check 'launchd capture probe & fixture schema' launchd_capture_contract
+stubbed_mac_checks=()
+check_stubbed_mac() {
+  stubbed_mac_checks+=("$1")
+  check "$@"
+}
+prior_failures=$failures
+check 'generate Fleet script artifacts' artifacts
+if (( failures == prior_failures )); then
+  check 'worker SSH keys' worker_keys
+  make_dispatcher
+  check 'bash syntax' static_scripts
+  if [[ -n $shellcheck_bin ]]; then check ShellCheck check_shellcheck; fi
+  if [[ -n $sshd_bin ]]; then check sshd ssh_config; fi
+  if [[ -n $flock_bin ]]; then
+    check_stubbed_mac 'concurrent reset' concurrency
+    check_stubbed_mac 'reset refusals' reset_refusals
+    check_stubbed_mac 'reset failures' reset_failures
+    check_stubbed_mac 'reset launchd proof refusals' reset_launch_proof_failures
+    check_stubbed_mac 'reset late rechecks' reset_rechecks
+    check_stubbed_mac 'reset success and rerun' reset_success
+    check_stubbed_mac 'reset launchd fixture replay' reset_launchd_fixture_replay
+  fi
+  check_stubbed_mac 'forced wrapper' wrapper
+  check_stubbed_mac 'activation' activation
+else
+  blocked=('worker SSH keys' 'bash syntax' 'forced wrapper' activation)
+  if [[ -n $shellcheck_bin ]]; then blocked+=(ShellCheck); fi
+  if [[ -n $sshd_bin ]]; then blocked+=(sshd); fi
+  if [[ -n $flock_bin ]]; then
+    blocked+=('concurrent reset' 'reset refusals' 'reset failures' 'reset launchd proof refusals' 'reset late rechecks' 'reset success and rerun' 'reset launchd fixture replay')
+  fi
+  for label in "${blocked[@]}"; do skip "$label (script artifact generation failed)"; done
+fi
 report_skips
+if [[ $test_os != Darwin ]]; then
+  printf '%s\n' 'Stubbed (off-macOS, not verified on real launchd):'
+  if (( ${#stubbed_mac_checks[@]} )); then
+    printf '  - %s\n' "${stubbed_mac_checks[@]}"
+  else
+    printf '%s\n' '  - no macOS check groups ran'
+  fi
+  # JSON-quote provenance before emitting fixture-supplied text to a terminal.
+  if ! provenance=$(jq -sea 'if length == 1 then .[0].provenance | select(type == "string" and length > 0) else empty end' \
+    "$launchd_transcripts" 2>/dev/null); then
+    provenance='unavailable (fixture missing or invalid)'
+  fi
+  printf '  - fixture provenance: %s\n' "$provenance"
+fi
 printf 'Fleet: %d check groups, %d failures, %d skips, %ds\n' \
   "$checks" "$failures" "$(if [[ -f $T/skipped ]]; then wc -l < "$T/skipped"; else echo 0; fi)" "$SECONDS"
 (( failures == 0 ))

@@ -5,7 +5,8 @@ export GIT_OPTIONAL_LOCKS=0 LC_ALL=C
 if [[ -n ${CI:-} ]]; then : "${REQUIRE_PWSH=1}"; fi
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
-readonly REPO_ROOT="$(pwd -P)"
+REPO_ROOT=$(pwd -P)
+readonly REPO_ROOT
 source "$REPO_ROOT/machines/sandboxvm/test-lib.sh"
 require_non_root
 init_test_workspace sandboxvm-win-pi-test
@@ -1328,7 +1329,7 @@ SH
       | select(.type == "github" and .owner == "nixos" and .repo == "nixpkgs"
           and (.rev | test("\\A[0-9a-f]{40}\\z")) and (.narHash | test("\\Asha256-[A-Za-z0-9+/]{43}=\\z")))
       | {type, owner, repo, rev, narHash}' "$REPO_ROOT/flake.lock") || fail 'cannot read pinned nixpkgs source for gitleaks'
-    out=$(SANDBOXVM_TEST_NIXPKGS=$pin NIX_PATH= nix --extra-experimental-features 'nix-command flakes' \
+    out=$(SANDBOXVM_TEST_NIXPKGS=$pin NIX_PATH='' nix --extra-experimental-features 'nix-command flakes' \
       build --impure --no-link --print-out-paths --expr '
         let source = builtins.fetchTree (builtins.fromJSON (builtins.getEnv "SANDBOXVM_TEST_NIXPKGS"));
         in (import source.outPath { system = builtins.currentSystem; config = {}; overlays = []; }).gitleaks

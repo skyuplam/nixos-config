@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Start-up isolation guard for sandbox VM virtiofs exports. Packaged by
 # share-isolation.nix with pkgs.writeShellApplication (bash, strict mode,
 # static analysis at build time).

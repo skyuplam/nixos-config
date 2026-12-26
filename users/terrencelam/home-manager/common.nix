@@ -3,8 +3,6 @@
   isWSL,
   ...
 }: {
-  config,
-  lib,
   pkgs,
   ...
 }: let

@@ -7,7 +7,7 @@
   pkgs,
   ...
 }: let
-  enableFleetWorker = true;
+  enableFleetWorker = config.fleet.tlamini.enable;
 
   settings = inputs.nix-secrets.tlamini;
   ed25519KeyData = import ../lib/ed25519.nix;
@@ -15,8 +15,11 @@
   fleetWorkerUid = settings.fleetWorkerUid or 503;
   uidString = toString fleetWorkerUid;
 
-  # First in the pi-config revision that has the hub's platform binding.
-  piConfigSupported = builtins.pathExists "${inputs.pi-config}/fleet/llm-proxy/io.ts";
+  # `llmProxy` also stands for the hub's platform binding.
+  piCompat = import ../lib/pi-config-compat.nix {
+    inherit lib;
+    piConfig = inputs.pi-config;
+  };
   fleetRuntime = inputs.pi-config.packages.${pkgs.stdenv.hostPlatform.system}.fleet-runtime;
 
   # Exists while a reset runs and stays after a failed one.
@@ -346,6 +349,8 @@
     '';
   };
 in {
+  options.fleet.tlamini.enable = lib.mkEnableOption "Fleet canary worker on tlamini";
+
   config = lib.mkIf enableFleetWorker {
     users = {
       knownUsers = ["fleet-worker"];
@@ -503,8 +508,8 @@ in {
         message = "tlamini.fleetWorkerUid must be an integer >= 501 that differs from agentUid.";
       }
       {
-        assertion = piConfigSupported;
-        message = "tlamini: enableFleetWorker needs a pi-config input at 8a6ee9e or newer.";
+        assertion = piCompat.llmProxy;
+        message = "tlamini: enableFleetWorker needs a pi-config input with llmProxy support.";
       }
     ];
   };

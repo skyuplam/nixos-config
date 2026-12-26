@@ -41,7 +41,7 @@
           callPackage = callPlaywrightPackage;
         };
       in {
-        playwright-test = playwrightPackages.playwright-test;
+        inherit (playwrightPackages) playwright-test;
         playwright-driver = playwrightPackages.playwright-core;
       })
       (_final: prev: {pi = inputs.pi-agent.packages.${prev.stdenv.hostPlatform.system}.default;})
@@ -485,7 +485,7 @@
 
       microvm = {
         hypervisor = "cloud-hypervisor";
-        vcpu = settings.vcpu;
+        inherit (settings) vcpu;
         mem = settings.memoryMiB;
         socket = "control.socket";
         vsock.cid = settings.vsockCid;
@@ -505,7 +505,7 @@
           {
             type = "tap";
             id = settings.tap;
-            mac = settings.mac;
+            inherit (settings) mac;
           }
         ];
 

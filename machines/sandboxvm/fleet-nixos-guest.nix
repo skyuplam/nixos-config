@@ -394,7 +394,7 @@
 
       microvm = {
         hypervisor = "cloud-hypervisor";
-        vcpu = settings.vcpu;
+        inherit (settings) vcpu;
         mem = settings.memoryMiB;
         socket = "control.socket";
         vsock.cid = settings.vsockCid;
@@ -413,7 +413,7 @@
           {
             type = "tap";
             id = settings.tap;
-            mac = settings.mac;
+            inherit (settings) mac;
           }
         ];
 

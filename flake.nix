@@ -63,7 +63,7 @@
     ...
   }: let
     overlays = [
-      (final: prev: {customPkgs = import ./pkgs {pkgs = final;};})
+      (final: _prev: {customPkgs = import ./pkgs {pkgs = final;};})
       (_final: prev: {stable = import nixpkgs-stable {inherit (prev.stdenv.hostPlatform) system;};})
       (_final: prev: {nil = inputs.nil.packages.${prev.stdenv.hostPlatform.system}.default;})
       # Custom package: intune-portal - Microsoft Intune Company Portal with version control
@@ -80,6 +80,90 @@
     mkSystem = import ./lib/mksystem.nix {
       inherit overlays nixpkgs inputs;
     };
+
+    # Static lint checks and their tools, for both development systems.
+    staticChecks = pkgs: {
+      statix = pkgs.runCommand "statix" {} ''
+        ${pkgs.statix}/bin/statix check -c ${./statix.toml} ${./.}
+        touch "$out"
+      '';
+      deadnix = pkgs.runCommand "deadnix" {} ''
+        ${pkgs.deadnix}/bin/deadnix --fail ${./.}
+        touch "$out"
+      '';
+      # From the root, so that `source` paths in the scripts resolve.
+      # Production scripts keep the default severity, so that unquoted
+      # expansions (SC2086) in isolation guards fail. Tests only fail on warnings.
+      shellcheck = pkgs.runCommand "shellcheck" {} ''
+        cd ${./.}
+        find machines -type f -name '*.sh' ! -name 'test-*.sh' -print0 | xargs -0 -r ${pkgs.shellcheck}/bin/shellcheck -x
+        find machines -type f -name 'test-*.sh' -print0 | xargs -0 -r ${pkgs.shellcheck}/bin/shellcheck -x -S warning
+        touch "$out"
+      '';
+    };
+    # Add a `fast` check that builds all of the given offline, non-KVM checks.
+    withFast = pkgs: checks: checks // {fast = pkgs.linkFarm "fast" checks;};
+    # `nix run .#check`: the flake checks, then the shell suites that run on the
+    # host instead of in the Nix build sandbox.
+    checkApp = pkgs:
+      pkgs.writeShellApplication {
+        name = "nixos-config-check";
+        runtimeInputs = [pkgs.nix pkgs.jq pkgs.shellcheck pkgs.bun pkgs.coreutils];
+        text = ''
+          fast=false
+          for arg in "$@"; do
+            case $arg in
+              --fast) fast=true ;;
+              *)
+                echo 'usage: nixos-config-check [--fast]' >&2
+                exit 2
+                ;;
+            esac
+          done
+
+          if [[ ! -f ./flake.nix || ! -f ./machines/test-fleet-worker.sh ]]; then
+            echo 'nixos-config-check: run from the root of a nixos-config checkout' >&2
+            exit 1
+          fi
+          export GIT_OPTIONAL_LOCKS=0
+
+          os=$(uname -s)
+          arch=$(uname -m)
+          case $os-$arch in
+            Linux-x86_64) system=x86_64-linux ;;
+            Darwin-arm64) system=aarch64-darwin ;;
+            *)
+              echo "nixos-config-check: unsupported host: $os $arch" >&2
+              exit 1
+              ;;
+          esac
+
+          step() {
+            echo "nixos-config-check: running: $*"
+            "$@" || {
+              status=$?
+              echo "nixos-config-check: FAILED (exit $status): $*" >&2
+              exit "$status"
+            }
+          }
+
+          if $fast; then
+            step nix build --no-link --keep-going ".#checks.$system.fast"
+          else
+            step nix flake check --keep-going
+          fi
+          step env CI=1 ./machines/test-fleet-worker.sh
+          if [[ $os == Linux ]]; then
+            step ./machines/sandboxvm/test-share-isolation.sh
+            step ./machines/sandboxvm/windows/test-pi-bare-repo.sh
+          fi
+          echo 'nixos-config-check: all steps passed'
+        '';
+      };
+    devShell = pkgs:
+      pkgs.mkShell {
+        packages = [pkgs.statix pkgs.deadnix pkgs.shellcheck pkgs.alejandra pkgs.jq pkgs.bun (checkApp pkgs)];
+      };
   in {
     # Bainary cache hint in Flakes https://nixos.wiki/wiki/Binary_Cache#Binary_cache_hint_in_Flakes
     nixConfig = {
@@ -91,11 +175,6 @@
         "nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs="
         "noctalia.cachix.org-1:pCOR47nnMEo5thcxNDtzWpOxNFQsBRglJzxWPp3dkU4="
       ];
-    };
-
-    nixosConfigurations.amd-linux = mkSystem "amd-linux" {
-      system = "x86_64-linux";
-      user = "terrencelam";
     };
 
     nixosConfigurations.amd-ws = mkSystem "amd-ws" {
@@ -130,31 +209,62 @@
       modules = [./machines/tlamini.nix];
     };
 
-    # Real-systemd tests of automatic recycling, the guest disk wipe and the
-    # guest's limits. They need KVM; run them on tlamws
-    # (machines/test-fleet-recycler.nix).
+    devShells.x86_64-linux.default = devShell nixpkgs.legacyPackages.x86_64-linux;
+    devShells.aarch64-darwin.default = devShell nixpkgs.legacyPackages.aarch64-darwin;
+
+    apps.x86_64-linux.check = {
+      type = "app";
+      program = "${checkApp nixpkgs.legacyPackages.x86_64-linux}/bin/nixos-config-check";
+      meta.description = "Run nixos-config flake checks and host test suites";
+    };
+    apps.aarch64-darwin.check = {
+      type = "app";
+      program = "${checkApp nixpkgs.legacyPackages.aarch64-darwin}/bin/nixos-config-check";
+      meta.description = "Run nixos-config flake checks and host test suites";
+    };
+
+    checks.aarch64-darwin = let
+      pkgs = nixpkgs.legacyPackages.aarch64-darwin;
+    in
+      withFast pkgs (staticChecks pkgs);
+
+    # Static checks and Fleet invariants need no KVM. The real-systemd tests of
+    # automatic recycling, the guest disk wipe and the guest's limits do; run
+    # them on tlamws (machines/test-fleet-recycler.nix).
     checks.x86_64-linux = let
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
       tests = import ./machines/test-fleet-recycler.nix {
         nixpkgsSource = nixpkgs.outPath;
         piConfig = inputs.pi-config;
       };
+      piCompat = import ./lib/pi-config-compat.nix {
+        inherit (nixpkgs) lib;
+        piConfig = inputs.pi-config;
+      };
     in
-      {
+      withFast pkgs (staticChecks pkgs
+        // {
+          fleet-invariants = import ./machines/test-fleet-invariants.nix {
+            inherit pkgs;
+            inherit (nixpkgs) lib;
+          };
+        })
+      // {
         fleet-recycler = tests.recycler;
         fleet-recycler-wipe = tests.wipe;
         fleet-guest-limits = tests.limits;
       }
       # Needs no KVM. Older pi-config revisions have no tool catalog.
-      // nixpkgs.lib.optionalAttrs (builtins.pathExists "${inputs.pi-config}/agent/lib/fleet-protocol/tool-catalog.ts") {
+      // nixpkgs.lib.optionalAttrs piCompat.toolCatalog {
         fleet-tool-catalog = import ./machines/test-fleet-tool-catalog.nix {
-          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          inherit pkgs;
           piConfig = inputs.pi-config;
           piAgent = inputs.pi-agent;
         };
       }
       # A real-systemd test as above; also runs without KVM, slowly. Older
       # pi-config revisions have no Git service.
-      // nixpkgs.lib.optionalAttrs (builtins.pathExists "${inputs.pi-config}/fleet/git-service/main.ts") {
+      // nixpkgs.lib.optionalAttrs piCompat.gitService {
         fleet-git-service = import ./machines/test-fleet-git-service.nix {
           nixpkgsSource = nixpkgs.outPath;
           piConfig = inputs.pi-config;

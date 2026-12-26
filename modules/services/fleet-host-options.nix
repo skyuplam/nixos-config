@@ -1,0 +1,11 @@
+# Fleet hub features that each host turns on for itself. All default to off.
+{lib, ...}: {
+  options.fleet.host = {
+    copilot = lib.mkEnableOption "the Copilot upstream for the Fleet LLM proxy";
+    tlamini = lib.mkEnableOption "the `tlamini` canary worker on the Fleet hub";
+    autoRecycle = lib.mkEnableOption "automatic recycling of `fleet-linux`";
+    workspaceTools = lib.mkEnableOption "workspace tools for `fleet-linux`";
+    autoRoute = lib.mkEnableOption "automatic routing to `fleet-linux`";
+    artifacts = lib.mkEnableOption "isolated artifact staging via `fleet-git-service`";
+  };
+}

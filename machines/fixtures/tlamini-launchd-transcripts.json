@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "provenance": "modeled-from-940f43a-644749b-not-live-captured",
+  "cases": {
+    "absent_recreated_by_print": {
+      "exitCode": 0,
+      "headerLines": [
+        "user/503 = {",
+        "\tcreator = launchctl[<PROBE_PID>]",
+        "\tcreator euid = 0",
+        "\tservices = {"
+      ]
+    },
+    "absent_recreated_by_bootout": {
+      "exitCode": 0,
+      "headerLines": [
+        "user/503 = {",
+        "\tcreator = launchctl[<BOOTOUT_PID>]",
+        "\tcreator euid = 0",
+        "\tservices = {"
+      ]
+    },
+    "absent_exit_112": {
+      "exitCode": 112,
+      "headerLines": [
+        "Bad request.",
+        "Could not find domain for user: 503"
+      ]
+    },
+    "dying_old_domain": {
+      "exitCode": 0,
+      "headerLines": [
+        "user/503 = {",
+        "\tcreator = launchctl[<OLD_PID>]",
+        "\tcreator euid = 0",
+        "\tservices = {"
+      ]
+    },
+    "nonroot_creator": {
+      "exitCode": 0,
+      "headerLines": [
+        "user/503 = {",
+        "\tcreator = launchctl[<PROBE_PID>]",
+        "\tcreator euid = 503",
+        "\tservices = {"
+      ]
+    },
+    "spoofed_creator_after_services": {
+      "exitCode": 0,
+      "headerLines": [
+        "user/503 = {",
+        "\tcreator euid = 0",
+        "\tservices = {",
+        "\t\tcreator = launchctl[<PROBE_PID>]",
+        "\t}",
+        "}"
+      ]
+    }
+  }
+}
