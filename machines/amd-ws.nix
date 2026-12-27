@@ -252,7 +252,7 @@ in {
     # with `windowsTools` support. `tlamini` never has them.
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
-    windowsWorkspaceTools = lib.mkDefault false;
+    windowsWorkspaceTools = lib.mkDefault true;
   };
 
   # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.
