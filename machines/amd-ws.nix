@@ -17,6 +17,7 @@
   enableFleetAutoRoute = config.fleet.host.autoRoute;
   enableFleetArtifacts = config.fleet.host.artifacts;
   enableFleetWindows = config.fleet.host.windowsWorker;
+  enableFleetWindowsTools = config.fleet.host.windowsWorkspaceTools;
 
   # `repoId` to host directory, from the private input so that no local path is
   # checked in here.
@@ -159,7 +160,10 @@
       agentRole = "worker";
       platform = "win32";
       isolationProfile = "windows-shareless-vm";
-      toolProfile = "none";
+      toolProfile =
+        if enableFleetWindowsTools
+        then "workspace"
+        else "none";
       ssh = {
         hostAlias =
           if fleetWindowsHostValid
@@ -242,6 +246,13 @@ in {
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
     windowsWorker = lib.mkDefault true;
+
+    # Workspace tools for `fleet-windows`: its tasks may then use Pi's file and
+    # shell tools inside the guest. Needs `windowsWorker` and a pi-config input
+    # with `windowsTools` support. `tlamini` never has them.
+    # Enable: drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild.
+    windowsWorkspaceTools = lib.mkDefault false;
   };
 
   # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.
@@ -453,6 +464,16 @@ in {
         # The unit the recycler restarts.
         assertion = config.systemd.services ? sandboxvm-fleet-windows;
         message = "amd-ws: enableFleetWindows needs sandboxvm-fleet-windows.service to be configured.";
+      }
+    ]
+    ++ lib.optionals enableFleetWindowsTools [
+      {
+        assertion = enableFleetWindows;
+        message = "amd-ws: enableFleetWindowsTools needs enableFleetWindows.";
+      }
+      {
+        assertion = piCompat.windowsTools;
+        message = "amd-ws: enableFleetWindowsTools needs a pi-config input with windowsTools support.";
       }
     ];
 

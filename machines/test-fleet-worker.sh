@@ -172,10 +172,20 @@ let
   inherit (lib) mkOption types;
   system = pkgs.stdenv.hostPlatform.system;
   package = pkgs.emptyDirectory; # inert stand-in; never built or executed
+  checkedInWorkspace = caseName == "checked-in-workspace";
   inputs = {
-    nix-secrets = import ./nix-secrets.nix caseName;
+    nix-secrets = import ./nix-secrets.nix caseName // lib.optionalAttrs checkedInWorkspace {
+      sandboxvmFleetWindows = {
+        id = "fleet-windows";
+        guestAddress = "192.0.2.20";
+        sshHostPublicKey = builtins.readFile ./host.pub;
+      };
+    };
     pi-config = {
       __toString = _: source;
+      lib = lib.optionalAttrs checkedInWorkspace {
+        mkFleetWindowsRuntime = _: throw "the checked-in Fleet workspace test must not build a Windows runtime";
+      };
       packages.${system} = { fleet-runtime = package; fleet-cli = package; fleet-git-service = package; };
     };
   };
@@ -185,9 +195,9 @@ let
   lines = opt types.lines "";
   assertions = opt (types.listOf types.raw) [];
   failed = cfg: map (v: v.message) (builtins.filter (v: !v.assertion) cfg.assertions);
-  # Closed registry: every override uses these seven workstation keys, plus
+  # Closed registry: every override uses these eight workstation keys, plus
   # the separate Darwin worker. Omitted keys cannot inherit host opt-ins.
-  hostKeys = [ "artifacts" "autoRecycle" "autoRoute" "copilot" "tlamini" "windowsWorker" "workspaceTools" ];
+  hostKeys = [ "artifacts" "autoRecycle" "autoRoute" "copilot" "tlamini" "windowsWorker" "windowsWorkspaceTools" "workspaceTools" ];
   hostOptionsPath = ./modules/services/fleet-host-options.nix;
   hostOptions = if builtins.pathExists hostOptionsPath then hostOptionsPath
     else throw "missing modules/services/fleet-host-options.nix in the evaluation fixture";
@@ -235,6 +245,9 @@ let
     services = { inherit (cfg.services) fleetHub fleetRecycler; }
       // lib.optionalAttrs hasGitService { inherit (cfg.services) fleetGitService; };
     microvm.vms = lib.optionalAttrs (caseName != "missing-vm") { fleet-fixture = {}; };
+  } // lib.optionalAttrs checkedInWorkspace {
+    # The sandbox module that defines this service is excluded above.
+    systemd.services.sandboxvm-fleet-windows = {};
   };
   linuxOptions = {
     options = {
@@ -659,8 +672,9 @@ workspace_toggles() {
 pi_config_compat_case() {
   local label=$1 source=$2 declaration=$3 expected=$4
   evaluate "$source" "$declaration" piConfigCompat | jq -e --argjson expected "$expected" '
-    . == (if $expected == null then {success:false,value:false}
-          else {success:true,value:$expected} end)
+    if .success and (.value | has("windowsTools") | not) then error("missing windowsTools capability")
+    else . == (if $expected == null then {success:false,value:false}
+               else {success:true,value:$expected} end) end
   ' >/dev/null || fail "pi-config-compat: $label"
 }
 pi_config_compat() {
@@ -674,8 +688,8 @@ pi_config_compat() {
     'gitService:fleet/git-service/main.ts:'
     'perWorkerRecyclerUids:fleet/hub/main.ts:FLEET_RECYCLER_UIDS'
   )
-  local none='{"llmProxy":false,"recyclerSocket":false,"toolCatalog":false,"autoRouteDailyLimit":false,"gitService":false,"perWorkerRecyclerUids":false,"windowsWorker":false}'
-  local all='{"llmProxy":true,"recyclerSocket":true,"toolCatalog":true,"autoRouteDailyLimit":true,"gitService":true,"perWorkerRecyclerUids":true,"windowsWorker":false}'
+  local none='{"llmProxy":false,"recyclerSocket":false,"toolCatalog":false,"autoRouteDailyLimit":false,"gitService":false,"perWorkerRecyclerUids":false,"windowsTools":false,"windowsWorker":false}'
+  local all='{"llmProxy":true,"recyclerSocket":true,"toolCatalog":true,"autoRouteDailyLimit":true,"gitService":true,"perWorkerRecyclerUids":true,"windowsTools":false,"windowsWorker":false}'
   mkdir -p -- "$dir"/{empty,legacy,wrong-symbol}
   for isolated in "${cases[@]}"; do
     IFS=: read -r name path text <<< "$isolated"
@@ -706,17 +720,30 @@ pi_config_compat() {
       pi_config_compat_case "$name rejects non-boolean declaration ($value)" "$dir/legacy" "$declaration" null
     done
   done
-  local windows=$fixture/machines/fixtures/pi-config-windows runtime='{"windowsRuntime":true}' uids
+  local windows=$fixture/machines/fixtures/pi-config-windows runtime='{"windowsRuntime":true}' uids tools full
   uids=$(jq -c '.perWorkerRecyclerUids = true' <<< "$none")
-  expected=$(jq -c '.windowsWorker = true' <<< "$uids")
-  pi_config_compat_case 'all Windows prerequisites' "$windows/full" "$runtime" "$expected"
-  pi_config_compat_case 'Windows markers on a plain path' "$windows/full" null "$uids"
-  pi_config_compat_case 'no Windows runtime builder' "$windows/full" '{}' "$uids"
+  tools=$(jq -c '.windowsTools = true' <<< "$uids")
+  full=$(jq -c '.windowsWorker = true' <<< "$tools")
+  pi_config_compat_case 'all Windows prerequisites' "$windows/full" "$runtime" "$full"
+  pi_config_compat_case 'Windows markers on a plain path' "$windows/full" null "$tools"
+  pi_config_compat_case 'no Windows runtime builder' "$windows/full" '{}' "$tools"
   pi_config_compat_case 'no recycler unit map' "$windows/no-units" "$runtime" "$uids"
   pi_config_compat_case 'no recycler UID map' "$windows/no-uids" "$runtime" "$none"
   pi_config_compat_case 'no Windows isolation profile' "$windows/no-profile" "$runtime" "$uids"
   pi_config_compat_case 'Windows explicitly disabled' "$windows/full" \
-    '{"windowsRuntime":true,"fleetCapabilities":{"windowsWorker":false}}' "$uids"
+    '{"windowsRuntime":true,"fleetCapabilities":{"windowsWorker":false}}' "$tools"
+  pi_config_compat_case 'no Windows tools hub marker' "$windows/no-hub-marker" null "$none"
+  pi_config_compat_case 'no Windows tools shim marker' "$windows/no-shim-marker" null "$none"
+  expected=$(jq -c '.windowsTools = false' <<< "$full")
+  pi_config_compat_case 'Windows tools explicitly disabled despite both markers' "$windows/full" \
+    '{"windowsRuntime":true,"fleetCapabilities":{"windowsTools":false}}' "$expected"
+  expected=$(jq -c '.windowsTools = true' <<< "$none")
+  pi_config_compat_case 'Windows tools explicitly enabled with no markers' "$dir/empty" \
+    '{"fleetCapabilities":{"windowsTools":true}}' "$expected"
+  for value in '"yes"' 1 null; do
+    declaration=$(jq -cn --argjson value "$value" '{fleetCapabilities:{windowsTools:$value}}')
+    pi_config_compat_case "windowsTools rejects non-boolean declaration ($value)" "$windows/full" "$declaration" null
+  done
   pass 'pi-config-compat: exact capabilities, per-key precedence and fallback, non-boolean rejection'
 }
 pi_config_compat_consumers() {
@@ -786,7 +813,7 @@ default_off() {
 }
 host_toggle_registry() {
   evaluate "$T/no-runtime" good hostToggleRegistry | jq -e '
-    . == ["artifacts","autoRecycle","autoRoute","copilot","tlamini","windowsWorker","workspaceTools"]
+    . == ["artifacts","autoRecycle","autoRoute","copilot","tlamini","windowsWorker","windowsWorkspaceTools","workspaceTools"]
   ' >/dev/null || fail 'fleet.host registry must match the override matrix one-for-one'
   pass 'fleet.host registry matches every workstation override key one-for-one'
 }
@@ -794,7 +821,7 @@ checked_in_toggles() {
   local invalid=0
   # The checked-in artifacts opt-in is asserted alongside its service wiring.
   if ! evaluate "$T/no-runtime" good workstationToggles | jq -e '
-    del(.artifacts) == {autoRecycle:true,autoRoute:true,copilot:true,tlamini:true,windowsWorker:false,workspaceTools:true}
+    del(.artifacts) == {autoRecycle:true,autoRoute:true,copilot:true,tlamini:true,windowsWorker:true,windowsWorkspaceTools:false,workspaceTools:true}
   ' >/dev/null; then
     printf '%s\n' 'FAIL: expected checked-in amd-ws toggle values' >&2
     invalid=1
@@ -1822,7 +1849,7 @@ config_state() {
   jq -e --argjson w "$w" --argjson r "$r" --argjson c "$c" --argjson old "$old" '
     def enabled($n; $v): if $n == 1 then [$v] else [] end;
     .toggleValues == {host:{artifacts:false,autoRecycle:false,autoRoute:false,copilot:($c == 1),
-      tlamini:($r == 1),windowsWorker:false,workspaceTools:false},worker:($w == 1)} and
+      tlamini:($r == 1),windowsWorker:false,windowsWorkspaceTools:false,workspaceTools:false},worker:($w == 1)} and
     (.errors | length) == (if $old then $r + $c else 0 end) and
     (.macErrors | length) == (if $old then $w else 0 end) and
     .recycleEnabled == false and .recyclerPresent == false and .restartHelperPresent == false and
@@ -1941,15 +1968,17 @@ workspace_off() {
 }
 workspace_checked_in() {
   local config
-  config=$(evaluate "$current_pi" good config) || fail 'cannot evaluate checked-in Fleet toggles'
+  config=$(evaluate "$current_pi" checked-in-workspace config) || fail 'cannot evaluate checked-in Fleet toggles'
   jq -e '.errors == [] and .macErrors == []' <<< "$config" >/dev/null \
     || fail 'checked-in Fleet toggles have failed assertions'
   jq -e '
     .workers | fromjson |
     (map(select(.workerId == "fleet-linux") | .toolProfile) == ["workspace"]) and
-    all(.[]; .workerId == "fleet-linux" or (has("toolProfile") | not))
-  ' <<< "$config" >/dev/null || fail 'checked-in workers JSON must assign toolProfile "workspace" only to fleet-linux'
-  pass 'workspace as checked in: no failed assertions, toolProfile "workspace" only on fleet-linux'
+    (map(select(.workerId == "fleet-windows") | .toolProfile) == ["none"]) and
+    (map(select(.workerId == "tlamini") | has("toolProfile")) == [false]) and
+    all(.[]; .workerId == "fleet-linux" or .workerId == "fleet-windows" or (has("toolProfile") | not))
+  ' <<< "$config" >/dev/null || fail 'checked-in workers JSON must assign workspace to fleet-linux, none to fleet-windows, and no profile to tlamini'
+  pass 'workspace as checked in: no failed assertions; Linux workspace, Windows none, tlamini no tool profile'
 }
 workspace_on() {
   local toggles

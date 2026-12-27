@@ -40,4 +40,8 @@ in {
     && builtins.isAttrs piConfig.lib
     && piConfig.lib ? mkFleetWindowsRuntime
   );
+  windowsTools = capability "windowsTools" (
+    fileMentions "fleet/hub/hub.ts" "profile !== 'windows-shareless-vm'"
+    && fileMentions "fleet/worker-shim/shim.ts" "platform !== 'win32'"
+  );
 }

@@ -89,6 +89,7 @@
     "recyclerSocket"
     "toolCatalog"
     "perWorkerRecyclerUids"
+    "windowsTools"
     "windowsWorker"
   ];
 
@@ -118,6 +119,48 @@
       lib.optional (compat unsupported.${name}).windowsWorker
       "pi-config-compat detects Windows worker support with ${name}")
     (builtins.attrNames unsupported);
+  windowsToolsCapabilityViolations = let
+    supported = windowsPiConfig {};
+    noHub = windowsPiConfig {source = ./fixtures/pi-config-windows/no-hub-marker;};
+    noShim = windowsPiConfig {source = ./fixtures/pi-config-windows/no-shim-marker;};
+    cases = [
+      {
+        label = "both markers";
+        piConfig = supported;
+        expected = true;
+      }
+      {
+        label = "missing hub marker";
+        piConfig = noHub;
+        expected = false;
+      }
+      {
+        label = "missing shim marker";
+        piConfig = noShim;
+        expected = false;
+      }
+      {
+        label = "declared opt-out";
+        piConfig = supported // {fleetCapabilities.windowsTools = false;};
+        expected = false;
+      }
+      {
+        label = "declared opt-in";
+        piConfig = noHub // {fleetCapabilities.windowsTools = true;};
+        expected = true;
+      }
+    ];
+  in
+    lib.concatMap ({
+      label,
+      piConfig,
+      expected,
+    }: let
+      actual = (compat piConfig).windowsTools or null;
+    in
+      lib.optional (actual != expected)
+      "pi-config-compat windowsTools (${label}): expected ${lib.boolToString expected}, got ${builtins.toJSON actual}")
+    cases;
   # A declared boolean is authoritative: the source tree is never read.
   declaredViolations =
     lib.concatMap (value: let
@@ -138,9 +181,11 @@
   };
   nonBooleanViolations =
     lib.concatMap (name:
-      lib.concatMap (value:
-        lib.optional (!rejects (compat (declaring {${name} = value;})).${name})
-        "pi-config-compat accepts a non-boolean ${name}")
+      lib.concatMap (value: let
+        result = compat (declaring {${name} = value;});
+      in
+        lib.optional (!(result ? ${name}) || !rejects result.${name})
+        "pi-config-compat does not reject a non-boolean ${name} declaration")
       ["true" 1 null])
     capabilities
     ++ lib.optional (!rejects (compat (declaring true)).llmProxy)
@@ -185,6 +230,8 @@
   switches = serviceSwitches ++ map (name: ["fleet" "host" name]) hostSwitches;
   defaultViolations =
     lib.optional (defaults.fleet.host.windowsWorker != false) "fleet.host.windowsWorker does not default to false"
+    ++ lib.optional ((defaults.fleet.host.windowsWorkspaceTools or null) != false)
+    "fleet.host.windowsWorkspaceTools is missing or does not default to false"
     ++ map (path: "${lib.concatStringsSep "." path} does not default to false")
     (builtins.filter (path: lib.getAttrFromPath path defaults != false) switches);
 
@@ -833,7 +880,7 @@
     capabilitiesOverride ? {},
     provisioned ? true,
     windowsOverrides ? {},
-    windowsService ? (hostOverrides.windowsWorker or false),
+    windowsService ? (hostOverrides.windowsWorker or true),
   }:
     (lib.evalModules {
       specialArgs = {
@@ -867,6 +914,7 @@
                 }
                 // windowsOverrides
               else null;
+            tlamini.sshHostPublicKey = windowsVm.sshHostPublicKey;
             fleetVertexProject = "fixture-project";
           };
         };
@@ -918,9 +966,27 @@
   enabledWs = evalAmdWs {hostOverrides.windowsWorker = true;};
   amdWsWindowsViolations = let
     defaultWs = evalAmdWs {};
-    windowsWorkers = cfg:
-      builtins.filter (worker: worker.workerId == "fleet-windows")
+    disabledWs = evalAmdWs {hostOverrides.windowsWorker = false;};
+    workersById = cfg: id:
+      builtins.filter (worker: worker.workerId == id)
       (builtins.fromJSON (builtins.unsafeDiscardStringContext cfg.services.fleetHub.workersJson.text));
+    windowsWorkers = cfg: workersById cfg "fleet-windows";
+    enabledWsTools = evalAmdWs {
+      hostOverrides = {
+        windowsWorker = true;
+        windowsWorkspaceTools = true;
+        tlamini = true;
+      };
+      capabilitiesOverride.llmProxy = true;
+    };
+    tlaminiWorkers = workersById enabledWsTools "tlamini";
+    toolsPrerequisite = args: message: let
+      evaluate = on: evalAmdWs (args // {hostOverrides = args.hostOverrides // {windowsWorkspaceTools = on;};});
+    in
+      lib.optional (failedAssertions (evaluate false) != [])
+      "amd-ws failed an assertion with Windows workspace tools off (${message})"
+      ++ lib.optional (!(lib.any (lib.hasInfix message) (failedAssertions (evaluate true))))
+      "amd-ws did not report the Windows workspace tools prerequisite (${message})";
     hub = cfg: cfg.systemd.services.fleet-hub;
     windowsCredentials = cfg:
       builtins.filter (lib.hasPrefix "fleet_windows_ssh:") (hub cfg).serviceConfig.LoadCredential;
@@ -994,12 +1060,27 @@
       }
     ];
   in
-    lib.optional (windowsWorkers defaultWs != []) "amd-ws registers a Windows worker by default"
-    ++ lib.optional (defaultWs.sops.secrets ? fleet-windows-worker-key) "amd-ws adds a Windows worker secret by default"
-    ++ lib.optional (windowsCredentials defaultWs != []) "amd-ws loads a Windows worker credential by default"
-    ++ lib.optional (defaultWs.systemd.services ? fleet-recycler-windows) "amd-ws defines fleet-recycler-windows by default"
-    ++ lib.optional ((hub defaultWs).environment ? FLEET_RECYCLER_UNITS) "amd-ws emits FLEET_RECYCLER_UNITS by default"
-    ++ lib.optional (defaultWs.fleet.host.windowsWorker != false) "amd-ws fleet.host.windowsWorker is not off by default"
+    lib.optional (windowsWorkers disabledWs != []) "amd-ws registers a Windows worker when opted out"
+    ++ lib.optional (disabledWs.sops.secrets ? fleet-windows-worker-key) "amd-ws adds a Windows worker secret when opted out"
+    ++ lib.optional (windowsCredentials disabledWs != []) "amd-ws loads a Windows worker credential when opted out"
+    ++ lib.optional (disabledWs.systemd.services ? fleet-recycler-windows) "amd-ws defines fleet-recycler-windows when opted out"
+    ++ lib.optional ((hub disabledWs).environment ? FLEET_RECYCLER_UNITS) "amd-ws emits FLEET_RECYCLER_UNITS when opted out"
+    ++ map (message: "amd-ws opted-out fixture failed an assertion: ${message}") (failedAssertions disabledWs)
+    ++ lib.optional (defaultWs.fleet.host.windowsWorker != true) "amd-ws fleet.host.windowsWorker is not on by default"
+    ++ lib.optional ((defaultWs.fleet.host.windowsWorkspaceTools or null) != false)
+    "amd-ws fleet.host.windowsWorkspaceTools is missing or not off by default"
+    ++ lib.optional (map (worker: worker.toolProfile or null) (windowsWorkers defaultWs) != ["none"])
+    "amd-ws must register exactly one fleet-windows worker with toolProfile none by default"
+    ++ map (message: "amd-ws Windows workspace tools fixture failed an assertion: ${message}") (failedAssertions enabledWsTools)
+    ++ lib.optional (map (worker: worker.toolProfile or null) (windowsWorkers enabledWsTools) != ["workspace"])
+    "amd-ws must register exactly one fleet-windows worker with toolProfile workspace when opted in"
+    ++ lib.optional (lib.length tlaminiWorkers != 1 || lib.any (worker: (worker.toolProfile or null) == "workspace") tlaminiWorkers)
+    "amd-ws must still register tlamini without workspace access when Windows workspace tools are enabled"
+    ++ toolsPrerequisite {hostOverrides.windowsWorker = false;} "enableFleetWindows"
+    ++ toolsPrerequisite {
+      hostOverrides.windowsWorker = true;
+      capabilitiesOverride.windowsTools = false;
+    } "windowsTools"
     ++ map (message: "amd-ws default fixture failed an assertion: ${message}") (failedAssertions defaultWs)
     ++ map (message: "amd-ws provisioned fixture failed an assertion: ${message}") (failedAssertions enabledWs)
     ++ lib.optional (lib.length workers != 1) "amd-ws opt-in does not register exactly one fleet-windows worker"
@@ -1051,6 +1132,7 @@
     ++ declaredViolations
     ++ nonBooleanViolations
     ++ windowsCapabilityViolations
+    ++ windowsToolsCapabilityViolations
     ++ defaultViolations
     ++ amdWsWindowsViolations
     ++ socketViolations
