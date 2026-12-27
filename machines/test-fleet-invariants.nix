@@ -402,13 +402,253 @@
         lib.optional (accepted.success && accepted.value) "fleet-windows accepts ${name}")
       (builtins.attrNames invalidVms);
 
+  # Evaluate the public hub/recycler options and their generated service
+  # configuration without realizing the runtime package or loading host secrets.
+  evalRecycler = settings: let
+    inherit (lib) types;
+    option = type: default: lib.mkOption {inherit type default;};
+    attrsOption = option (types.attrsOf types.anything) {};
+  in
+    lib.evalModules {
+      specialArgs = {
+        inherit pkgs;
+        inputs = {};
+      };
+      modules = [
+        ../modules/services/fleet-recycler.nix
+        {
+          options = {
+            assertions = option (types.listOf (types.submodule {
+              options = {
+                assertion = lib.mkOption {type = types.bool;};
+                message = lib.mkOption {type = types.str;};
+              };
+            })) [];
+            systemd = {
+              package = option types.package pkgs.systemd;
+              services = attrsOption;
+              sockets = attrsOption;
+              mounts = option (types.listOf types.anything) [];
+            };
+            users.users = attrsOption;
+            users.groups = attrsOption;
+            security.polkit = {
+              enable = option types.bool false;
+              extraConfig = option types.lines "";
+            };
+            environment.systemPackages = option (types.listOf types.package) [];
+            system.stateVersion = option types.str "26.11";
+          };
+        }
+        {
+          users.users.notifyuser = {};
+          services =
+            lib.recursiveUpdate {
+              fleetHub = {
+                enable = true;
+                vertexCredentialsFile = "/run/secrets/test-vertex.json";
+                vertexProject = "test-proj";
+                allowedModelsJson = pkgs.writeText "models.json" "[]";
+                workersJson = pkgs.writeText "workers.json" "[]";
+                allowedClientUids = [1000];
+                package = pkgs.runCommand "mock-fleet-runtime" {} "mkdir -p $out/bin";
+              };
+            }
+            settings;
+        }
+      ];
+    };
+
+  recyclerViolations =
+    # The Red baseline does not declare this option. Do not evaluate Windows
+    # settings until the option exists, so this fails with a specific violation.
+    if !((evalRecycler {}).options.services.fleetRecycler ? windows)
+    then ["services.fleetRecycler.windows option is missing"]
+    else let
+      linux = {
+        enable = true;
+        workerId = "fleet-linux";
+        vmName = "fleet-fixture";
+        notifyUser = "notifyuser";
+      };
+      windows = {
+        enable = true;
+        workerId = "fleet-windows";
+      };
+      evaluate = settings: (evalRecycler settings).config;
+      dual = evaluate {fleetRecycler = linux // {inherit windows;};};
+      linuxOnly = evaluate {fleetRecycler = linux // {windows.enable = false;};};
+      windowsOnly = evaluate {
+        fleetRecycler = {
+          enable = false;
+          inherit windows;
+        };
+      };
+      failedAssertions = config: builtins.filter (entry: !entry.assertion) config.assertions;
+      requireFields = label: expected: actual:
+        lib.concatMap (field:
+          lib.optional ((actual.${field} or null) != expected.${field}) "${label}: incorrect or missing ${field}")
+        (builtins.attrNames expected);
+      hubEnv = config: config.systemd.services.fleet-hub.environment or {};
+      dualServices = dual.systemd.services;
+      dualSockets = dual.systemd.sockets;
+      linuxVmUnit = "microvm@fleet-fixture.service";
+      windowsVmUnit = "sandboxvm-fleet-windows.service";
+      linuxSocketPath = "/run/fleet-vm-restart.sock";
+      windowsSocketPath = "/run/fleet-vm-restart-windows.sock";
+      checkSocket = name: path: group: let
+        socket = dualSockets.${name} or {};
+        socketConfig = socket.socketConfig or {};
+        # NixOS emits both forms as ListenStream directives, in this order.
+        streams =
+          lib.foldl' (paths: stream:
+            if stream == ""
+            then []
+            else paths ++ [stream])
+          [] (lib.toList (socketConfig.ListenStream or []))
+          ++ (socket.listenStreams or []);
+      in
+        lib.optional (!(dualSockets ? ${name})) "dual recycler: ${name}.socket is missing"
+        ++ lib.optional (streams != [path]) "dual recycler: ${name}.socket has incorrect ListenStream"
+        ++ requireFields "dual recycler ${name}.socket" {
+          Accept = true;
+          SocketGroup = group;
+          SocketMode = "0660";
+          RemoveOnStop = true;
+        }
+        socketConfig
+        ++ lib.concatMap (field:
+          lib.optional (!bounded (socketConfig.${field} or null))
+          "dual recycler: ${name}.socket ${field} is not an integer in 1..32")
+        ["Backlog" "MaxConnections"];
+      checkRestart = name: target: otherTarget: let
+        serviceConfig = dualServices.${name}.serviceConfig or {};
+        commands = map execWords (lib.toList (serviceConfig.ExecStart or []));
+        runs = executable: argv: argv != [] && builtins.baseNameOf (builtins.head argv) == executable;
+        restartArgs = argv:
+          if runs "systemctl" argv
+          then lib.drop (1 + lib.length (takeWhile (word: !lib.elem word ["restart" "try-restart"]) argv)) argv
+          else [];
+      in
+        lib.optional (!(dualServices ? ${name})) "dual recycler: ${name}.service is missing"
+        ++ requireFields "dual recycler ${name}.service" {
+          TimeoutStartSec = 320;
+          TimeoutStopSec = 5;
+        }
+        serviceConfig
+        ++ lib.optional (!(lib.any (argv: lib.elem target (restartArgs argv)) commands))
+        "dual recycler: ${name}.service ExecStart does not restart ${target}"
+        ++ lib.optional (lib.any (lib.elem otherTarget) commands)
+        "dual recycler: ${name}.service ExecStart references ${otherTarget}"
+        ++ lib.optional (!(lib.any (argv: runs "echo" argv && builtins.tail argv == ["ok"]) commands))
+        "dual recycler: ${name}.service ExecStart lacks echo ok";
+      checkRecycler = name: worker: target: path: otherPath: let
+        service = dualServices.${name} or {};
+        serviceConfig = service.serviceConfig or {};
+        notify = "${name}-notify";
+      in
+        lib.optional (!(dualServices ? ${name})) "dual recycler: ${name}.service is missing"
+        ++ requireFields "dual recycler ${name}.service" {
+          User = "fleet-recycler";
+          Group = name;
+          SupplementaryGroups = ["fleet-hub"];
+          PrivatePIDs = true;
+          PrivateIPC = true;
+        }
+        serviceConfig
+        ++ lib.optional (!(lib.elem "-${otherPath}" (serviceConfig.InaccessiblePaths or [])))
+        "dual recycler: ${name}.service does not hide ${otherPath}"
+        ++ requireFields "dual recycler ${name}.service environment" {
+          FLEET_RECYCLER_WORKER = worker;
+          FLEET_RECYCLER_UNIT = target;
+          FLEET_RECYCLER_RESTART_SOCKET = path;
+        } (service.environment or {})
+        ++ lib.optional (!(lib.elem "${notify}.service" (service.onFailure or [])))
+        "dual recycler: ${name}.service onFailure lacks ${notify}.service"
+        ++ lib.optional (!(dualServices ? ${notify})) "dual recycler: ${notify}.service is missing";
+      windowsGroup = dual.users.groups.fleet-recycler-windows or {};
+      dualSystemctl = (hubEnv dual).FLEET_SYSTEMCTL_BIN or null;
+      invalid = {
+        "duplicate worker IDs" = {
+          fleetRecycler =
+            linux
+            // {
+              workerId = "same";
+              windows = windows // {workerId = "same";};
+            };
+        };
+        # Keep Linux disabled so its assertions cannot satisfy either case.
+        "Windows recycler without a worker ID" = {
+          fleetRecycler = {
+            enable = false;
+            windows = windows // {workerId = null;};
+          };
+        };
+        "Windows recycler without the hub" = {
+          fleetRecycler = {
+            enable = false;
+            inherit windows;
+          };
+          fleetHub.enable = false;
+        };
+      };
+    in
+      lib.concatMap (name:
+        map (entry: "${name} recycler fixture failed an assertion: ${entry.message}")
+        (failedAssertions {inherit dual linuxOnly windowsOnly;}.${name}))
+      ["dual" "linuxOnly" "windowsOnly"]
+      ++ requireFields "dual recycler hub environment" {
+        FLEET_RECYCLER_WORKERS = "fleet-linux=microvm@fleet-fixture.service,fleet-windows=sandboxvm-fleet-windows.service";
+        FLEET_RECYCLER_UNITS = "fleet-linux=fleet-recycler.service,fleet-windows=fleet-recycler-windows.service";
+      } (hubEnv dual)
+      ++ lib.optional (!(builtins.isString dualSystemctl && dualSystemctl != ""))
+      "dual recycler hub environment: FLEET_SYSTEMCTL_BIN is not set"
+      ++ checkSocket "fleet-vm-restart" linuxSocketPath "fleet-recycler"
+      ++ checkSocket "fleet-vm-restart-windows" windowsSocketPath "fleet-recycler-windows"
+      ++ checkRestart "fleet-vm-restart@" linuxVmUnit windowsVmUnit
+      ++ checkRestart "fleet-vm-restart-windows@" windowsVmUnit linuxVmUnit
+      ++ checkRecycler "fleet-recycler" "fleet-linux" linuxVmUnit linuxSocketPath windowsSocketPath
+      ++ checkRecycler "fleet-recycler-windows" "fleet-windows" windowsVmUnit windowsSocketPath linuxSocketPath
+      ++ lib.optional (!(dual.users.groups ? fleet-recycler-windows))
+      "dual recycler: fleet-recycler-windows group is missing"
+      ++ lib.optional (lib.elem "fleet-recycler" (windowsGroup.members or []))
+      "dual recycler: fleet-recycler is a member of the fleet-recycler-windows group"
+      ++ requireFields "Linux-only recycler hub environment" {
+        FLEET_RECYCLER_WORKERS = "fleet-linux=microvm@fleet-fixture.service";
+      } (hubEnv linuxOnly)
+      ++ lib.optional ((hubEnv linuxOnly) ? FLEET_RECYCLER_UNITS)
+      "Linux-only recycler unexpectedly sets FLEET_RECYCLER_UNITS"
+      ++ lib.optional (linuxOnly.systemd.services ? fleet-recycler-windows)
+      "Linux-only recycler unexpectedly defines fleet-recycler-windows.service"
+      ++ lib.optional (linuxOnly.systemd.sockets ? fleet-vm-restart-windows)
+      "Linux-only recycler unexpectedly defines fleet-vm-restart-windows.socket"
+      ++ lib.optional (linuxOnly.systemd.services ? "fleet-vm-restart-windows@")
+      "Linux-only recycler unexpectedly defines fleet-vm-restart-windows@.service"
+      ++ requireFields "Windows-only recycler hub environment" {
+        FLEET_RECYCLER_WORKERS = "fleet-windows=sandboxvm-fleet-windows.service";
+        FLEET_RECYCLER_UNITS = "fleet-windows=fleet-recycler-windows.service";
+      } (hubEnv windowsOnly)
+      ++ lib.optional (!(windowsOnly.systemd.services ? fleet-recycler-windows))
+      "Windows-only recycler lacks fleet-recycler-windows.service"
+      ++ lib.optional (!(windowsOnly.systemd.sockets ? fleet-vm-restart-windows))
+      "Windows-only recycler lacks fleet-vm-restart-windows.socket"
+      ++ lib.optional (windowsOnly.systemd.services ? fleet-recycler)
+      "Windows-only recycler unexpectedly defines fleet-recycler.service"
+      ++ lib.optional (windowsOnly.systemd.sockets ? fleet-vm-restart)
+      "Windows-only recycler unexpectedly defines fleet-vm-restart.socket"
+      ++ lib.concatMap (name:
+        lib.optional (failedAssertions (evaluate invalid.${name}) == [])
+        "recycler fixture did not reject ${name} with a failed assertion")
+      (builtins.attrNames invalid);
+
   violations =
     constructorViolations
     ++ declaredViolations
     ++ nonBooleanViolations
     ++ defaultViolations
     ++ socketViolations
-    ++ fleetWindowsViolations;
+    ++ fleetWindowsViolations
+    ++ recyclerViolations;
 in
   pkgs.runCommand "fleet-invariants" {} (
     assert lib.assertMsg (violations == [])

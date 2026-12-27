@@ -1,13 +1,15 @@
-# Automatic recycling of one Fleet worker VM (pi-config ADR 0009).
+# Automatic recycling of Fleet worker VMs (pi-config ADR 0009): one Linux
+# microVM, one Windows VM, or both, each with its own recycler service.
 #
-# `fleet-recycler` has its own user. When the hub reports that a task finished,
-# it restarts the worker's microVM and confirms the recycle to the hub. It has
-# no SSH keys, model credentials or writable state, and no root of its own.
-# Connecting to a private socket triggers one fixed root command, a
+# The recyclers run as `fleet-recycler`. When the hub reports that a task
+# finished, a recycler restarts its worker's VM and confirms the recycle to the
+# hub. It has no SSH keys, model credentials or writable state, and no root of
+# its own. Connecting to its private socket triggers one fixed root command, a
 # `systemctl try-restart` of that one unit. `polkit` grants it nothing.
-# With `notifyUser`, that user gets a desktop notification when it gives up.
+# With `notifyUser`, that user gets a desktop notification when one gives up.
 #
-# Opt-in: nothing is created or changed unless `services.fleetRecycler.enable`.
+# Opt-in: nothing is created or changed unless `services.fleetRecycler.enable`
+# or `services.fleetRecycler.windows.enable`.
 {
   config,
   lib,
@@ -17,10 +19,12 @@
   inherit (lib) mkOption types;
   cfg = config.services.fleetRecycler;
   hubCfg = config.services.fleetHub;
+  anyEnabled = cfg.enable || cfg.windows.enable;
 
   # `toString`: an unset value must reach the assertions, not abort evaluation.
-  unit = "microvm@${toString cfg.vmName}.service";
-  restartSocket = "/run/fleet-vm-restart.sock";
+  linuxUnit = "microvm@${toString cfg.vmName}.service";
+  linuxSocket = "/run/fleet-vm-restart.sock";
+  windowsSocket = "/run/fleet-vm-restart-windows.sock";
 
   # pi-config's safe identifier grammar. It excludes the `,` and `=` that
   # separate entries in FLEET_RECYCLER_WORKERS.
@@ -43,21 +47,212 @@
     exec ${cfg.package}/bin/fleet-recycler
   '';
 
-  # Runs as `notifyUser`, whose UID need not be set in the configuration. Fixed
-  # text only: nothing from the journal. Fails if no one serves the bus.
-  notifyLauncher = pkgs.writeShellScript "fleet-recycler-notify" ''
-    set -eu
-    uid="$(${pkgs.coreutils}/bin/id -u)"
-    case "$uid" in
-      "" | *[!0-9]*)
-        echo "fleet-recycler-notify: cannot resolve own UID" >&2
-        exit 1
-        ;;
-    esac
-    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
-    exec ${pkgs.libnotify}/bin/notify-send --urgency=critical 'Fleet recycler failed' \
-      ${lib.escapeShellArg "Worker ${toString cfg.workerId} is no longer recycled. Run: journalctl -u fleet-recycler"}
-  '';
+  # The sockets and services of one recycler. The recyclers share a user, so
+  # each gets private PID and IPC namespaces, its own socket group and no view of
+  # the other's restart socket.
+  mkRecyclerInstance = {
+    serviceName,
+    notifyServiceName,
+    socketName,
+    helperName,
+    socketPath,
+    socketGroup,
+    otherSocketPath,
+    workerId,
+    unit,
+    label,
+  }: let
+    # Runs as `notifyUser`, whose UID need not be set in the configuration. Fixed
+    # text only: nothing from the journal. Fails if no one serves the bus.
+    notifyLauncher = pkgs.writeShellScript notifyServiceName ''
+      set -eu
+      uid="$(${pkgs.coreutils}/bin/id -u)"
+      case "$uid" in
+        "" | *[!0-9]*)
+          echo "fleet-recycler-notify: cannot resolve own UID" >&2
+          exit 1
+          ;;
+      esac
+      export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus"
+      exec ${pkgs.libnotify}/bin/notify-send --urgency=critical 'Fleet recycler failed' \
+        ${lib.escapeShellArg "Worker ${workerId} is no longer recycled. Run: journalctl -u ${serviceName}"}
+    '';
+  in {
+    # Connecting is the whole request. `SocketGroup` limits who may connect.
+    # The recycler needs one connection at a time. A short Backlog drops a flood
+    # instead of queueing it: measured on a fast host, 1000 queued connections
+    # kept restarting the VM for 10 s after their client had gone.
+    # PollLimit* and TriggerLimit* keep systemd's defaults.
+    # On a stopped VM the command returns at once, so a flood could reach
+    # TriggerLimit and fail the socket until `systemctl reset-failed` and start.
+    # Only root and the recycler can do that, and it only stops recycling.
+    sockets.${socketName} = import ../../lib/mkFleetSocket.nix {
+      description = "Restart requests for the ${label}";
+      listenStream = socketPath;
+      inherit socketGroup;
+      maxConnections = 1;
+      backlog = 4;
+      socketMode = "0660";
+      removeOnStop = true;
+    };
+
+    services = {
+      # Runs as root: one fixed command, no shell, no specifiers, nothing read
+      # from the caller. `--job-mode=fail` fails instead of replacing a
+      # conflicting queued job. `ok` does not prove a restart (a stopped unit
+      # gets it too): the recycler and the hub verify. No ordering against the
+      # VM unit, which could deadlock.
+      ${helperName} = {
+        description = "Restart the ${label}";
+        restartIfChanged = false;
+        unitConfig.CollectMode = "inactive-or-failed";
+        serviceConfig =
+          hubCfg.hardening
+          // {
+            Type = "oneshot";
+            ExecStart = [
+              "${config.systemd.package}/bin/systemctl --quiet --no-ask-password --no-pager --job-mode=fail try-restart -- ${unit}"
+              "${pkgs.coreutils}/bin/echo ok"
+            ];
+            # Below the client's 330 s. A microVM's stop and start limits are
+            # 150 s each.
+            TimeoutStartSec = 320;
+            # Still ends before the client's limit if systemctl ignores SIGTERM.
+            TimeoutStopSec = 5;
+            StandardInput = "null";
+            StandardOutput = "socket";
+            StandardError = "journal";
+            # Accept=yes would pass on the address a caller bound its socket to.
+            UnsetEnvironment = "REMOTE_ADDR";
+            PrivateNetwork = true;
+            RestrictAddressFamilies = ["AF_UNIX"];
+            MemoryDenyWriteExecute = true;
+            MemoryMax = "64M";
+            TasksMax = 8;
+            UMask = "0077";
+          };
+      };
+
+      ${serviceName} = {
+        description = "${label} recycler";
+        wantedBy = ["multi-user.target"];
+        # Order only. It must survive hub restarts and never start or stop the
+        # hub.
+        after = ["fleet-hub.service" "${socketName}.socket"];
+        wants = ["${socketName}.socket"];
+        onFailure = lib.mkIf (cfg.notifyUser != null) ["${notifyServiceName}.service"];
+
+        # A broken setup ends as failed instead of looping. After fixing it, run
+        # `systemctl reset-failed` on this unit, then restart it.
+        startLimitIntervalSec = 300;
+        startLimitBurst = 5;
+
+        environment = {
+          FLEET_HUB_SOCKET = hubCfg.socketPath;
+          FLEET_RECYCLER_WORKER = workerId;
+          FLEET_RECYCLER_UNIT = unit;
+          FLEET_SYSTEMCTL_BIN = "${config.systemd.package}/bin/systemctl";
+          FLEET_RECYCLER_RESTART_SOCKET = socketPath;
+        };
+
+        serviceConfig =
+          hubCfg.hardening
+          // {
+            ExecStart = recyclerLauncher;
+            User = "fleet-recycler";
+            Group = socketGroup;
+            # Only to reach the hub's socket.
+            SupplementaryGroups = ["fleet-hub"];
+            PrivatePIDs = true;
+            PrivateIPC = true;
+            # The bus, the hub and the restart socket are filesystem sockets, so
+            # it needs no network.
+            PrivateNetwork = true;
+            RestrictAddressFamilies = ["AF_UNIX"];
+            # That does not cut off host brokers behind filesystem sockets, so
+            # hide those of resolved, nscd and the Nix daemon. This is partial:
+            # resolved is still reachable over the system bus, and a restarted
+            # nscd recreates /run/nscd, visible until this service restarts.
+            InaccessiblePaths = [
+              "-/run/systemd/resolve"
+              "-/run/nscd"
+              "-/nix/var/nix/daemon-socket"
+              "-${otherSocketPath}"
+            ];
+            Restart = "on-failure";
+            RestartSec = "5s";
+            # Automatic restarts skip `failed`, so they do not fire OnFailure=.
+            # Exit 70 and the start limit still end in `failed`, which does
+            # (systemd 262: service_enter_dead and service_test_startable).
+            RestartMode = "direct";
+            # 70: it gave up. Fix the cause, then `systemctl restart` this unit.
+            RestartPreventExitStatus = 70;
+            MemoryMax = "512M";
+            # Bun starts threads per CPU.
+            TasksMax = 256;
+            LimitNOFILE = 512;
+          };
+      };
+
+      # A failure here touches neither the recycler nor the hub. The sandbox does
+      # not confine what the user's session bus lets this user do.
+      ${notifyServiceName} = lib.mkIf (cfg.notifyUser != null) {
+        description = "Notify that the ${label} recycler failed";
+        serviceConfig =
+          hubCfg.hardening
+          // {
+            Type = "oneshot";
+            ExecStart = notifyLauncher;
+            User = cfg.notifyUser;
+            # On, it would delete this desktop user's shared memory, semaphores
+            # and message queues when the unit stops.
+            RemoveIPC = false;
+            # `true` would also hide /run/user and with it the bus.
+            ProtectHome = "read-only";
+            InaccessiblePaths = [
+              "/home"
+              "/root"
+              "-/run/systemd/resolve"
+              "-/run/nscd"
+              "-/nix/var/nix/daemon-socket"
+            ];
+            PrivateNetwork = true;
+            RestrictAddressFamilies = ["AF_UNIX"];
+            MemoryDenyWriteExecute = true;
+            MemoryMax = "64M";
+            TasksMax = 16;
+            TimeoutStartSec = 30;
+            UMask = "0077";
+          };
+      };
+    };
+  };
+
+  instances =
+    lib.optional cfg.enable (mkRecyclerInstance {
+      serviceName = "fleet-recycler";
+      notifyServiceName = "fleet-recycler-notify";
+      socketName = "fleet-vm-restart";
+      helperName = "fleet-vm-restart@";
+      socketPath = linuxSocket;
+      socketGroup = "fleet-recycler";
+      otherSocketPath = windowsSocket;
+      workerId = toString cfg.workerId;
+      unit = linuxUnit;
+      label = "Fleet worker VM";
+    })
+    ++ lib.optional cfg.windows.enable (mkRecyclerInstance {
+      serviceName = "fleet-recycler-windows";
+      notifyServiceName = "fleet-recycler-windows-notify";
+      socketName = "fleet-vm-restart-windows";
+      helperName = "fleet-vm-restart-windows@";
+      socketPath = windowsSocket;
+      socketGroup = "fleet-recycler-windows";
+      otherSocketPath = linuxSocket;
+      workerId = toString cfg.windows.workerId;
+      inherit (cfg.windows) unit;
+      label = "Windows Fleet worker VM";
+    });
 in {
   imports = [./fleet-hub.nix];
 
@@ -87,23 +282,48 @@ in {
     notifyUser = mkOption {
       type = types.nullOr (types.strMatching "[A-Za-z_][A-Za-z0-9_-]{0,30}");
       default = null;
-      description = "Desktop user to notify when the recycler gives up. Null sends nothing.";
+      description = "Desktop user to notify when a recycler gives up. Null sends nothing.";
+    };
+
+    windows = {
+      enable = lib.mkEnableOption "automatic recycling of the Windows Fleet worker VM";
+
+      workerId = mkOption {
+        type = types.nullOr workerIdType;
+        default = null;
+        example = "fleet-windows";
+        description = "Hub ID of the Windows worker to recycle. Required when windows.enable is true.";
+      };
+
+      unit = mkOption {
+        type = types.enum ["sandboxvm-fleet-windows.service"];
+        default = "sandboxvm-fleet-windows.service";
+        description = "Fixed systemd unit of the Windows Fleet worker VM.";
+      };
     };
   };
 
-  config = lib.mkIf cfg.enable {
+  config = lib.mkIf anyEnabled {
     assertions = [
       {
         assertion = hubCfg.enable;
         message = "services.fleetRecycler: services.fleetHub.enable must be true.";
       }
       {
-        assertion = cfg.workerId != null;
+        assertion = !cfg.enable || cfg.workerId != null;
         message = "services.fleetRecycler: workerId must be set.";
       }
       {
-        assertion = cfg.vmName != null;
+        assertion = !cfg.enable || cfg.vmName != null;
         message = "services.fleetRecycler: vmName must be set.";
+      }
+      {
+        assertion = !cfg.windows.enable || cfg.windows.workerId != null;
+        message = "services.fleetRecycler: windows.workerId must be set.";
+      }
+      {
+        assertion = !(cfg.enable && cfg.windows.enable) || cfg.workerId != cfg.windows.workerId;
+        message = "services.fleetRecycler: workerId and windows.workerId must differ.";
       }
       {
         assertion = cfg.notifyUser == null || config.users.users ? ${cfg.notifyUser};
@@ -111,13 +331,22 @@ in {
       }
     ];
 
-    # The hub's side: it accepts this service's UID for this one worker.
-    services.fleetHub.recycler = {
-      workerId = toString cfg.workerId;
-      inherit unit;
-    };
+    # The hub's side: it accepts the recyclers' UID for these workers only.
+    services.fleetHub.recyclers =
+      lib.optional cfg.enable {
+        workerId = toString cfg.workerId;
+        unit = linuxUnit;
+        recyclerUnit = "fleet-recycler.service";
+      }
+      ++ lib.optional cfg.windows.enable {
+        workerId = toString cfg.windows.workerId;
+        inherit (cfg.windows) unit;
+        recyclerUnit = "fleet-recycler-windows.service";
+      };
 
     users.groups.fleet-recycler = {};
+    # Only the Windows recycler's `Group=` gets this: no user is a member.
+    users.groups.fleet-recycler-windows = lib.mkIf cfg.windows.enable {};
     users.users.fleet-recycler = {
       isSystemUser = true;
       group = "fleet-recycler";
@@ -140,147 +369,7 @@ in {
       });
     '';
 
-    # Connecting is the whole request. `SocketGroup` limits who may connect.
-    # The recycler needs one connection at a time. A short Backlog drops a flood
-    # instead of queueing it: measured on a fast host, 1000 queued connections
-    # kept restarting the VM for 10 s after their client had gone.
-    # PollLimit* and TriggerLimit* keep systemd's defaults.
-    # On a stopped VM the command returns at once, so a flood could reach
-    # TriggerLimit and fail the socket until `systemctl reset-failed` and start.
-    # Only root and the recycler can do that, and it only stops recycling.
-    systemd.sockets.fleet-vm-restart = import ../../lib/mkFleetSocket.nix {
-      description = "Restart requests for the Fleet worker VM";
-      listenStream = restartSocket;
-      socketGroup = "fleet-recycler";
-      maxConnections = 1;
-      backlog = 4;
-      socketMode = "0660";
-      removeOnStop = true;
-    };
-
-    # Runs as root: one fixed command, no shell, no specifiers, nothing read
-    # from the caller. `--job-mode=fail` fails instead of replacing a
-    # conflicting queued job. `ok` does not prove a restart (a stopped unit
-    # gets it too): the recycler and the hub verify. No ordering against the
-    # microvm unit, which could deadlock.
-    systemd.services."fleet-vm-restart@" = {
-      description = "Restart the Fleet worker VM";
-      restartIfChanged = false;
-      unitConfig.CollectMode = "inactive-or-failed";
-      serviceConfig =
-        hubCfg.hardening
-        // {
-          Type = "oneshot";
-          ExecStart = [
-            "${config.systemd.package}/bin/systemctl --quiet --no-ask-password --no-pager --job-mode=fail try-restart -- ${unit}"
-            "${pkgs.coreutils}/bin/echo ok"
-          ];
-          # Below the client's 330 s. The VM's stop and start limits are 150 s
-          # each.
-          TimeoutStartSec = 320;
-          # Still ends before the client's limit if systemctl ignores SIGTERM.
-          TimeoutStopSec = 5;
-          StandardInput = "null";
-          StandardOutput = "socket";
-          StandardError = "journal";
-          # Accept=yes would pass on the address a caller bound its socket to.
-          UnsetEnvironment = "REMOTE_ADDR";
-          PrivateNetwork = true;
-          RestrictAddressFamilies = ["AF_UNIX"];
-          MemoryDenyWriteExecute = true;
-          MemoryMax = "64M";
-          TasksMax = 8;
-          UMask = "0077";
-        };
-    };
-
-    systemd.services.fleet-recycler = {
-      description = "Fleet worker VM recycler";
-      wantedBy = ["multi-user.target"];
-      # Order only. It must survive hub restarts and never start or stop the hub.
-      after = ["fleet-hub.service" "fleet-vm-restart.socket"];
-      wants = ["fleet-vm-restart.socket"];
-      onFailure = lib.mkIf (cfg.notifyUser != null) ["fleet-recycler-notify.service"];
-
-      # A broken setup ends as failed instead of looping. After fixing it, run
-      # `systemctl reset-failed fleet-recycler`, then restart it.
-      startLimitIntervalSec = 300;
-      startLimitBurst = 5;
-
-      environment = {
-        FLEET_HUB_SOCKET = hubCfg.socketPath;
-        FLEET_RECYCLER_WORKER = toString cfg.workerId;
-        FLEET_RECYCLER_UNIT = unit;
-        FLEET_SYSTEMCTL_BIN = "${config.systemd.package}/bin/systemctl";
-        FLEET_RECYCLER_RESTART_SOCKET = restartSocket;
-      };
-
-      serviceConfig =
-        hubCfg.hardening
-        // {
-          ExecStart = recyclerLauncher;
-          User = "fleet-recycler";
-          Group = "fleet-recycler";
-          # Only to reach the hub's socket.
-          SupplementaryGroups = ["fleet-hub"];
-          # The bus, the hub and the restart socket are filesystem sockets, so
-          # it needs no network.
-          PrivateNetwork = true;
-          RestrictAddressFamilies = ["AF_UNIX"];
-          # That does not cut off host brokers behind filesystem sockets, so
-          # hide those of resolved, nscd and the Nix daemon. This is partial:
-          # resolved is still reachable over the system bus, and a restarted
-          # nscd recreates /run/nscd, visible until this service restarts.
-          InaccessiblePaths = [
-            "-/run/systemd/resolve"
-            "-/run/nscd"
-            "-/nix/var/nix/daemon-socket"
-          ];
-          Restart = "on-failure";
-          RestartSec = "5s";
-          # Automatic restarts skip `failed`, so they do not fire OnFailure=.
-          # Exit 70 and the start limit still end in `failed`, which does
-          # (systemd 262: service_enter_dead and service_test_startable).
-          RestartMode = "direct";
-          # 70: it gave up. Fix the cause, then `systemctl restart fleet-recycler`.
-          RestartPreventExitStatus = 70;
-          MemoryMax = "512M";
-          # Bun starts threads per CPU.
-          TasksMax = 256;
-          LimitNOFILE = 512;
-        };
-    };
-
-    # A failure here touches neither the recycler nor the hub. The sandbox does
-    # not confine what the user's session bus lets this user do.
-    systemd.services.fleet-recycler-notify = lib.mkIf (cfg.notifyUser != null) {
-      description = "Notify that the Fleet worker VM recycler failed";
-      serviceConfig =
-        hubCfg.hardening
-        // {
-          Type = "oneshot";
-          ExecStart = notifyLauncher;
-          User = cfg.notifyUser;
-          # On, it would delete this desktop user's shared memory, semaphores
-          # and message queues when the unit stops.
-          RemoveIPC = false;
-          # `true` would also hide /run/user and with it the bus.
-          ProtectHome = "read-only";
-          InaccessiblePaths = [
-            "/home"
-            "/root"
-            "-/run/systemd/resolve"
-            "-/run/nscd"
-            "-/nix/var/nix/daemon-socket"
-          ];
-          PrivateNetwork = true;
-          RestrictAddressFamilies = ["AF_UNIX"];
-          MemoryDenyWriteExecute = true;
-          MemoryMax = "64M";
-          TasksMax = 16;
-          TimeoutStartSec = 30;
-          UMask = "0077";
-        };
-    };
+    systemd.sockets = lib.mkMerge (map (instance: instance.sockets) instances);
+    systemd.services = lib.mkMerge (map (instance: instance.services) instances);
   };
 }

@@ -9,7 +9,7 @@
 # The proxy accepts exactly the hub's UID (SO_PEERCRED). On its control socket
 # the hub accepts `allowedClientUids`, with `dedicatedOperatorUser` the
 # `fleet-operator` UID, and with `services.fleetRecycler`
-# (./fleet-recycler.nix) that service's UID to recycle its one worker. All
+# (./fleet-recycler.nix) the `fleet-recycler` UID to recycle its workers. All
 # daemons are the immutable /nix/store wrappers of pi-config's `fleet-runtime`
 # package.
 #
@@ -32,6 +32,11 @@
 
   hasVertex = cfg.vertexCredentialsFile != null || cfg.vertexProject != null;
   hasCopilot = cfg.copilotOAuthFile != null;
+
+  hasRecyclers = cfg.recyclers != [];
+  # pi-config assumes `fleet-recycler.service` for a worker it gets no name for,
+  # so FLEET_RECYCLER_UNITS is only set when another recycler unit is in use.
+  needsExplicitRecyclerUnits = lib.any (r: r.recyclerUnit != "fleet-recycler.service") cfg.recyclers;
 
   # Absolute path without `..` segments, whitespace, `:` or `%` (systemd
   # specifiers), so it is safe inside LoadCredential= and Environment=.
@@ -133,7 +138,7 @@
   # grants are merged into a private route policy.
   hubLauncher = pkgs.writeShellScript "fleet-hub-launch" ''
     set -eu
-    ${lib.optionalString (cfg.recycler != null) ''
+    ${lib.optionalString hasRecyclers ''
       uid="$(${pkgs.coreutils}/bin/id -u -- fleet-recycler)"
       case "$uid" in
         "" | *[!0-9]*)
@@ -355,7 +360,7 @@ in {
         dispatch canaries (`canary_dispatch`) and read worker claim status
         (`worker_claim_status`) over `control.sock` (`FLEET_OPERATOR_UIDS`).
         Deny-by-default; every entry must also be in `allowedClientUids`.
-        Operators cannot confirm the worker that `services.fleetRecycler`
+        Operators cannot confirm the workers that `services.fleetRecycler`
         recycles.
       '';
     };
@@ -422,16 +427,20 @@ in {
     };
 
     # Internal: how ./fleet-recycler.nix joins the hub and shares its settings.
-    recycler = mkOption {
-      type = types.nullOr (types.submodule {
+    recyclers = mkOption {
+      type = types.listOf (types.submodule {
         options = {
           workerId = mkOption {type = types.str;};
           unit = mkOption {type = types.str;};
+          recyclerUnit = mkOption {
+            type = types.enum ["fleet-recycler.service" "fleet-recycler-windows.service"];
+            default = "fleet-recycler.service";
+          };
         };
       });
-      default = null;
+      default = [];
       internal = true;
-      description = "Set by `services.fleetRecycler`; the one worker the hub lets it recycle.";
+      description = "Set by `services.fleetRecycler`; workers and units the hub lets automatic recyclers manage.";
     };
 
     socketPath = mkOption {
@@ -512,6 +521,18 @@ in {
           (grant: grant.repos != [] && grant.refs != [] && !(lib.any (lib.hasInfix "*") grant.repos))
           cfg.operatorRepoGrants;
         message = "services.fleetHub: every operatorRepoGrants entry needs non-empty repos and refs, without `*` in repos.";
+      }
+      {
+        assertion = lib.length (lib.unique (map (r: r.workerId) cfg.recyclers)) == lib.length cfg.recyclers;
+        message = "services.fleetHub: recyclers must not repeat a workerId.";
+      }
+      {
+        assertion = lib.length (lib.unique (map (r: r.unit) cfg.recyclers)) == lib.length cfg.recyclers;
+        message = "services.fleetHub: recyclers must not repeat a unit.";
+      }
+      {
+        assertion = lib.length (lib.unique (map (r: r.recyclerUnit) cfg.recyclers)) == lib.length cfg.recyclers;
+        message = "services.fleetHub: recyclers must not repeat a recyclerUnit.";
       }
     ];
 
@@ -646,16 +667,19 @@ in {
         // lib.optionalAttrs (cfg.operatorUids != []) {
           FLEET_OPERATOR_UIDS = lib.concatMapStringsSep "," toString cfg.operatorUids;
         }
-        // lib.optionalAttrs (cfg.recycler != null) {
-          FLEET_RECYCLER_WORKERS = "${cfg.recycler.workerId}=${cfg.recycler.unit}";
-          FLEET_SYSTEMCTL_BIN = "${config.systemd.package}/bin/systemctl";
-        };
+        // lib.optionalAttrs hasRecyclers ({
+            FLEET_RECYCLER_WORKERS = lib.concatMapStringsSep "," (r: "${r.workerId}=${r.unit}") cfg.recyclers;
+            FLEET_SYSTEMCTL_BIN = "${config.systemd.package}/bin/systemctl";
+          }
+          // lib.optionalAttrs needsExplicitRecyclerUnits {
+            FLEET_RECYCLER_UNITS = lib.concatMapStringsSep "," (r: "${r.workerId}=${r.recyclerUnit}") cfg.recyclers;
+          });
 
       serviceConfig =
         hardening
         // {
           ExecStart =
-            if cfg.recycler != null || cfg.dedicatedOperatorUser
+            if hasRecyclers || cfg.dedicatedOperatorUser
             then hubLauncher
             else "${cfg.package}/bin/fleet-hub";
           User = "fleet-hub";
