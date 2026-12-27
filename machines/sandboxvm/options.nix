@@ -276,10 +276,14 @@
 
         readyTimeoutSec = mkOption {
           type = types.ints.between 15 600;
-          default = 280;
+          default = 240;
           description = ''
             Seconds the unit start waits for the guest's SSH server to present
-            the pinned host key. The unit's `TimeoutStartSec` is this plus 40.
+            the pinned host key. The unit's `TimeoutStartSec` is this plus 40,
+            and its `TimeoutStopSec` is 20. With the default, a restart is
+            bounded by 300 s, inside the recycler's 320 s restart helper
+            timeout and pi-config's 330 s client limit; a larger value can
+            exceed them. A measured boot takes about 20 s.
           '';
         };
       };

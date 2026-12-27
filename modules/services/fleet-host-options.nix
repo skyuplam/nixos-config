@@ -7,5 +7,6 @@
     workspaceTools = lib.mkEnableOption "workspace tools for `fleet-linux`";
     autoRoute = lib.mkEnableOption "automatic routing to `fleet-linux`";
     artifacts = lib.mkEnableOption "isolated artifact staging via `fleet-git-service`";
+    windowsWorker = lib.mkEnableOption "the shareless `fleet-windows` worker on the Fleet hub (--no-tools)";
   };
 }

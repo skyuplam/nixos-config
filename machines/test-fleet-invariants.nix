@@ -46,7 +46,45 @@
 
   # lib/pi-config-compat.nix
   compat = piConfig: import ../lib/pi-config-compat.nix {inherit lib piConfig;};
-  capabilities = ["autoRouteDailyLimit" "gitService" "llmProxy" "recyclerSocket" "toolCatalog"];
+  hasWindowsWorkerCapability = (compat ./.) ? windowsWorker;
+  capabilities =
+    ["autoRouteDailyLimit" "gitService" "llmProxy" "recyclerSocket" "toolCatalog"]
+    ++ lib.optional hasWindowsWorkerCapability "windowsWorker";
+
+  # The flake check only receives pkgs and lib. Use a minimal pi-config flake
+  # shape and real source files, with one prerequisite removed at a time.
+  windowsPiConfig = {
+    runtime ? true,
+    recyclerUnits ? true,
+    isolationProfile ? true,
+  }: {
+    outPath = pkgs.runCommand "pi-config-windows-probe-source" {} ''
+      mkdir -p "$out/fleet/hub"
+      printf '%s\n' '${lib.optionalString recyclerUnits "FLEET_RECYCLER_UNITS"}' > "$out/fleet/hub/main.ts"
+      printf '%s\n' '${lib.optionalString isolationProfile "windows-shareless-vm"}' > "$out/fleet/hub/route.ts"
+    '';
+    lib = lib.optionalAttrs runtime {
+      mkFleetWindowsRuntime = _: throw "capability probing must not call mkFleetWindowsRuntime";
+    };
+  };
+  windowsCapabilityViolations =
+    if !hasWindowsWorkerCapability
+    then ["pi-config-compat.nix is missing windowsWorker capability"]
+    else let
+      supported = windowsPiConfig {};
+      unsupported = {
+        "no runtime builder" = windowsPiConfig {runtime = false;};
+        "no FLEET_RECYCLER_UNITS" = windowsPiConfig {recyclerUnits = false;};
+        "no windows-shareless-vm" = windowsPiConfig {isolationProfile = false;};
+        "explicit opt-out" = supported // {fleetCapabilities.windowsWorker = false;};
+      };
+    in
+      lib.optional ((compat supported).windowsWorker != true)
+      "pi-config-compat does not detect Windows worker support"
+      ++ lib.concatMap (name:
+        lib.optional ((compat unsupported.${name}).windowsWorker != false)
+        "pi-config-compat detects Windows worker support with ${name}")
+      (builtins.attrNames unsupported);
   # A declared boolean is authoritative: the source tree is never read.
   declaredViolations =
     lib.concatMap (value: let
@@ -99,6 +137,15 @@
         settings
       ];
     }).config;
+
+  hostOptions = lib.evalModules {modules = [../modules/services/fleet-host-options.nix];};
+  hasWindowsWorkerOption = hostOptions.options.fleet.host ? windowsWorker;
+  windowsHostOptionViolations =
+    if !hasWindowsWorkerOption
+    then ["fleet-host-options.nix is missing windowsWorker"]
+    else
+      lib.optional (hostOptions.config.fleet.host.windowsWorker != false)
+      "fleet.host.windowsWorker does not default to false";
 
   # Every Fleet feature is opt-in.
   defaults = evalFleet {};
@@ -311,7 +358,9 @@
         RestrictNamespaces = true;
         KillSignal = "SIGKILL";
         SuccessExitStatus = "SIGKILL";
-        TimeoutStartSec = "320s";
+        # 240s guest readiness + 40s startup headroom + 20s stop = 300s,
+        # within the recycler root restart helper's 320s timeout.
+        TimeoutStartSec = "280s";
         TimeoutStopSec = "20s";
       };
       filterRules = config.networking.nftables.tables."pi-agent-isolation".content or "";
@@ -342,6 +391,8 @@
       };
     in
       map (failure: "fleet-windows valid fixture failed an assertion: ${failure.message}") failedAssertions
+      ++ lib.optional (config.sandboxvm.vms.fleet-win-fixture.fleetWindows.readyTimeoutSec != 240)
+      "fleet-windows readyTimeoutSec does not default to 240"
       ++ lib.optional (!(services ? ${unit})) "fleet-windows main service is missing"
       ++ lib.optionals (services ? ${unit}) (
         lib.optional (!lib.hasInfix " --seccomp true " " ${execStart} ")
@@ -641,11 +692,175 @@
         "recycler fixture did not reject ${name} with a failed assertion")
       (builtins.attrNames invalid);
 
+  # Evaluate the real amd-ws host module and Fleet services, not the whole
+  # desktop or its private inputs. Only the surrounding NixOS options needed
+  # to observe Fleet outputs are stubbed.
+  evalAmdWs = {
+    hostOverrides ? {},
+    windowsCapability ? true,
+    provisioned ? true,
+    windowsService ? (hostOverrides.windowsWorker or false),
+  }: let
+    inherit (lib) types;
+    option = type: default: lib.mkOption {inherit type default;};
+    attrsOption = option (types.attrsOf types.anything) {};
+    vm = fleetWindowsFixture.vms.fleet-win-fixture;
+  in
+    (lib.evalModules {
+      specialArgs = {
+        inherit pkgs;
+        inputs = {
+          pi-config =
+            (windowsPiConfig {})
+            // {
+              fleetCapabilities =
+                {
+                  recyclerSocket = true;
+                }
+                // lib.optionalAttrs (!windowsCapability) {windowsWorker = false;};
+              packages.${pkgs.stdenv.hostPlatform.system}.fleet-runtime = pkgs.hello;
+            };
+          nix-secrets = {
+            sandboxvm.name = "agent-fixture";
+            sandboxvmFleet = {
+              name = "fleet-linux-fixture";
+              guestAddress = "192.0.2.10";
+              inherit (vm) sshHostPublicKey;
+            };
+            sandboxvmFleetWindows =
+              if provisioned
+              then removeAttrs vm ["fleetWindows"] // vm.fleetWindows // {name = "fleet-windows";}
+              else null;
+            fleetVertexProject = "fixture-project";
+          };
+        };
+      };
+      modules = [
+        (args @ {config, ...}: let
+          host = import ./amd-ws.nix {
+            inherit pkgs lib config;
+            inherit (args) inputs;
+          };
+          # evalModules collects imports before applying disabledModules.
+          unrelated = [./hardware/amd-ws.nix ./linux-shared.nix ./disko-config-ws.nix ./tlamini-host.nix ./sandboxvm];
+        in
+          host // {imports = builtins.filter (path: !lib.elem path unrelated) host.imports;})
+        {
+          options = {
+            assertions = option (types.listOf (types.submodule {
+              options = {
+                assertion = lib.mkOption {type = types.bool;};
+                message = lib.mkOption {type = types.str;};
+              };
+            })) [];
+            microvm.vms = attrsOption;
+            sops.secrets = option (types.attrsOf (types.submodule ({name, ...}: {
+              freeformType = types.attrsOf types.anything;
+              options.path = option types.str "/run/secrets/${name}";
+            }))) {};
+            systemd = {
+              package = option types.package pkgs.systemd;
+              services = attrsOption;
+            };
+            users.users = attrsOption;
+          };
+          config =
+            {
+              _module.check = false;
+              microvm.vms.fleet-linux-fixture = {};
+              fleet.host =
+                {
+                  artifacts = false;
+                  autoRoute = false;
+                  copilot = false;
+                  tlamini = false;
+                  workspaceTools = false;
+                }
+                // hostOverrides;
+            }
+            // lib.optionalAttrs windowsService {
+              # This fixture excludes ./sandboxvm, which normally defines the unit.
+              systemd.services.sandboxvm-fleet-windows = {};
+            };
+        }
+      ];
+    }).config;
+  amdWsWindowsViolations = let
+    defaultWs = evalAmdWs {};
+    windowsWorkers = cfg:
+      builtins.filter (worker: worker.workerId == "fleet-windows")
+      # Inspect the generated JSON without realizing its known_hosts paths.
+      (builtins.fromJSON (builtins.unsafeDiscardStringContext cfg.services.fleetHub.workersJson.text));
+    hub = cfg: cfg.systemd.services.fleet-hub;
+    windowsCredentials = cfg:
+      builtins.filter (lib.hasPrefix "fleet_windows_ssh:") (hub cfg).serviceConfig.LoadCredential;
+    failed = cfg: builtins.filter (entry: !entry.assertion) cfg.assertions;
+    enabledWs = evalAmdWs {hostOverrides.windowsWorker = true;};
+    missingWindowsService = evalAmdWs {
+      hostOverrides.windowsWorker = true;
+      windowsService = false;
+    };
+    workers = windowsWorkers enabledWs;
+    worker =
+      if lib.length workers == 1
+      then builtins.head workers
+      else {};
+    contract = {
+      platform = "win32";
+      isolationProfile = "windows-shareless-vm";
+      toolProfile = "none";
+    };
+    prerequisites = {
+      "old pi-config" = {windowsCapability = false;};
+      "autoRecycle disabled" = {hostOverrides.autoRecycle = false;};
+      "sandboxvmFleetWindows unset" = {provisioned = false;};
+    };
+  in
+    lib.optional (windowsWorkers defaultWs != []) "amd-ws registers a Windows worker by default"
+    ++ lib.optional (defaultWs.sops.secrets ? fleet-windows-worker-key) "amd-ws adds a Windows worker secret by default"
+    ++ lib.optional (windowsCredentials defaultWs != []) "amd-ws loads a Windows worker credential by default"
+    ++ lib.optional (defaultWs.systemd.services ? fleet-recycler-windows) "amd-ws defines fleet-recycler-windows by default"
+    ++ lib.optional ((hub defaultWs).environment ? FLEET_RECYCLER_UNITS) "amd-ws emits FLEET_RECYCLER_UNITS by default"
+    ++ lib.optionals hasWindowsWorkerOption (
+      lib.optional (defaultWs.fleet.host.windowsWorker != false) "amd-ws fleet.host.windowsWorker is not off by default"
+      ++ lib.optional (failed defaultWs != []) "amd-ws default fixture fails an assertion"
+      ++ lib.optional (failed enabledWs != []) "amd-ws provisioned Windows worker fails an assertion"
+      ++ lib.optional (!(lib.any (entry:
+          entry.message == "amd-ws: enableFleetWindows needs sandboxvm-fleet-windows.service to be configured.")
+        (failed missingWindowsService)))
+      "amd-ws did not report the missing sandboxvm-fleet-windows.service for a provisioned Windows worker"
+      ++ lib.optional (lib.length workers != 1) "amd-ws opt-in does not register exactly one fleet-windows worker"
+      ++ lib.concatMap (field:
+        lib.optional ((worker.${field} or null) != contract.${field}) "amd-ws fleet-windows has incorrect ${field}")
+      (builtins.attrNames contract)
+      ++ lib.optional ((worker.ssh.remoteCommand or null) != ["pi-worker-shim" "--stdio"])
+      "amd-ws fleet-windows has incorrect SSH remoteCommand"
+      ++ lib.optional (!(enabledWs.sops.secrets ? fleet-windows-worker-key)) "amd-ws opt-in lacks fleet-windows-worker-key"
+      ++ lib.optional (windowsCredentials enabledWs != ["fleet_windows_ssh:/run/secrets/fleet-windows-worker-key"])
+      "amd-ws opt-in lacks the correct fleet_windows_ssh credential"
+      ++ lib.optional (!(enabledWs.systemd.services ? fleet-recycler-windows)
+        || !(enabledWs.systemd.services.fleet-recycler-windows.enable or true))
+      "amd-ws opt-in does not enable fleet-recycler-windows"
+      ++ lib.optional (((hub enabledWs).environment.FLEET_RECYCLER_UNITS or null)
+        != "fleet-linux=fleet-recycler.service,fleet-windows=fleet-recycler-windows.service")
+      "amd-ws opt-in has incorrect FLEET_RECYCLER_UNITS"
+      ++ lib.concatMap (name: let
+        args = prerequisites.${name};
+        enable = on: evalAmdWs (args // {hostOverrides = (args.hostOverrides or {}) // {windowsWorker = on;};});
+      in
+        lib.optional (failed (enable false) != []) "amd-ws rejects ${name} even with Windows opted out"
+        ++ lib.optional (failed (enable true) == []) "amd-ws accepts Windows opt-in with ${name}")
+      (builtins.attrNames prerequisites)
+    );
+
   violations =
     constructorViolations
     ++ declaredViolations
     ++ nonBooleanViolations
+    ++ windowsCapabilityViolations
     ++ defaultViolations
+    ++ windowsHostOptionViolations
+    ++ amdWsWindowsViolations
     ++ socketViolations
     ++ fleetWindowsViolations
     ++ recyclerViolations;

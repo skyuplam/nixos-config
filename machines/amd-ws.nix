@@ -16,6 +16,7 @@
   enableFleetWorkspaceTools = config.fleet.host.workspaceTools;
   enableFleetAutoRoute = config.fleet.host.autoRoute;
   enableFleetArtifacts = config.fleet.host.artifacts;
+  enableFleetWindows = config.fleet.host.windowsWorker;
 
   # `repoId` to host directory, from the private input so that no local path is
   # checked in here.
@@ -31,6 +32,20 @@
   # before the assertion below can report it.
   fleetTlaminiKnownHosts = pkgs.writeText "fleet-tlamini-known-hosts" ''
     ${lib.optionalString fleetTlaminiHostValid "${fleetTlaminiHost} ${inputs.nix-secrets.tlamini.sshHostPublicKey or ""}"}
+  '';
+
+  fleetWindows = inputs.nix-secrets.sandboxvmFleetWindows or null;
+  fleetWindowsHost =
+    if fleetWindows != null
+    then fleetWindows.guestAddress or null
+    else null;
+  # Same host alias grammar as for tlamini above.
+  fleetWindowsHostValid =
+    builtins.isString fleetWindowsHost
+    && builtins.match "[A-Za-z0-9][A-Za-z0-9._-]{0,127}" fleetWindowsHost != null;
+  # As above: interpolate only when valid, so that the assertions report.
+  fleetWindowsKnownHosts = pkgs.writeText "fleet-windows-known-hosts" ''
+    ${lib.optionalString fleetWindowsHostValid "${fleetWindowsHost} ${fleetWindows.sshHostPublicKey or ""}"}
   '';
 
   # Exact numeric UID of `terrencelam` (check with `id -u terrencelam`), and the
@@ -134,6 +149,27 @@
         connectTimeoutSec = 3;
         remoteCommand = ["pi-worker-shim" "--stdio"];
       };
+    }
+    ++ lib.optional enableFleetWindows {
+      workerId = "fleet-windows";
+      agentRole = "worker";
+      platform = "win32";
+      isolationProfile = "windows-shareless-vm";
+      toolProfile = "none";
+      ssh = {
+        hostAlias =
+          if fleetWindowsHostValid
+          then fleetWindowsHost
+          else "";
+        user =
+          if fleetWindows != null && builtins.isString (fleetWindows.sshUser or null)
+          then fleetWindows.sshUser
+          else "pi-agent";
+        knownHostsFile = "${fleetWindowsKnownHosts}";
+        identityFile = "/run/credentials/fleet-hub.service/fleet_windows_ssh";
+        connectTimeoutSec = 10;
+        remoteCommand = ["pi-worker-shim" "--stdio"];
+      };
     }));
 in {
   imports = [
@@ -194,6 +230,14 @@ in {
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
     artifacts = lib.mkDefault true;
+
+    # Shareless `fleet-windows` worker, `--no-tools` first. Needs `autoRecycle`,
+    # a locked pi-config input with `windowsWorker` support,
+    # `sandboxvmFleetWindows` and the `fleet-windows-worker-key` sops secret in
+    # nix-secrets, and the sealed `base.raw` on this host.
+    # Enable: drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild.
+    windowsWorker = lib.mkDefault false;
   };
 
   # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.
@@ -293,6 +337,13 @@ in {
     restartUnits = [];
   };
 
+  sops.secrets.fleet-windows-worker-key = lib.mkIf enableFleetWindows {
+    owner = "root";
+    group = "root";
+    mode = "0400";
+    restartUnits = [];
+  };
+
   assertions =
     lib.optionals enableFleetCopilot [
       {
@@ -355,6 +406,40 @@ in {
         assertion = piCompat.autoRouteDailyLimit;
         message = "amd-ws: enableFleetAutoRoute needs a pi-config input whose fleet/hub/route.ts has the daily limit (maxTasksPer24h).";
       }
+    ]
+    ++ lib.optionals enableFleetWindows [
+      {
+        assertion = piCompat.windowsWorker;
+        message = "amd-ws: enableFleetWindows needs a pi-config input with Windows worker support (FLEET_RECYCLER_UNITS, windows-shareless-vm, and lib.mkFleetWindowsRuntime).";
+      }
+      {
+        # The hub refuses a Windows worker that does not recycle automatically.
+        assertion = enableFleetAutoRecycle;
+        message = "amd-ws: enableFleetWindows needs enableFleetAutoRecycle.";
+      }
+      {
+        assertion = fleetWindows != null && (fleetWindows.id or null) == "fleet-windows";
+        message = "amd-ws: enableFleetWindows needs inputs.nix-secrets.sandboxvmFleetWindows with id = \"fleet-windows\".";
+      }
+      {
+        assertion =
+          ed25519KeyData (
+            if fleetWindows != null
+            then fleetWindows.sshHostPublicKey or null
+            else null
+          )
+          != null;
+        message = "sandboxvmFleetWindows.sshHostPublicKey must be a valid single-line ssh-ed25519 public key.";
+      }
+      {
+        assertion = fleetWindowsHostValid;
+        message = "sandboxvmFleetWindows.guestAddress must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}, the hub's host alias grammar.";
+      }
+      {
+        # The unit the recycler restarts.
+        assertion = config.systemd.services ? sandboxvm-fleet-windows;
+        message = "amd-ws: enableFleetWindows needs sandboxvm-fleet-windows.service to be configured.";
+      }
     ];
 
   # Manual preflight + drain + restart of `fleet-llm-proxy`; NEVER auto-restart
@@ -416,6 +501,9 @@ in {
       }
       // lib.optionalAttrs enableFleetTlamini {
         fleet_tlamini_ssh = config.sops.secrets.fleet-tlamini-worker-key.path;
+      }
+      // lib.optionalAttrs enableFleetWindows {
+        fleet_windows_ssh = config.sops.secrets.fleet-windows-worker-key.path;
       };
   };
 
@@ -435,6 +523,10 @@ in {
     workerId = "fleet-linux";
     vmName = inputs.nix-secrets.sandboxvmFleet.name;
     notifyUser = "terrencelam";
+    windows = {
+      enable = enableFleetWindows;
+      workerId = "fleet-windows";
+    };
   };
 
   # Keep the systemd user manager (and the Rex user server) running across logouts/SSH disconnects

@@ -30,4 +30,12 @@ in {
   toolCatalog = capability "toolCatalog" (hasFile "agent/lib/fleet-protocol/tool-catalog.ts");
   autoRouteDailyLimit = capability "autoRouteDailyLimit" (fileMentions "fleet/hub/route.ts" "maxTasksPer24h");
   gitService = capability "gitService" (hasFile "fleet/git-service/main.ts");
+  windowsWorker = capability "windowsWorker" (
+    fileMentions "fleet/hub/main.ts" "FLEET_RECYCLER_UNITS"
+    && fileMentions "fleet/hub/route.ts" "windows-shareless-vm"
+    && builtins.isAttrs piConfig
+    && piConfig ? lib
+    && builtins.isAttrs piConfig.lib
+    && piConfig.lib ? mkFleetWindowsRuntime
+  );
 }
