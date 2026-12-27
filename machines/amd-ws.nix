@@ -241,7 +241,7 @@ in {
     # nix-secrets, and the sealed `base.raw` on this host.
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
-    windowsWorker = lib.mkDefault false;
+    windowsWorker = lib.mkDefault true;
   };
 
   # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.
