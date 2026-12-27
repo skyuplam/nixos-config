@@ -19,12 +19,20 @@
   # no inputDir, piDir or gcloudDir.
   fleetLinux = inputs.nix-secrets.sandboxvmFleet or null;
 
+  # Optional dedicated Windows Fleet worker VM (shareless;
+  # ./fleet-windows-guest.nix). Like fleetLinux, it has no inputDir, piDir or
+  # gcloudDir.
+  fleetWindows = inputs.nix-secrets.sandboxvmFleetWindows or null;
+
+  isFleet = vm: vm.os == "fleet-nixos" || vm.os == "fleet-windows";
+
   vmList = lib.attrValues cfg.vms;
   allUnique = values: lib.length values == lib.length (lib.unique values);
 in {
   imports = [
     inputs.microvm.nixosModules.host
     ./fleet-nixos-guest.nix
+    ./fleet-windows-guest.nix
     ./host-keys.nix
     ./network.nix
     ./nixos-guest.nix
@@ -62,14 +70,28 @@ in {
         };
       }
       // lib.optionalAttrs (fleetLinux != null) {
-        ${fleetLinux.name} = {
-          os = "fleet-nixos";
-          inherit (fleetLinux) id tap mac guestAddress vcpu memoryMiB sshHostPublicKey;
-          fleetNixos = {
-            inherit (fleetLinux) forcedCommandAuthorizedKey agentUid agentGid vsockCid varDiskMiB workDiskMiB nixStoreMiB;
-          };
-        }
-        // lib.optionalAttrs (fleetLinux ? sshHostKeySecret) {inherit (fleetLinux) sshHostKeySecret;};
+        ${fleetLinux.name} =
+          {
+            os = "fleet-nixos";
+            inherit (fleetLinux) id tap mac guestAddress vcpu memoryMiB sshHostPublicKey;
+            fleetNixos = {
+              inherit (fleetLinux) forcedCommandAuthorizedKey agentUid agentGid vsockCid varDiskMiB workDiskMiB nixStoreMiB;
+            };
+          }
+          // lib.optionalAttrs (fleetLinux ? sshHostKeySecret) {inherit (fleetLinux) sshHostKeySecret;};
+      }
+      // lib.optionalAttrs (fleetWindows != null) {
+        ${fleetWindows.name} =
+          {
+            os = "fleet-windows";
+            inherit (fleetWindows) id tap mac guestAddress vcpu memoryMiB sshHostPublicKey;
+            fleetWindows =
+              lib.optionalAttrs (fleetWindows ? baseImage) {inherit (fleetWindows) baseImage;}
+              // lib.optionalAttrs (fleetWindows ? maxPhysBits) {inherit (fleetWindows) maxPhysBits;}
+              // lib.optionalAttrs (fleetWindows ? runtimeDisk) {inherit (fleetWindows) runtimeDisk;}
+              // lib.optionalAttrs (fleetWindows ? readyTimeoutSec) {inherit (fleetWindows) readyTimeoutSec;};
+          }
+          // lib.optionalAttrs (fleetWindows ? sshHostKeySecret) {inherit (fleetWindows) sshHostKeySecret;};
       };
   };
 
@@ -111,18 +133,18 @@ in {
       }
     ]
     ++ map (vm: {
-      assertion = vm.os == "fleet-nixos" || (vm.inputDir != null && vm.piDir != null && vm.gcloudDir != null);
+      assertion = isFleet vm || (vm.inputDir != null && vm.piDir != null && vm.gcloudDir != null);
       message = "sandboxvm: ${vm.os} VM ${vm.id} needs inputDir, piDir and gcloudDir.";
     })
     vmList
     ++ map (vm: {
       # Fail closed: a Fleet VM never receives a host share.
-      assertion = vm.os != "fleet-nixos" || (vm.inputDir == null && vm.piDir == null && vm.gcloudDir == null);
-      message = "sandboxvm: fleet-nixos VM ${vm.id} must not have inputDir, piDir or gcloudDir (it is shareless).";
+      assertion = !isFleet vm || (vm.inputDir == null && vm.piDir == null && vm.gcloudDir == null);
+      message = "sandboxvm: ${vm.os} VM ${vm.id} must not have inputDir, piDir or gcloudDir (it is shareless).";
     })
     vmList
     ++ map (vm: {
-      # ./nixos-guest.nix and ./windows-guest.nix only handle the classic
+      # ./nixos-guest.nix and the Windows guests only handle the classic
       # Ed25519 host key (`ssh_host_ed25519_key`); fail closed otherwise.
       assertion = vm.os == "fleet-nixos" || lib.hasPrefix "ssh-ed25519 " vm.sshHostPublicKey;
       message = "sandboxvm: ${vm.os} VM ${vm.id} must use an ssh-ed25519 host key (only fleet-nixos supports ssh-mldsa44-ed25519).";

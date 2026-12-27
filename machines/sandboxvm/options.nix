@@ -31,13 +31,16 @@
           "nixos"
           "windows"
           "fleet-nixos"
+          "fleet-windows"
         ];
         description = ''
           Guest operating system. Selects the backend module. "fleet-nixos"
-          is the dedicated shareless Fleet worker guest (./fleet-nixos-guest.nix):
-          it exports only the read-only host-key directory, so `inputDir`,
-          `piDir` and `gcloudDir` must be null for it (and non-null for every
-          "nixos" and "windows" VM; enforced in ./default.nix).
+          (./fleet-nixos-guest.nix) and "fleet-windows"
+          (./fleet-windows-guest.nix) are the dedicated shareless Fleet worker
+          guests: they receive no host files beyond their SSH host key, so
+          `inputDir`, `piDir` and `gcloudDir` must be null for them (and
+          non-null for every "nixos" and "windows" VM; enforced in
+          ./default.nix).
         '';
       };
 
@@ -233,6 +236,50 @@
             Immutable pi-config `fleet-runtime` package installed in the guest
             (`bin/pi-worker-shim`, fleet-worker extension). Defaults to the
             `pi-config` flake input's package.
+          '';
+        };
+      };
+
+      fleetWindows = {
+        baseImage = mkOption {
+          type = absPathType;
+          default = "/var/lib/sandboxvm/${config.id}/base.raw";
+          description = ''
+            Sealed shareless Windows base disk image (raw). It is never
+            written to: every start makes a fresh reflink copy, so it must
+            live on the same btrfs/XFS filesystem as /var/lib/sandboxvm. It
+            must be a root-owned regular file (not a symlink) that nobody else
+            can write; keep it mode 0400. Never put it in the Nix store
+            (non-redistributable, world-readable).
+          '';
+        };
+
+        maxPhysBits = mkOption {
+          type = types.nullOr (types.ints.between 36 52);
+          default = null;
+          description = ''
+            Limit the guest physical address width, as for
+            `windows.maxPhysBits`.
+          '';
+        };
+
+        runtimeDisk = mkOption {
+          type = types.nullOr (types.either types.package absPathType);
+          default = null;
+          description = ''
+            Read-only Fleet runtime disk: a derivation containing
+            `fleet-windows-runtime.raw`, or the absolute path of a raw image
+            readable by the VM user. null builds it with the `pi-config` flake
+            input's `lib.mkFleetWindowsRuntime`, bundling `pkgs.pi`.
+          '';
+        };
+
+        readyTimeoutSec = mkOption {
+          type = types.ints.between 15 600;
+          default = 280;
+          description = ''
+            Seconds the unit start waits for the guest's SSH server to present
+            the pinned host key. The unit's `TimeoutStartSec` is this plus 40.
           '';
         };
       };

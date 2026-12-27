@@ -23,13 +23,17 @@
     vms;
 
   # Fleet workers are reached only by host-initiated SSH (a local-delivery
-  # path, not forwarded) and need no Internet. Drop everything they would
-  # forward. Empty when no fleet-nixos VM exists, leaving the ruleset for
-  # other guests unchanged.
-  fleetVms = lib.filter (vm: vm.os == "fleet-nixos") vms;
+  # path, not forwarded) and need no Internet. Drop everything forwarded from
+  # or to them. Empty when no Fleet VM exists, leaving the ruleset for other
+  # guests unchanged.
+  fleetVms = lib.filter (vm: vm.os == "fleet-nixos" || vm.os == "fleet-windows") vms;
   # Each rule is preceded by a blank line and indented to match the (already
   # dedented) chain body it is interpolated into.
-  fleetEgressDropRules = lib.concatMapStrings (vm: "\n\n  iifname \"${settings.bridge}\" ip saddr ${vm.guestAddress} counter drop comment \"Block all forwarded egress from fleet guest ${vm.id}\"") fleetVms;
+  fleetEgressDropRules =
+    lib.concatMapStrings (vm:
+      "\n\n  iifname \"${settings.bridge}\" ip saddr ${vm.guestAddress} counter drop comment \"Block all forwarded egress from fleet guest ${vm.id}\""
+      + "\n\n  oifname \"${settings.bridge}\" ip daddr ${vm.guestAddress} counter drop comment \"Block all forwarded ingress to fleet guest ${vm.id}\"")
+    fleetVms;
 in {
   boot.kernel.sysctl."net.ipv4.ip_forward" = 1;
 
@@ -67,24 +71,24 @@ in {
         };
       }
       // lib.listToAttrs (map (vm:
-        lib.nameValuePair "21-${vm.tap}" {
-          matchConfig.Name = vm.tap;
+          lib.nameValuePair "21-${vm.tap}" {
+            matchConfig.Name = vm.tap;
 
-          networkConfig = {
-            Bridge = settings.bridge;
-            IPv6AcceptRA = false;
-            LinkLocalAddressing = "no";
-          };
+            networkConfig = {
+              Bridge = settings.bridge;
+              IPv6AcceptRA = false;
+              LinkLocalAddressing = "no";
+            };
 
-          # Isolated ports cannot forward to each other, only to the
-          # (non-isolated) bridge device itself, so guests have no layer 2
-          # path between them. The inet forward chain only sees routed
-          # traffic and cannot enforce this.
-          bridgeConfig.Isolated = true;
+            # Isolated ports cannot forward to each other, only to the
+            # (non-isolated) bridge device itself, so guests have no layer 2
+            # path between them. The inet forward chain only sees routed
+            # traffic and cannot enforce this.
+            bridgeConfig.Isolated = true;
 
-          linkConfig.RequiredForOnline = "no";
-        })
-      vms);
+            linkConfig.RequiredForOnline = "no";
+          })
+        vms);
   };
 
   networking = {
