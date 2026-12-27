@@ -821,7 +821,7 @@ checked_in_toggles() {
   local invalid=0
   # The checked-in artifacts opt-in is asserted alongside its service wiring.
   if ! evaluate "$T/no-runtime" good workstationToggles | jq -e '
-    del(.artifacts) == {autoRecycle:true,autoRoute:true,copilot:true,tlamini:true,windowsWorker:true,windowsWorkspaceTools:false,workspaceTools:true}
+    del(.artifacts) == {autoRecycle:true,autoRoute:true,copilot:true,tlamini:true,windowsWorker:true,windowsWorkspaceTools:true,workspaceTools:true}
   ' >/dev/null; then
     printf '%s\n' 'FAIL: expected checked-in amd-ws toggle values' >&2
     invalid=1
@@ -1968,17 +1968,18 @@ workspace_off() {
 }
 workspace_checked_in() {
   local config
+  # Use the real pi-config source so the Windows tools prerequisite is checked.
   config=$(evaluate "$current_pi" checked-in-workspace config) || fail 'cannot evaluate checked-in Fleet toggles'
   jq -e '.errors == [] and .macErrors == []' <<< "$config" >/dev/null \
     || fail 'checked-in Fleet toggles have failed assertions'
   jq -e '
     .workers | fromjson |
     (map(select(.workerId == "fleet-linux") | .toolProfile) == ["workspace"]) and
-    (map(select(.workerId == "fleet-windows") | .toolProfile) == ["none"]) and
+    (map(select(.workerId == "fleet-windows") | .toolProfile) == ["workspace"]) and
     (map(select(.workerId == "tlamini") | has("toolProfile")) == [false]) and
     all(.[]; .workerId == "fleet-linux" or .workerId == "fleet-windows" or (has("toolProfile") | not))
-  ' <<< "$config" >/dev/null || fail 'checked-in workers JSON must assign workspace to fleet-linux, none to fleet-windows, and no profile to tlamini'
-  pass 'workspace as checked in: no failed assertions; Linux workspace, Windows none, tlamini no tool profile'
+  ' <<< "$config" >/dev/null || fail 'checked-in workers JSON must assign workspace to fleet-linux and fleet-windows, and no profile to tlamini'
+  pass 'workspace as checked in: no failed assertions; Linux and Windows workspace, tlamini no tool profile'
 }
 workspace_on() {
   local toggles

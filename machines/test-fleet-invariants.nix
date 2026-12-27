@@ -963,10 +963,20 @@
         }
       ];
     }).config;
-  enabledWs = evalAmdWs {hostOverrides.windowsWorker = true;};
+  enabledWs = evalAmdWs {
+    hostOverrides = {
+      windowsWorker = true;
+      windowsWorkspaceTools = false;
+    };
+  };
   amdWsWindowsViolations = let
     defaultWs = evalAmdWs {};
-    disabledWs = evalAmdWs {hostOverrides.windowsWorker = false;};
+    disabledWs = evalAmdWs {
+      hostOverrides = {
+        windowsWorker = false;
+        windowsWorkspaceTools = false;
+      };
+    };
     workersById = cfg: id:
       builtins.filter (worker: worker.workerId == id)
       (builtins.fromJSON (builtins.unsafeDiscardStringContext cfg.services.fleetHub.workersJson.text));
@@ -1067,10 +1077,10 @@
     ++ lib.optional ((hub disabledWs).environment ? FLEET_RECYCLER_UNITS) "amd-ws emits FLEET_RECYCLER_UNITS when opted out"
     ++ map (message: "amd-ws opted-out fixture failed an assertion: ${message}") (failedAssertions disabledWs)
     ++ lib.optional (defaultWs.fleet.host.windowsWorker != true) "amd-ws fleet.host.windowsWorker is not on by default"
-    ++ lib.optional ((defaultWs.fleet.host.windowsWorkspaceTools or null) != false)
-    "amd-ws fleet.host.windowsWorkspaceTools is missing or not off by default"
-    ++ lib.optional (map (worker: worker.toolProfile or null) (windowsWorkers defaultWs) != ["none"])
-    "amd-ws must register exactly one fleet-windows worker with toolProfile none by default"
+    ++ lib.optional ((defaultWs.fleet.host.windowsWorkspaceTools or null) != true)
+    "amd-ws fleet.host.windowsWorkspaceTools is missing or not on by default"
+    ++ lib.optional (map (worker: worker.toolProfile or null) (windowsWorkers defaultWs) != ["workspace"])
+    "amd-ws must register exactly one fleet-windows worker with toolProfile workspace by default"
     ++ map (message: "amd-ws Windows workspace tools fixture failed an assertion: ${message}") (failedAssertions enabledWsTools)
     ++ lib.optional (map (worker: worker.toolProfile or null) (windowsWorkers enabledWsTools) != ["workspace"])
     "amd-ws must register exactly one fleet-windows worker with toolProfile workspace when opted in"
@@ -1103,7 +1113,16 @@
       args,
       expected,
     }: let
-      evaluate = on: evalAmdWs (args // {hostOverrides = (args.hostOverrides or {}) // {windowsWorker = on;};});
+      evaluate = on:
+        evalAmdWs (args
+          // {
+            hostOverrides =
+              (args.hostOverrides or {})
+              // {
+                windowsWorker = on;
+                windowsWorkspaceTools = false;
+              };
+          });
       sort = lib.sort builtins.lessThan;
     in
       lib.optional (failedAssertions (evaluate false) != []) "amd-ws runs Windows-only assertions when opted out (${builtins.toJSON expected})"
