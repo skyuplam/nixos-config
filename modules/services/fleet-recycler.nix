@@ -48,8 +48,8 @@
   '';
 
   # The sockets and services of one recycler, and its entry for the hub. Each has
-  # its own user and socket group, private PID and IPC namespaces and no view of
-  # the other's restart socket.
+  # its own user and socket group, invisible foreign /proc entries, a private IPC
+  # namespace and no view of the other's restart socket.
   mkRecyclerInstance = {
     serviceName,
     notifyServiceName,
@@ -173,7 +173,11 @@
             Group = socketGroup;
             # Only to reach the hub's socket.
             SupplementaryGroups = ["fleet-hub"];
-            PrivatePIDs = true;
+            # Distinct users + hidepid isolate recyclers without making Bun PID 1
+            # of a private PID namespace (where Linux drops SIGTERM before Bun
+            # installs its signal handler, causing 90 s stop-sigterm timeouts).
+            ProtectProc = "invisible";
+            ProcSubset = "pid";
             PrivateIPC = true;
             # The bus, the hub and the restart socket are filesystem sockets, so
             # it needs no network.

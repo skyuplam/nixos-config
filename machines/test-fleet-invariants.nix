@@ -704,10 +704,13 @@
         User = name;
         Group = name;
         SupplementaryGroups = ["fleet-hub"];
-        PrivatePIDs = true;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
         PrivateIPC = true;
       }
       serviceConfig
+      ++ lib.optional ((serviceConfig.PrivatePIDs or false) == true)
+      "dual recycler: ${name}.service must not set PrivatePIDs (PID 1 drops early SIGTERM)"
       ++ lib.optional (!(lib.elem "-${otherPath}" (serviceConfig.InaccessiblePaths or [])))
       "dual recycler: ${name}.service does not hide ${otherPath}"
       ++ requireFields "dual recycler ${name}.service environment" {

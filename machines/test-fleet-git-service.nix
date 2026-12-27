@@ -414,10 +414,10 @@ in
           # The hub requires an eligible worker before snapshotting. Use a
           # configured Linux workspace worker with no SSH listener in this VM;
           # the real dispatch should fail only downstream of successful staging.
-          recycler = {
+          recyclers = [{
             workerId = "route-fixture";
             unit = "microvm@route-fixture.service";
-          };
+          }];
           workersJson = lib.mkForce (pkgs.writeText "fleet-git-vm-route-workers.json" (builtins.toJSON [{
             workerId = "route-fixture";
             agentRole = "fixture";
