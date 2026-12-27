@@ -2,9 +2,11 @@
   config,
   inputs,
   lib,
+  pkgs,
   ...
 }: let
   cfg = config.sandboxvm;
+  inherit (import ./ch-common.nix {inherit lib pkgs;}) stateRoot;
 
   # Existing Linux (NixOS) agent VM. Its id stays "pi-agent" so the sops
   # secret, staging unit and guest disk serials keep their current names.
@@ -95,11 +97,15 @@ in {
       };
   };
 
-  systemd.tmpfiles.rules = lib.optionals (cfg.vms != {}) [
-    # Allow Cloud Hypervisor's MADV_HUGEPAGE (thp=on) to back shared=on guest
-    # RAM (required by virtiofs) with 2 MiB transparent huge pages.
-    "w- /sys/kernel/mm/transparent_hugepage/shmem_enabled - - - - advise"
-  ];
+  systemd.tmpfiles.rules =
+    lib.optionals (cfg.vms != {}) [
+      # Allow Cloud Hypervisor's MADV_HUGEPAGE (thp=on) to back shared=on guest
+      # RAM (required by virtiofs) with 2 MiB transparent huge pages.
+      "w- /sys/kernel/mm/transparent_hugepage/shmem_enabled - - - - advise"
+    ]
+    # Shared by both Cloud Hypervisor backends, so declared here, once.
+    ++ lib.optional (lib.any (vm: vm.os == "windows" || vm.os == "fleet-windows") vmList)
+    "d ${stateRoot} 0755 root root -";
 
   assertions =
     [

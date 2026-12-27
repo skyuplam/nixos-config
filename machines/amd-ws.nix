@@ -22,31 +22,35 @@
   # checked in here.
   fleetRepos = inputs.nix-secrets.fleetRepos or {};
 
-  fleetTlaminiHost = inputs.nix-secrets.tlamini.host or "tlamini";
   # The hub's host alias grammar (pi-config fleet/transport-ssh/ssh-argv.ts). A
   # value outside it stops the shared hub at startup.
-  fleetTlaminiHostValid =
-    builtins.isString fleetTlaminiHost
-    && builtins.match "[A-Za-z0-9][A-Za-z0-9._-]{0,127}" fleetTlaminiHost != null;
+  hostAliasRegex = "[A-Za-z0-9][A-Za-z0-9._-]{0,127}";
+  isValidHostAlias = host: builtins.isString host && builtins.match hostAliasRegex host != null;
   # Never interpolate an invalid value: a non-string would abort evaluation
-  # before the assertion below can report it.
-  fleetTlaminiKnownHosts = pkgs.writeText "fleet-tlamini-known-hosts" ''
-    ${lib.optionalString fleetTlaminiHostValid "${fleetTlaminiHost} ${inputs.nix-secrets.tlamini.sshHostPublicKey or ""}"}
-  '';
+  # before the assertions below can report it.
+  mkKnownHosts = name: host: key:
+    pkgs.writeText name ''
+      ${lib.optionalString (isValidHostAlias host && builtins.isString key) "${host} ${key}"}
+    '';
+
+  fleetTlaminiHost = inputs.nix-secrets.tlamini.host or "tlamini";
+  fleetTlaminiHostValid = isValidHostAlias fleetTlaminiHost;
+  fleetTlaminiKnownHosts = mkKnownHosts "fleet-tlamini-known-hosts" fleetTlaminiHost (inputs.nix-secrets.tlamini.sshHostPublicKey or "");
 
   fleetWindows = inputs.nix-secrets.sandboxvmFleetWindows or null;
   fleetWindowsHost =
     if fleetWindows != null
     then fleetWindows.guestAddress or null
     else null;
-  # Same host alias grammar as for tlamini above.
-  fleetWindowsHostValid =
-    builtins.isString fleetWindowsHost
-    && builtins.match "[A-Za-z0-9][A-Za-z0-9._-]{0,127}" fleetWindowsHost != null;
-  # As above: interpolate only when valid, so that the assertions report.
-  fleetWindowsKnownHosts = pkgs.writeText "fleet-windows-known-hosts" ''
-    ${lib.optionalString fleetWindowsHostValid "${fleetWindowsHost} ${fleetWindows.sshHostPublicKey or ""}"}
-  '';
+  fleetWindowsHostValid = isValidHostAlias fleetWindowsHost;
+  fleetWindowsKnownHosts = mkKnownHosts "fleet-windows-known-hosts" fleetWindowsHost (fleetWindows.sshHostPublicKey or "");
+  fleetWindowsUser =
+    if fleetWindows != null && fleetWindows ? sshUser
+    then fleetWindows.sshUser
+    else "pi-agent";
+  fleetWindowsUserValid =
+    builtins.isString fleetWindowsUser
+    && builtins.match "[a-z_][a-z0-9_.-]{0,63}" fleetWindowsUser != null;
 
   # Exact numeric UID of `terrencelam` (check with `id -u terrencelam`), and the
   # Vertex model that routed tasks run on.
@@ -162,9 +166,9 @@
           then fleetWindowsHost
           else "";
         user =
-          if fleetWindows != null && builtins.isString (fleetWindows.sshUser or null)
-          then fleetWindows.sshUser
-          else "pi-agent";
+          if fleetWindowsUserValid
+          then fleetWindowsUser
+          else "";
         knownHostsFile = "${fleetWindowsKnownHosts}";
         identityFile = "/run/credentials/fleet-hub.service/fleet_windows_ssh";
         connectTimeoutSec = 10;
@@ -409,8 +413,8 @@ in {
     ]
     ++ lib.optionals enableFleetWindows [
       {
-        assertion = piCompat.windowsWorker;
-        message = "amd-ws: enableFleetWindows needs a pi-config input with Windows worker support (FLEET_RECYCLER_UNITS, windows-shareless-vm, and lib.mkFleetWindowsRuntime).";
+        assertion = piCompat.windowsWorker && piCompat.perWorkerRecyclerUids;
+        message = "amd-ws: enableFleetWindows needs a pi-config input with Windows worker support (FLEET_RECYCLER_UNITS, FLEET_RECYCLER_UIDS, windows-shareless-vm, and lib.mkFleetWindowsRuntime).";
       }
       {
         # The hub refuses a Windows worker that does not recycle automatically.
@@ -434,6 +438,16 @@ in {
       {
         assertion = fleetWindowsHostValid;
         message = "sandboxvmFleetWindows.guestAddress must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}, the hub's host alias grammar.";
+      }
+      {
+        assertion = fleetWindowsUserValid;
+        message = "sandboxvmFleetWindows.sshUser must match [a-z_][a-z0-9_.-]{0,63}, the hub's SSH user grammar.";
+      }
+      {
+        assertion =
+          !(fleetWindows ? readyTimeoutSec)
+          || (builtins.isInt fleetWindows.readyTimeoutSec && fleetWindows.readyTimeoutSec <= 220);
+        message = "sandboxvmFleetWindows.readyTimeoutSec must be <= 220 so VM teardown and startup fit inside the 320 s recycler helper timeout.";
       }
       {
         # The unit the recycler restarts.

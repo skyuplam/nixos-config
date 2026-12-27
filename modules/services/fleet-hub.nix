@@ -9,7 +9,7 @@
 # The proxy accepts exactly the hub's UID (SO_PEERCRED). On its control socket
 # the hub accepts `allowedClientUids`, with `dedicatedOperatorUser` the
 # `fleet-operator` UID, and with `services.fleetRecycler`
-# (./fleet-recycler.nix) the `fleet-recycler` UID to recycle its workers. All
+# (./fleet-recycler.nix) the recycler users' UIDs to recycle their workers. All
 # daemons are the immutable /nix/store wrappers of pi-config's `fleet-runtime`
 # package.
 #
@@ -37,6 +37,9 @@
   # pi-config assumes `fleet-recycler.service` for a worker it gets no name for,
   # so FLEET_RECYCLER_UNITS is only set when another recycler unit is in use.
   needsExplicitRecyclerUnits = lib.any (r: r.recyclerUnit != "fleet-recycler.service") cfg.recyclers;
+  # Likewise, one FLEET_RECYCLER_UID serves a single `fleet-recycler` worker;
+  # otherwise the hub binds each worker to its own recycler's UID.
+  needsPerWorkerRecyclerUids = lib.length cfg.recyclers > 1 || lib.any (r: r.user != "fleet-recycler") cfg.recyclers;
 
   # Absolute path without `..` segments, whitespace, `:` or `%` (systemd
   # specifiers), so it is safe inside LoadCredential= and Environment=.
@@ -133,12 +136,12 @@
     exec ${cfg.package}/bin/fleet-llm-proxy
   '';
 
-  # As the proxy launcher, for the UIDs only known at start: the recycler the
+  # As the proxy launcher, for the UIDs only known at start: the recyclers the
   # hub accepts recycle requests from, and the dedicated operator, whose repo
   # grants are merged into a private route policy.
   hubLauncher = pkgs.writeShellScript "fleet-hub-launch" ''
     set -eu
-    ${lib.optionalString hasRecyclers ''
+    ${lib.optionalString (hasRecyclers && !needsPerWorkerRecyclerUids) ''
       uid="$(${pkgs.coreutils}/bin/id -u -- fleet-recycler)"
       case "$uid" in
         "" | *[!0-9]*)
@@ -147,6 +150,21 @@
           ;;
       esac
       export FLEET_RECYCLER_UID="$uid"
+    ''}${lib.optionalString needsPerWorkerRecyclerUids ''
+      recycler_uids=""
+      ${lib.concatMapStrings (r: ''
+          uid="$(${pkgs.coreutils}/bin/id -u -- ${lib.escapeShellArg r.user})"
+          case "$uid" in
+            "" | *[!0-9]* | 0*)
+              echo ${lib.escapeShellArg "fleet-hub: cannot resolve a non-root UID for recycler user ${r.user}"} >&2
+              exit 1
+              ;;
+          esac
+          worker=${lib.escapeShellArg r.workerId}
+          recycler_uids="''${recycler_uids:+$recycler_uids,}$worker=$uid"
+        '')
+        cfg.recyclers}
+      export FLEET_RECYCLER_UIDS="$recycler_uids"
     ''}
     ${lib.optionalString cfg.dedicatedOperatorUser ''
       op_uid="$(${pkgs.coreutils}/bin/id -u -- fleet-operator)"
@@ -432,6 +450,11 @@ in {
         options = {
           workerId = mkOption {type = types.str;};
           unit = mkOption {type = types.str;};
+          user = mkOption {
+            type = types.str;
+            default = "fleet-recycler";
+            description = "User the worker's recycler runs as; the hub accepts only its UID for this worker.";
+          };
           recyclerUnit = mkOption {
             type = types.enum ["fleet-recycler.service" "fleet-recycler-windows.service"];
             default = "fleet-recycler.service";
@@ -533,6 +556,10 @@ in {
       {
         assertion = lib.length (lib.unique (map (r: r.recyclerUnit) cfg.recyclers)) == lib.length cfg.recyclers;
         message = "services.fleetHub: recyclers must not repeat a recyclerUnit.";
+      }
+      {
+        assertion = lib.length (lib.unique (map (r: r.user) cfg.recyclers)) == lib.length cfg.recyclers;
+        message = "services.fleetHub: recyclers must not repeat a user.";
       }
     ];
 

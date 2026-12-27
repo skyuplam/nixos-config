@@ -1,10 +1,10 @@
 # Automatic recycling of Fleet worker VMs (pi-config ADR 0009): one Linux
 # microVM, one Windows VM, or both, each with its own recycler service.
 #
-# The recyclers run as `fleet-recycler`. When the hub reports that a task
-# finished, a recycler restarts its worker's VM and confirms the recycle to the
-# hub. It has no SSH keys, model credentials or writable state, and no root of
-# its own. Connecting to its private socket triggers one fixed root command, a
+# The Linux recycler runs as `fleet-recycler`, the Windows one as
+# `fleet-recycler-windows`. When the hub reports that a task finished, a recycler
+# restarts its worker's VM and confirms the recycle to the hub. It has no SSH
+# keys, model credentials or writable state, and no root of its own. Connecting to its private socket triggers one fixed root command, a
 # `systemctl try-restart` of that one unit. `polkit` grants it nothing.
 # With `notifyUser`, that user gets a desktop notification when one gives up.
 #
@@ -47,8 +47,8 @@
     exec ${cfg.package}/bin/fleet-recycler
   '';
 
-  # The sockets and services of one recycler. The recyclers share a user, so
-  # each gets private PID and IPC namespaces, its own socket group and no view of
+  # The sockets and services of one recycler, and its entry for the hub. Each has
+  # its own user and socket group, private PID and IPC namespaces and no view of
   # the other's restart socket.
   mkRecyclerInstance = {
     serviceName,
@@ -56,6 +56,7 @@
     socketName,
     helperName,
     socketPath,
+    userName,
     socketGroup,
     otherSocketPath,
     workerId,
@@ -69,7 +70,7 @@
       uid="$(${pkgs.coreutils}/bin/id -u)"
       case "$uid" in
         "" | *[!0-9]*)
-          echo "fleet-recycler-notify: cannot resolve own UID" >&2
+          echo "${notifyServiceName}: cannot resolve own UID" >&2
           exit 1
           ;;
       esac
@@ -78,6 +79,12 @@
         ${lib.escapeShellArg "Worker ${workerId} is no longer recycled. Run: journalctl -u ${serviceName}"}
     '';
   in {
+    hubEntry = {
+      inherit workerId unit;
+      recyclerUnit = "${serviceName}.service";
+      user = userName;
+    };
+
     # Connecting is the whole request. `SocketGroup` limits who may connect.
     # The recycler needs one connection at a time. A short Backlog drops a flood
     # instead of queueing it: measured on a fast host, 1000 queued connections
@@ -115,7 +122,10 @@
               "${pkgs.coreutils}/bin/echo ok"
             ];
             # Below the client's 330 s. A microVM's stop and start limits are
-            # 150 s each.
+            # 150 s each (300 s). A Windows VM restart is budgeted as 20 s stop,
+            # 10 s key staging, 20 s helpers, 240 s start and 20 s stop after a
+            # failed start (310 s; see readyTimeoutSec in
+            # machines/sandboxvm/options.nix).
             TimeoutStartSec = 320;
             # Still ends before the client's limit if systemctl ignores SIGTERM.
             TimeoutStopSec = 5;
@@ -159,7 +169,7 @@
           hubCfg.hardening
           // {
             ExecStart = recyclerLauncher;
-            User = "fleet-recycler";
+            User = userName;
             Group = socketGroup;
             # Only to reach the hub's socket.
             SupplementaryGroups = ["fleet-hub"];
@@ -235,6 +245,7 @@
       socketName = "fleet-vm-restart";
       helperName = "fleet-vm-restart@";
       socketPath = linuxSocket;
+      userName = "fleet-recycler";
       socketGroup = "fleet-recycler";
       otherSocketPath = windowsSocket;
       workerId = toString cfg.workerId;
@@ -247,6 +258,7 @@
       socketName = "fleet-vm-restart-windows";
       helperName = "fleet-vm-restart-windows@";
       socketPath = windowsSocket;
+      userName = "fleet-recycler-windows";
       socketGroup = "fleet-recycler-windows";
       otherSocketPath = linuxSocket;
       workerId = toString cfg.windows.workerId;
@@ -257,7 +269,7 @@ in {
   imports = [./fleet-hub.nix];
 
   options.services.fleetRecycler = {
-    enable = lib.mkEnableOption "automatic recycling of one Fleet worker VM";
+    enable = lib.mkEnableOption "automatic recycling of the Linux microVM Fleet worker";
 
     package = mkOption {
       type = types.package;
@@ -270,13 +282,13 @@ in {
       type = types.nullOr workerIdType;
       default = null;
       example = "fleet-linux";
-      description = "Hub ID of the one worker to recycle. Required.";
+      description = "Hub ID of the Linux microVM worker to recycle. Required when enable is true.";
     };
 
     vmName = mkOption {
       type = types.nullOr (types.strMatching "[A-Za-z0-9][A-Za-z0-9._-]{0,63}");
       default = null;
-      description = "Name of that worker's microVM. The unit is `microvm@<vmName>.service`. Required.";
+      description = "Name of the Linux worker's microVM. The unit is `microvm@<vmName>.service`. Required when enable is true.";
     };
 
     notifyUser = mkOption {
@@ -298,6 +310,7 @@ in {
       unit = mkOption {
         type = types.enum ["sandboxvm-fleet-windows.service"];
         default = "sandboxvm-fleet-windows.service";
+        readOnly = true;
         description = "Fixed systemd unit of the Windows Fleet worker VM.";
       };
     };
@@ -331,38 +344,34 @@ in {
       }
     ];
 
-    # The hub's side: it accepts the recyclers' UID for these workers only.
-    services.fleetHub.recyclers =
-      lib.optional cfg.enable {
-        workerId = toString cfg.workerId;
-        unit = linuxUnit;
-        recyclerUnit = "fleet-recycler.service";
-      }
-      ++ lib.optional cfg.windows.enable {
-        workerId = toString cfg.windows.workerId;
-        inherit (cfg.windows) unit;
-        recyclerUnit = "fleet-recycler-windows.service";
-      };
+    # The hub's side: it accepts each recycler's UID for its own worker only.
+    services.fleetHub.recyclers = map (i: i.hubEntry) instances;
 
-    users.groups.fleet-recycler = {};
-    # Only the Windows recycler's `Group=` gets this: no user is a member.
+    users.groups.fleet-recycler = lib.mkIf cfg.enable {};
     users.groups.fleet-recycler-windows = lib.mkIf cfg.windows.enable {};
-    users.users.fleet-recycler = {
+    users.users.fleet-recycler = lib.mkIf cfg.enable {
       isSystemUser = true;
       group = "fleet-recycler";
       description = "Fleet worker VM recycler";
       home = "/var/empty";
       shell = "${pkgs.shadow}/bin/nologin";
     };
+    users.users.fleet-recycler-windows = lib.mkIf cfg.windows.enable {
+      isSystemUser = true;
+      group = "fleet-recycler-windows";
+      description = "Windows Fleet worker VM recycler";
+      home = "/var/empty";
+      shell = "${pkgs.shadow}/bin/nologin";
+    };
 
     security.polkit.enable = true;
-    # This user gets nothing from polkit, which cannot see a D-Bus job mode: a
+    # These users get nothing from polkit, which cannot see a D-Bus job mode: a
     # restart grant would also let it flush unrelated queued jobs. The first
     # rule that answers wins, and `mkBefore` puts this one ahead of the other
-    # `extraConfig` rules, so none of them can grant it anything.
+    # `extraConfig` rules, so none of them can grant them anything.
     security.polkit.extraConfig = lib.mkBefore ''
       polkit.addRule(function(action, subject) {
-        if (subject.user === "fleet-recycler") {
+        if (subject.user === "fleet-recycler" || subject.user === "fleet-recycler-windows") {
           return polkit.Result.NO;
         }
         return undefined;

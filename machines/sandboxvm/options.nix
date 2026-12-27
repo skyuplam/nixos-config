@@ -264,7 +264,7 @@
         };
 
         runtimeDisk = mkOption {
-          type = types.nullOr (types.either types.package absPathType);
+          type = types.nullOr (types.either (types.addCheck types.package lib.isDerivation) absPathType);
           default = null;
           description = ''
             Read-only Fleet runtime disk: a derivation containing
@@ -276,14 +276,16 @@
 
         readyTimeoutSec = mkOption {
           type = types.ints.between 15 600;
-          default = 240;
+          default = 210;
           description = ''
             Seconds the unit start waits for the guest's SSH server to present
-            the pinned host key. The unit's `TimeoutStartSec` is this plus 40,
-            and its `TimeoutStopSec` is 20. With the default, a restart is
-            bounded by 300 s, inside the recycler's 320 s restart helper
-            timeout and pi-config's 330 s client limit; a larger value can
-            exceed them. A measured boot takes about 20 s.
+            the pinned host key. The unit's `TimeoutStartSec` is this plus 30
+            (240 s by default). A restart is budgeted as 20 s stop, 10 s key
+            staging, 20 s helpers, 240 s start and 20 s stop after a failed
+            start: 310 s, inside the recycler's 320 s restart helper timeout and
+            pi-config's 330 s client limit. This leaves out the helpers' stop
+            commands, which normally return at once. Values above 220 can exceed
+            the limits.
           '';
         };
       };

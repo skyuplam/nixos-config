@@ -21,7 +21,8 @@
   cfg = config.sandboxvm;
   windowsVms = lib.filterAttrs (_: vm: vm.os == "windows") cfg.vms;
 
-  stateRoot = "/var/lib/sandboxvm";
+  common = import ./ch-common.nix {inherit lib pkgs;};
+  inherit (common) stateRoot commonHardening;
 
   # Guest-visible virtiofs tags; ./windows/provision.ps1 mounts these.
   sharesFor = vm: [
@@ -58,22 +59,6 @@
     }
   ];
 
-  # Systemd hardening shared by the per-VM helper units.
-  commonHardening = {
-    NoNewPrivileges = true;
-    PrivateTmp = true;
-    ProtectKernelTunables = true;
-    ProtectKernelModules = true;
-    ProtectKernelLogs = true;
-    ProtectControlGroups = true;
-    ProtectClock = true;
-    ProtectHostname = true;
-    RestrictRealtime = true;
-    RestrictSUIDSGID = true;
-    LockPersonality = true;
-    SystemCallArchitectures = "native";
-  };
-
   mkUnits = name: vm: let
     user = "sandboxvm-${vm.id}";
     stateDir = "${stateRoot}/${vm.id}";
@@ -103,7 +88,6 @@
     tapMultiQueue = vm.vcpu > 1;
 
     ch = pkgs.cloud-hypervisor;
-    ip = lib.getExe' pkgs.iproute2 "ip";
 
     chArgs =
       [
@@ -137,90 +121,42 @@
       ++ map (share: "tag=${share.tag},socket=${shareSocket share}") shares;
   in
     {
-      "${unit "-tap"}" = {
-        description = "Tap interface for sandbox VM ${name}";
-        partOf = ["${unit ""}.service"];
-        restartIfChanged = false;
-        serviceConfig =
-          commonHardening
-          // {
-            Type = "oneshot";
-            RemainAfterExit = true;
-            CapabilityBoundingSet = "CAP_NET_ADMIN";
-            # `ip tuntap` uses /dev/net/tun ioctls; `ip link` uses netlink.
-            DeviceAllow = ["/dev/net/tun rw"];
-            RestrictAddressFamilies = "AF_NETLINK AF_UNIX AF_INET";
-            ProtectSystem = "strict";
-            ProtectHome = true;
-            ExecStop = "${ip} link delete ${vm.tap}";
-          };
-        # Multi-queue tap (multi_queue flag) when vcpu > 1, matching the
-        # num_queues=2*vcpu of the --net argument; single-queue otherwise.
-        # networkd enslaves it to the bridge as an isolated port (network.nix).
-        script = ''
-          set -euo pipefail
-          if [ -e /sys/class/net/${vm.tap} ]; then
-            ${ip} link delete ${vm.tap}
-          fi
-          ${ip} tuntap add name ${vm.tap} mode tap user ${user} vnet_hdr${lib.optionalString tapMultiQueue " multi_queue"}
-          ${ip} link set ${vm.tap} up
-        '';
-      };
+      "${unit "-tap"}" = common.mkTapUnit {inherit name vm;};
 
       # Every boot starts from the pristine golden image. A guest-initiated
       # reboot is handled inside Cloud Hypervisor and does NOT reset the disk;
       # only restarting this unit does.
-      "${unit "-disk"}" = {
-        description = "Disposable disk for sandbox VM ${name}";
-        partOf = ["${unit ""}.service"];
-        restartIfChanged = false;
-        path = [
-          pkgs.coreutils
-          pkgs.findutils
-        ];
-        serviceConfig =
-          commonHardening
-          // {
-            Type = "oneshot";
-            RemainAfterExit = true;
-            UMask = "0077";
-            # Root owns the state dir and the golden image; it only needs to
-            # hand the copy to the VM user.
-            CapabilityBoundingSet = "CAP_CHOWN";
-            PrivateNetwork = true;
-            RestrictAddressFamilies = "AF_UNIX";
-            ProtectSystem = "strict";
-            ProtectHome = true;
-            ReadWritePaths = [stateDir];
-            # Discard the session's disk on stop so nothing it wrote lingers.
-            ExecStop = "${pkgs.coreutils}/bin/rm -f ${disk}";
-          };
-        script = ''
-          set -euo pipefail
-          golden=${lib.escapeShellArg vm.windows.goldenImage}
-          tmp=${disk}.tmp
-          trap 'rm -f "$tmp"' EXIT
+      "${unit "-disk"}" =
+        common.mkDisposableDiskUnit {
+          inherit name vm disk;
+          script = ''
+            set -euo pipefail
+            golden=${lib.escapeShellArg vm.windows.goldenImage}
+            tmp=${disk}.tmp
+            trap 'rm -f "$tmp"' EXIT
 
-          # Fail closed unless the golden image is a regular, root-owned file
-          # that nobody else can modify.
-          if [ ! -f "$golden" ] || [ -L "$golden" ]; then
-            echo "golden image $golden missing or not a regular file" >&2
-            exit 1
-          fi
-          if [ "$(stat -c %u "$golden")" != 0 ] || [ -n "$(find "$golden" -perm /022)" ]; then
-            echo "golden image $golden must be root-owned and not group/world-writable" >&2
-            exit 1
-          fi
+            # Fail closed unless the golden image is a regular, root-owned file
+            # that nobody else can modify.
+            if [ ! -f "$golden" ] || [ -L "$golden" ]; then
+              echo "golden image $golden missing or not a regular file" >&2
+              exit 1
+            fi
+            if [ "$(stat -c %u "$golden")" != 0 ] || [ -n "$(find "$golden" -perm /022)" ]; then
+              echo "golden image $golden must be root-owned and not group/world-writable" >&2
+              exit 1
+            fi
 
-          rm -f ${disk} "$tmp"
-          # reflink=always: refuse a full copy of a multi-GB image if the
-          # filesystem cannot share extents.
-          cp --reflink=always "$golden" "$tmp"
-          chmod 0600 "$tmp"
-          chown ${user}:${user} "$tmp"
-          mv -f "$tmp" ${disk}
-        '';
-      };
+            ${common.publishDisk {
+              inherit disk vm;
+              source = ''"$golden"'';
+            }}'';
+        }
+        // {
+          path = [
+            pkgs.coreutils
+            pkgs.findutils
+          ];
+        };
     }
     // lib.optionalAttrs hasWorkDisk {
       # Persistent NTFS workspace disk (W: in the guest). Created sparsely once
@@ -284,84 +220,86 @@
       };
     }
     // lib.listToAttrs (map (share:
-      lib.nameValuePair (shareUnit share) {
-        description = "virtiofsd (${share.name}) for sandbox VM ${name}";
-        partOf = ["${unit ""}.service"];
-        restartIfChanged = false;
-        serviceConfig =
-          commonHardening
-          // {
-            Type = "simple";
-            # virtiofsd sets per-request fsuid/fsgid, so it runs as root;
-            # it confines itself further with its own namespace sandbox.
-            # The share isolation guard validates the export (every read-only
-            # export against all guest-writable directories, the writable one
-            # against all read-only exports) and pins it: inside this unit's
-            # private mount namespace it bind-mounts share.source onto
-            # the pinned share directory and execs virtiofsd on that exact
-            # directory, so there is no gap between validation and the daemon
-            # opening its root; see ./share-isolation.nix and
-            # ./check-share-isolation.sh.
-            ExecStartPre = "${pkgs.coreutils}/bin/rm -f ${shareSocket share}";
-            ExecStart = cfg.mkPinnedVirtiofsdExec (
-              if share.name == "pi"
-              then "trusted"
-              else if share.readOnly
-              then "readonly"
-              else "writable"
-            ) share.source (
-              # The trusted Pi repository must be owned exclusively by the
-              # configured operator at every start, not only when the operator
-              # runs sandboxvm-win-check-pi.
-              lib.optionals (share.name == "pi") ["--require-exclusive-owner" (toString vm.windows.piOwnerUid)]
-            ) ([
-                (lib.getExe pkgs.virtiofsd)
-                "--socket-path=${shareSocket share}"
-                "--socket-group=${user}"
-                "--shared-dir=${cfg.pinnedShareDir}"
-                "--cache=${share.cache}"
-                "--sandbox=namespace"
-                "--rlimit-nofile=1048576"
-              ]
-              ++ lib.optional share.readOnly "--readonly");
-            # Cloud Hypervisor fails if a vhost-user socket is missing, so
-            # only report ready once it exists, and make it connectable by
-            # the VM user's group only.
-            ExecStartPost = pkgs.writeShellScript "wait-${shareUnit share}" ''
-              set -eu
-              for _ in $(seq 300); do
-                if [ -S ${shareSocket share} ]; then
-                  chgrp ${user} ${shareSocket share}
-                  chmod 0660 ${shareSocket share}
-                  exit 0
-                fi
-                # The guard or virtiofsd already exited: fail now instead of
-                # waiting out the loop (which would stall restart rate limits).
-                if [ -z "''${MAINPID:-}" ] || ! kill -0 "$MAINPID" 2>/dev/null; then
-                  echo "virtiofsd for ${shareSocket share} is not running" >&2
-                  exit 1
-                fi
-                sleep 0.1
-              done
-              echo "virtiofsd socket ${shareSocket share} did not appear" >&2
-              exit 1
-            '';
-            Restart = "on-failure";
-            LimitNOFILE = 1048576;
-            PrivateNetwork = true;
-            RestrictAddressFamilies = "AF_UNIX";
-            ProtectSystem = "strict";
-            ProtectHome = "read-only";
-            ReadWritePaths =
-              [runDir]
-              ++ lib.optional (!share.readOnly) share.source
-              # flock for the isolation check's lock file (every share unit
-              # runs the check).
-              ++ [cfg.shareIsolationLockDir];
-          };
-        path = [pkgs.coreutils];
-      })
-    shares)
+        lib.nameValuePair (shareUnit share) {
+          description = "virtiofsd (${share.name}) for sandbox VM ${name}";
+          partOf = ["${unit ""}.service"];
+          restartIfChanged = false;
+          serviceConfig =
+            commonHardening
+            // {
+              Type = "simple";
+              # virtiofsd sets per-request fsuid/fsgid, so it runs as root;
+              # it confines itself further with its own namespace sandbox.
+              # The share isolation guard validates the export (every read-only
+              # export against all guest-writable directories, the writable one
+              # against all read-only exports) and pins it: inside this unit's
+              # private mount namespace it bind-mounts share.source onto
+              # the pinned share directory and execs virtiofsd on that exact
+              # directory, so there is no gap between validation and the daemon
+              # opening its root; see ./share-isolation.nix and
+              # ./check-share-isolation.sh.
+              ExecStartPre = "${pkgs.coreutils}/bin/rm -f ${shareSocket share}";
+              ExecStart =
+                cfg.mkPinnedVirtiofsdExec (
+                  if share.name == "pi"
+                  then "trusted"
+                  else if share.readOnly
+                  then "readonly"
+                  else "writable"
+                )
+                share.source (
+                  # The trusted Pi repository must be owned exclusively by the
+                  # configured operator at every start, not only when the operator
+                  # runs sandboxvm-win-check-pi.
+                  lib.optionals (share.name == "pi") ["--require-exclusive-owner" (toString vm.windows.piOwnerUid)]
+                ) ([
+                    (lib.getExe pkgs.virtiofsd)
+                    "--socket-path=${shareSocket share}"
+                    "--socket-group=${user}"
+                    "--shared-dir=${cfg.pinnedShareDir}"
+                    "--cache=${share.cache}"
+                    "--sandbox=namespace"
+                    "--rlimit-nofile=1048576"
+                  ]
+                  ++ lib.optional share.readOnly "--readonly");
+              # Cloud Hypervisor fails if a vhost-user socket is missing, so
+              # only report ready once it exists, and make it connectable by
+              # the VM user's group only.
+              ExecStartPost = pkgs.writeShellScript "wait-${shareUnit share}" ''
+                set -eu
+                for _ in $(seq 300); do
+                  if [ -S ${shareSocket share} ]; then
+                    chgrp ${user} ${shareSocket share}
+                    chmod 0660 ${shareSocket share}
+                    exit 0
+                  fi
+                  # The guard or virtiofsd already exited: fail now instead of
+                  # waiting out the loop (which would stall restart rate limits).
+                  if [ -z "''${MAINPID:-}" ] || ! kill -0 "$MAINPID" 2>/dev/null; then
+                    echo "virtiofsd for ${shareSocket share} is not running" >&2
+                    exit 1
+                  fi
+                  sleep 0.1
+                done
+                echo "virtiofsd socket ${shareSocket share} did not appear" >&2
+                exit 1
+              '';
+              Restart = "on-failure";
+              LimitNOFILE = 1048576;
+              PrivateNetwork = true;
+              RestrictAddressFamilies = "AF_UNIX";
+              ProtectSystem = "strict";
+              ProtectHome = "read-only";
+              ReadWritePaths =
+                [runDir]
+                ++ lib.optional (!share.readOnly) share.source
+                # flock for the isolation check's lock file (every share unit
+                # runs the check).
+                ++ [cfg.shareIsolationLockDir];
+            };
+          path = [pkgs.coreutils];
+        })
+      shares)
     // {
       "${unit ""}" = {
         description = "Sandbox VM ${name} (Windows, Cloud Hypervisor)";
@@ -526,27 +464,9 @@ in {
     resetWorkScript
   ];
 
-  users = lib.mkMerge (lib.mapAttrsToList (_: vm: {
-      users."sandboxvm-${vm.id}" = {
-        isSystemUser = true;
-        group = "sandboxvm-${vm.id}";
-        description = "Cloud Hypervisor for sandbox VM ${vm.id}";
-      };
-      groups."sandboxvm-${vm.id}" = {};
-    })
-    windowsVms);
+  users = lib.mkMerge (lib.mapAttrsToList (_: common.mkVmUser) windowsVms);
 
-  systemd.tmpfiles.rules = lib.optionals (windowsVms != {}) (
-    ["d ${stateRoot} 0755 root root -"]
-    ++ lib.concatLists (lib.mapAttrsToList (_: vm: [
-        # Root-owned: only the disk unit writes here. The VM user may only
-        # traverse it to open its own disk.raw.
-        "d ${stateRoot}/${vm.id} 0710 root sandboxvm-${vm.id} -"
-        # API, serial and vhost-user sockets.
-        "d /run/sandboxvm-${vm.id} 0750 sandboxvm-${vm.id} sandboxvm-${vm.id} -"
-      ])
-      windowsVms)
-  );
+  systemd.tmpfiles.rules = lib.concatMap common.mkBaseTmpfiles (lib.attrValues windowsVms);
 
   systemd.services = lib.mkMerge (lib.mapAttrsToList mkUnits windowsVms);
 }

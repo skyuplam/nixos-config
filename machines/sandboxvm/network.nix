@@ -29,7 +29,7 @@
   fleetVms = lib.filter (vm: vm.os == "fleet-nixos" || vm.os == "fleet-windows") vms;
   # Each rule is preceded by a blank line and indented to match the (already
   # dedented) chain body it is interpolated into.
-  fleetEgressDropRules =
+  fleetForwardDropRules =
     lib.concatMapStrings (vm:
       "\n\n  iifname \"${settings.bridge}\" ip saddr ${vm.guestAddress} counter drop comment \"Block all forwarded egress from fleet guest ${vm.id}\""
       + "\n\n  oifname \"${settings.bridge}\" ip daddr ${vm.guestAddress} counter drop comment \"Block all forwarded ingress to fleet guest ${vm.id}\"")
@@ -183,7 +183,7 @@ in {
             iifname "${settings.bridge}" \
               meta nfproto ipv6 \
               counter drop \
-              comment "Block IPv6 from Pi bridge"${fleetEgressDropRules}
+              comment "Block IPv6 from Pi bridge"${fleetForwardDropRules}
 
             iifname "${settings.bridge}" \
               ip saddr != ${settings.subnet} \

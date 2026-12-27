@@ -1,5 +1,5 @@
 # From the repository root (KVM):
-#   FLEET_PI_CONFIG=/path/to/pi-config nix build --impure -f machines/test-fleet-recycler.nix recycler wipe limits
+#   FLEET_PI_CONFIG=/path/to/pi-config nix build --impure -f machines/test-fleet-recycler.nix recycler wipe limits dual
 # Without KVM, build the driver and run it outside the sandbox (repeat with wipe.driver and limits.driver):
 #   FLEET_PI_CONFIG=/path/to/pi-config nix build --impure -f machines/test-fleet-recycler.nix recycler.driver -o /tmp/fleet-recycler-driver
 #   (cd "$(mktemp -d)" && XDG_RUNTIME_DIR="$PWD" /tmp/fleet-recycler-driver/bin/nixos-test-driver)
@@ -44,9 +44,8 @@
       '${runtime}/share/pi-config/agent/extensions/fleet-client/client.ts';
     import { FleetProtocolError } from
       '${runtime}/share/pi-config/agent/lib/fleet-protocol/index.ts';
-    const [op, arg, scope, taskId] = process.argv.slice(2);
+    const [op, arg, scope, taskId, workerId = 'fleet-linux'] = process.argv.slice(2);
     const socket = '/run/fleet-hub/control.sock';
-    const workerId = 'fleet-linux';
     const launchModel = 'anthropic-vertex/claude-sonnet-5-5';
     try {
       let reply;
@@ -79,8 +78,8 @@
     import sys
     import tempfile
 
-    path = "/run/fleet-vm-restart.sock"
     mode = sys.argv[1]
+    path = sys.argv[2] if len(sys.argv) == 3 else "/run/fleet-vm-restart.sock"
     if mode == "tamper":
         def denied(operation, *args):
             try:
@@ -1263,6 +1262,192 @@ in {
           assert 'Switching root' not in console
           assert 'Reached target Multi-User System' not in console
           assert 'Started SSH Daemon' not in console
+    '';
+  };
+  dual = pkgs.testers.runNixOSTest {
+    name = "fleet-dual-recycler";
+    globalTimeout = 420;
+    node.specialArgs.inputs.pi-config = pi;
+    nodes.host = {
+      imports = [../modules/services/fleet-recycler.nix];
+      system.stateVersion = "26.05";
+      virtualisation = {
+        memorySize = 1536;
+        qemu.forceAccel = false;
+        restrictNetwork = true;
+        vlans = [];
+      };
+      users.users.operator = {
+        isNormalUser = true;
+        uid = 1000;
+        extraGroups = ["fleet-hub"];
+      };
+      environment.systemPackages = [pkgs.util-linux];
+      services.fleetHub = {
+        enable = true;
+        dedicatedOperatorUser = true;
+        allowedClientUids = [1000];
+        vertexCredentialsFile = "/run/fleet-fixture/vertex.json";
+        vertexProject = "fixture-project";
+        allowedModelsJson = pkgs.writeText "dual-recycler-policy.json" (builtins.toJSON {
+          allowedModels = [
+            {
+              provider = "anthropic-vertex";
+              modelId = "claude-sonnet-5-5";
+              vertexModelId = "claude-sonnet-5-5";
+              maxTokens = 512;
+            }
+          ];
+          maxConcurrentStreams = 1;
+          maxRequestsPerTask = 1;
+          maxInputTokensPerTask = 4096;
+          maxOutputTokensPerTask = 512;
+        });
+        sshKeyFiles.worker = "/run/fleet-fixture/worker";
+        workersJson = pkgs.writeText "dual-recycler-workers.json" (builtins.toJSON (map (worker:
+          {
+            agentRole = "worker";
+            toolProfile = "none";
+            ssh = {
+              # With no SSH listener, a failed dispatch leaves a live recycle claim.
+              hostAlias = "127.0.0.1";
+              user = "agent";
+              identityFile = "/run/credentials/fleet-hub.service/worker";
+              knownHostsFile = "/run/fleet-fixture/known_hosts";
+              connectTimeoutSec = 2;
+              remoteCommand = ["pi-worker-shim" "--stdio"];
+            };
+          }
+          // worker) [
+          {
+            workerId = "fleet-linux";
+            platform = "linux";
+            isolationProfile = "shareless-vm";
+          }
+          {
+            workerId = "fleet-windows";
+            platform = "win32";
+            isolationProfile = "windows-shareless-vm";
+          }
+        ]));
+      };
+      services.fleetRecycler = {
+        enable = true;
+        workerId = "fleet-linux";
+        vmName = "fleet-test";
+        windows = {
+          enable = true;
+          workerId = "fleet-windows";
+        };
+      };
+      systemd.services =
+        lib.genAttrs ["microvm@fleet-test" "sandboxvm-fleet-windows"] (name: {
+          wantedBy = ["multi-user.target"];
+          serviceConfig = {
+            Type = "exec";
+            ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+          };
+          preStart = "echo started >> /run/${name}.starts";
+        })
+        // {
+          fleet-dual-credentials = {
+            requiredBy = ["fleet-hub.service" "fleet-llm-proxy.service"];
+            before = ["fleet-hub.service" "fleet-llm-proxy.service"];
+            serviceConfig = {
+              Type = "oneshot";
+              RemainAfterExit = true;
+            };
+            path = [pkgs.openssh pkgs.jq pkgs.openssl];
+            script = ''
+              install -d -m 0755 /run/fleet-fixture
+              umask 077
+              openssl genpkey -quiet -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out /run/fleet-fixture/vertex.pem
+              jq -n --rawfile pem /run/fleet-fixture/vertex.pem \
+                '{type:"service_account",project_id:"fixture-project",client_email:"not-real@example.invalid",private_key:$pem}' \
+                > /run/fleet-fixture/vertex.json
+              rm /run/fleet-fixture/vertex.pem
+              ssh-keygen -q -t ed25519 -N "" -f /run/fleet-fixture/worker
+              { printf '127.0.0.1 '; cat /run/fleet-fixture/worker.pub; } > /run/fleet-fixture/known_hosts
+              chmod 0644 /run/fleet-fixture/known_hosts
+            '';
+          };
+        };
+    };
+    testScript = ''
+      import json
+      import shlex
+
+      hub = 'fleet-hub.service'
+      client = '${pi.packages.${system}.bun}/bin/bun ${client}'
+      socket_client = '${pkgs.python3}/bin/python3 ${socketClient}'
+      workers = {
+          'fleet-linux': ('microvm@fleet-test', 'fleet-recycler', '/run/fleet-vm-restart.sock'),
+          'fleet-windows': ('sandboxvm-fleet-windows', 'fleet-recycler-windows', '/run/fleet-vm-restart-windows.sock'),
+      }
+
+      def prop(unit, name):
+          return host.succeed(f'systemctl show -p {name} --value {unit}').strip()
+
+      def client_command(worker, op, arg="", *, peer='runuser -u operator --'):
+          return f'{peer} {client} ' + shlex.join([op, arg, "", "", worker])
+
+      def query(worker, op, arg="", *, peer='runuser -u operator --'):
+          return json.loads(host.succeed(client_command(worker, op, arg, peer=peer)))
+
+      def restart_state(unit):
+          invocation = prop(unit + '.service', 'InvocationID')
+          assert len(invocation) == 32 and invocation != '0' * 32, invocation
+          return invocation, int(host.succeed(f'wc -l < /run/{unit}.starts'))
+
+      host.start()
+      host.wait_for_unit(hub)
+      host.wait_until_succeeds('test -S /run/fleet-hub/control.sock', timeout=30)
+      for unit, account, socket in workers.values():
+          host.wait_for_unit(unit + '.service')
+          host.wait_for_unit(account + '.service')
+          host.wait_until_succeeds(f'test -S {socket}', timeout=30)
+
+      with subtest('hub uses distinct UID and unit maps'):
+          pid = prop(hub, 'MainPID')
+          assert int(pid) > 1, pid
+          environ = dict(line.split('=', 1) for line in host.succeed(
+              f"tr '\\000' '\\n' </proc/{pid}/environ | grep '^FLEET_RECYCLER_'"
+          ).splitlines())
+          uids = {worker: int(host.succeed(f'id -u {account}')) for worker, (_, account, _) in workers.items()}
+          assert len(set(uids.values())) == 2 and min(uids.values()) > 0, uids
+          assert environ['FLEET_RECYCLER_UIDS'] == ','.join(f'{worker}={uid}' for worker, uid in uids.items())
+          assert environ['FLEET_RECYCLER_UNITS'] == 'fleet-linux=fleet-recycler.service,fleet-windows=fleet-recycler-windows.service'
+          assert 'FLEET_RECYCLER_UID' not in environ
+
+      for worker, (unit, account, _) in workers.items():
+          other_worker = next(name for name in workers if name != worker)
+          other_unit, other_account, other_socket = workers[other_worker]
+          with subtest(f'{account} cannot act for {other_worker}'):
+              host.succeed(f'runuser -u {account} -- {socket_client} denied {other_socket}')
+              # Give the socket peer only the same supplementary group the unit gets.
+              peer = (f'setpriv --reuid={account} --regid={account} '
+                      '--groups="$(getent group fleet-hub | cut -d: -f3)" --')
+              assert query(worker, 'pending', peer=peer) == {'reply': None}
+              for op, arg in [('pending', ""), ('confirm', "1")]:
+                  assert query(other_worker, op, arg, peer=peer) == {'error': 'UNAUTHORIZED', 'retryable': False}
+              # A mistaken group or shared UID must not let the peer restart the other VM.
+              assert prop(other_account + '.service', 'User') != account
+
+          with subtest(f'automatic recycle restarts only {worker}'):
+              before_id, before_count = restart_state(unit)
+              other_before = restart_state(other_unit)
+              task = f'recycle-{worker}'
+              result = query(worker, 'dispatch', task)['reply']
+              assert (result['taskId'], result['state'], result['error']['code']) == (task, 'failed', 'WORKER_UNREACHABLE'), result
+              claim = client_command(worker, 'claim', peer='runuser -u fleet-operator --')
+              host.wait_until_succeeds(f"{claim} | grep -Fx " + shlex.quote('{"reply":null}'), timeout=150)
+              host.wait_until_succeeds(
+                  f"journalctl --no-pager -o cat -u {account}.service | grep -E 'generation=1 .*result=recycled$'", timeout=30
+              )
+              host.wait_for_unit(unit + '.service')
+              after_id, after_count = restart_state(unit)
+              assert after_id != before_id and after_count == before_count + 1, (before_id, before_count, after_id, after_count)
+              assert restart_state(other_unit) == other_before
     '';
   };
   limits = pkgs.testers.runNixOSTest {

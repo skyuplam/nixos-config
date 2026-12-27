@@ -4,7 +4,8 @@
 # Unlike ./windows-guest.nix (interactive agent VM) this guest is SHARELESS:
 # there is no virtiofsd and no shared memory. It gets three block devices only:
 # a disposable copy of the sealed base image, the read-only Fleet runtime disk
-# and a read-only disk holding nothing but its SSH host key.
+# and a read-only disk holding nothing but its SSH host key, built on /run so
+# that the key never reaches persistent storage.
 #
 # Per VM <id>, `systemctl start sandboxvm-<id>` pulls in:
 #   <id>-ssh-host-key            stage and verify the pinned key (host-keys.nix)
@@ -23,7 +24,18 @@
   cfg = config.sandboxvm;
   fleetWindowsVms = lib.filterAttrs (_: vm: vm.os == "fleet-windows") cfg.vms;
 
-  stateRoot = "/var/lib/sandboxvm";
+  common = import ./ch-common.nix {inherit lib pkgs;};
+  inherit (common) stateRoot commonHardening;
+
+  # A runtime disk given as a string is an image outside the Nix store.
+  isExternalRuntimeDisk = vm: vm.fleetWindows.runtimeDisk != null && !(lib.isDerivation vm.fleetWindows.runtimeDisk);
+
+  # A oneshot has no start timeout by default; all of them are in the restart
+  # path of the recycler.
+  helperTimeouts = {
+    TimeoutStartSec = "20s";
+    TimeoutStopSec = "10s";
+  };
 
   # null when neither the option nor the flake input provides a runtime disk;
   # the assertions below reject that.
@@ -42,28 +54,15 @@
     }).disk}/fleet-windows-runtime.raw"
     else null;
 
-  # Systemd hardening shared by the per-VM units.
-  commonHardening = {
-    NoNewPrivileges = true;
-    PrivateTmp = true;
-    ProtectKernelTunables = true;
-    ProtectKernelModules = true;
-    ProtectKernelLogs = true;
-    ProtectControlGroups = true;
-    ProtectClock = true;
-    ProtectHostname = true;
-    RestrictRealtime = true;
-    RestrictSUIDSGID = true;
-    LockPersonality = true;
-    SystemCallArchitectures = "native";
-  };
+  runtimeDisks = lib.mapAttrs (_: runtimeDiskFor) fleetWindowsVms;
 
   mkUnits = name: vm: let
     user = "sandboxvm-${vm.id}";
     stateDir = "${stateRoot}/${vm.id}";
     runDir = "/run/sandboxvm-${vm.id}";
     disk = "${stateDir}/disk.raw";
-    hostKeyDisk = "${stateDir}/hostkey.raw";
+    hostKeyRunDir = "/run/sandboxvm-${vm.id}-hostkey";
+    hostKeyDisk = "${hostKeyRunDir}/hostkey.raw";
     apiSocket = "${runDir}/api.sock";
     serialSocket = "${runDir}/serial.sock";
     unit = suffix: "sandboxvm-${vm.id}${suffix}";
@@ -80,7 +79,6 @@
     tapMultiQueue = vm.vcpu > 1;
 
     ch = pkgs.cloud-hypervisor;
-    ip = lib.getExe' pkgs.iproute2 "ip";
 
     chArgs = [
       "--api-socket"
@@ -95,7 +93,7 @@
       "--disk"
       "path=${disk},image_type=raw${diskMq}"
       # toString: a missing disk must reach the assertion, not fail to coerce.
-      "path=${toString (runtimeDiskFor vm)},image_type=raw,readonly=on"
+      "path=${toString runtimeDisks.${name}},image_type=raw,readonly=on"
       "path=${hostKeyDisk},image_type=raw,readonly=on"
       "--net"
       ("tap=${vm.tap},mac=${lib.toLower vm.mac}"
@@ -124,9 +122,15 @@
             echo "cloud-hypervisor exited before the guest was ready" >&2
             exit 1
           fi
+          remaining=$((deadline - SECONDS))
+          if [ "$remaining" -le 0 ]; then
+            break
+          fi
+          probe_timeout=$((remaining < 10 ? remaining : 10))
+          # No configuration file, agent or forwarding, and bounded output.
           # DEBUG1: the "known and matches" line is not logged below that level.
           # ssh ends its log lines with CRLF.
-          output=$(timeout 15 ssh -n -T \
+          output=$(timeout "$probe_timeout" ssh -F /dev/null -n -T \
             -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile=${pinnedKnownHosts} \
@@ -134,10 +138,12 @@
             -o IdentitiesOnly=yes \
             -o IdentityFile=/dev/null \
             -o PreferredAuthentications=none \
+            -o ForwardAgent=no \
+            -o ClearAllForwardings=yes \
             -o LogLevel=DEBUG1 \
-            -o ConnectTimeout=5 \
+            -o ConnectTimeout=2 \
             -o ConnectionAttempts=1 \
-            -l probe ${vm.guestAddress} 2>&1 | tr -d '\r') || true
+            -l probe ${vm.guestAddress} 2>&1 | head -c 65536 | tr -d '\r' || true)
 
           if grep -Fq -e "Host key verification failed" -e "REMOTE HOST IDENTIFICATION HAS CHANGED" <<<"$output"; then
             echo "guest ${vm.guestAddress} did not present the pinned SSH host key" >&2
@@ -150,96 +156,99 @@
           fi
 
           last=$(tail -n 1 <<<"$output" | LC_ALL=C tr -cd '[:print:]' | cut -c1-200)
-          sleep 1
+          if [ "$SECONDS" -lt "$deadline" ]; then
+            sleep 1
+          fi
         done
         echo "guest SSH not ready within ${toString vm.fleetWindows.readyTimeoutSec} s; last ssh output: $last" >&2
         exit 1
       '';
     };
   in {
-    "${unit "-tap"}" = {
-      description = "Tap interface for sandbox VM ${name}";
-      partOf = ["${unit ""}.service"];
-      restartIfChanged = false;
-      serviceConfig =
-        commonHardening
-        // {
-          Type = "oneshot";
-          RemainAfterExit = true;
-          CapabilityBoundingSet = "CAP_NET_ADMIN";
-          # `ip tuntap` uses /dev/net/tun ioctls; `ip link` uses netlink.
-          DeviceAllow = ["/dev/net/tun rw"];
-          RestrictAddressFamilies = "AF_NETLINK AF_UNIX AF_INET";
-          ProtectSystem = "strict";
-          ProtectHome = true;
-          ExecStop = "${ip} link delete ${vm.tap}";
-        };
-      # networkd enslaves it to the bridge as an isolated port (network.nix).
-      script = ''
-        set -euo pipefail
-        if [ -e /sys/class/net/${vm.tap} ]; then
-          ${ip} link delete ${vm.tap}
-        fi
-        ${ip} tuntap add name ${vm.tap} mode tap user ${user} vnet_hdr${lib.optionalString tapMultiQueue " multi_queue"}
-        ${ip} link set ${vm.tap} up
-      '';
+    "${unit "-tap"}" = common.mkTapUnit {
+      inherit name vm;
+      extraServiceConfig = helperTimeouts;
     };
 
     # Every start begins from the sealed base image. A guest-initiated reboot is
     # handled inside Cloud Hypervisor and does NOT reset the disk.
-    "${unit "-disk"}" = {
-      description = "Disposable disk for sandbox VM ${name}";
-      partOf = ["${unit ""}.service"];
-      restartIfChanged = false;
-      # Also discard the disk when the VM stops by itself (guest shutdown,
-      # crash, RuntimeMaxSec), so that the next start cannot reuse it.
-      unitConfig.StopWhenUnneeded = true;
-      path = [
-        pkgs.coreutils
-        pkgs.findutils
-      ];
-      serviceConfig =
-        commonHardening
-        // {
-          Type = "oneshot";
-          RemainAfterExit = true;
-          UMask = "0077";
-          # Root owns the state dir and the base image; it only needs to hand
-          # the copy to the VM user.
-          CapabilityBoundingSet = "CAP_CHOWN";
-          PrivateNetwork = true;
-          RestrictAddressFamilies = "AF_UNIX";
-          ProtectSystem = "strict";
-          ProtectHome = true;
-          ReadWritePaths = [stateDir];
-          ExecStop = "${pkgs.coreutils}/bin/rm -f ${disk}";
-        };
-      script = ''
-        set -euo pipefail
-        base=${lib.escapeShellArg vm.fleetWindows.baseImage}
-        tmp=${disk}.tmp
-        trap 'rm -f "$tmp"' EXIT
+    "${unit "-disk"}" =
+      common.mkDisposableDiskUnit {
+        inherit name vm disk;
+        extraServiceConfig = helperTimeouts;
+        script = ''
+          set -euo pipefail
+          tmp=${disk}.tmp
+          trap 'rm -f "$tmp"' EXIT
 
-        # Fail closed unless the base image is a regular, root-owned file that
-        # nobody else can modify.
-        if [ ! -f "$base" ] || [ -L "$base" ]; then
-          echo "base image $base missing or not a regular file" >&2
-          exit 1
-        fi
-        if [ "$(stat -c %u "$base")" != 0 ] || [ -n "$(find "$base" -perm /022)" ]; then
-          echo "base image $base must be root-owned and not group/world-writable" >&2
-          exit 1
-        fi
+          # Fail closed unless "$1" is a regular file that only root can change
+          # or replace: no symlink, and nothing non-root-owned or
+          # group/world-writable, anywhere on its path, and not in the Nix
+          # store. Leaves it open on FD 3: what is verified there is what is
+          # read, whatever happens to the path afterwards.
+          check_sealed_file() {
+            local path="$1" label="$2" cur meta canon
+            if [ -L "$path" ] || [ ! -f "$path" ]; then
+              echo "$label $path missing or not a regular file" >&2
+              exit 1
+            fi
+            cur="$path"
+            while :; do
+              if [ -L "$cur" ]; then
+                echo "$label $path: $cur is a symlink" >&2
+                exit 1
+              fi
+              meta="$(stat -c '%u:%a' -- "$cur")"
+              if [ "''${meta%%:*}" != 0 ] || ((8#''${meta##*:} & 8#022)); then
+                echo "$label $path: $cur must be root-owned and not group/world-writable" >&2
+                exit 1
+              fi
+              if [ "$cur" = / ]; then
+                break
+              fi
+              cur="$(dirname -- "$cur")"
+            done
+            canon="$(realpath -e -- "$path")"
+            case "$canon" in
+              /nix/store | /nix/store/*)
+                echo "$label $path must not be in the Nix store" >&2
+                exit 1
+                ;;
+            esac
+            exec 3<"$path"
+            meta="$(LC_ALL=C stat -L -c '%F:%u:%a' /proc/self/fd/3)"
+            case "$meta" in
+              "regular file:0:"* | "regular empty file:0:"*) ;;
+              *)
+                echo "$label $path must be a root-owned regular file" >&2
+                exit 1
+                ;;
+            esac
+            if ((8#''${meta##*:} & 8#022)); then
+              echo "$label $path must not be group/world-writable" >&2
+              exit 1
+            fi
+          }
 
-        rm -f ${disk} "$tmp"
-        # reflink=always: refuse a full copy of a multi-GB image if the
-        # filesystem cannot share extents.
-        cp --reflink=always "$base" "$tmp"
-        chmod 0600 "$tmp"
-        chown ${user}:${user} "$tmp"
-        mv -f "$tmp" ${disk}
-      '';
-    };
+          ${lib.optionalString (isExternalRuntimeDisk vm) ''
+            # The hypervisor opens this path itself: it must be sealed too.
+            check_sealed_file ${lib.escapeShellArg vm.fleetWindows.runtimeDisk} "runtime disk"
+            exec 3<&-
+          ''}
+          check_sealed_file ${lib.escapeShellArg vm.fleetWindows.baseImage} "base image"
+          ${common.publishDisk {
+            inherit disk vm;
+            source = "-- /proc/self/fd/3";
+          }}
+          exec 3<&-
+        '';
+      }
+      // {
+        # Also discard the disk when the VM stops by itself (guest shutdown or
+        # crash), so that the next start cannot reuse it.
+        unitConfig.StopWhenUnneeded = true;
+        path = [pkgs.coreutils];
+      };
 
     "${unit "-hostkey-disk"}" = {
       description = "SSH host-key disk for sandbox VM ${name}";
@@ -256,6 +265,7 @@
       ];
       serviceConfig =
         commonHardening
+        // helperTimeouts
         // {
           Type = "oneshot";
           RemainAfterExit = true;
@@ -266,7 +276,7 @@
           ProtectSystem = "strict";
           ProtectHome = true;
           ReadOnlyPaths = [vm.hostKeyShareDir];
-          ReadWritePaths = [stateDir];
+          ReadWritePaths = [hostKeyRunDir];
           ExecStop = "${pkgs.coreutils}/bin/rm -f ${hostKeyDisk}";
         };
       # Windows ignores an unpartitioned fixed virtio-blk disk: one FAT32
@@ -274,8 +284,9 @@
       script = ''
         set -euo pipefail
         tmp=${hostKeyDisk}.tmp
-        trap 'rm -f "$tmp"' EXIT
+        trap 'rm -f -- "$tmp"' EXIT
 
+        # Also drops what a killed earlier run left behind.
         rm -f ${hostKeyDisk} "$tmp"
         truncate -s 64M "$tmp"
         printf 'start=2048, type=c\n' | sfdisk --quiet "$tmp"
@@ -306,12 +317,11 @@
           ExecStartPre = "${pkgs.coreutils}/bin/rm -f ${apiSocket} ${serialSocket}";
           ExecStart = utils.escapeSystemdExecArgs ([(lib.getExe ch)] ++ chArgs);
           ExecStartPost = lib.getExe waitReady;
-          TimeoutStartSec = "${toString (vm.fleetWindows.readyTimeoutSec + 40)}s";
+          TimeoutStartSec = "${toString (vm.fleetWindows.readyTimeoutSec + 30)}s";
           # The disk is disposable: no clean guest shutdown to wait for.
           KillSignal = "SIGKILL";
           SuccessExitStatus = "SIGKILL";
           TimeoutStopSec = "20s";
-          RuntimeMaxSec = "4h";
           Restart = "no";
 
           CapabilityBoundingSet = "";
@@ -327,6 +337,7 @@
             runDir
             stateDir
           ];
+          ReadOnlyPaths = [hostKeyRunDir];
           RestrictNamespaces = true;
           # AF_INET/AF_INET6: tap configuration ioctls and the readiness probe.
           RestrictAddressFamilies = "AF_UNIX AF_INET AF_INET6 AF_NETLINK";
@@ -345,8 +356,13 @@ in {
         message = "sandboxvm: base image of ${name} must not be in the Nix store.";
       }
       {
-        assertion = runtimeDiskFor vm != null;
+        assertion = runtimeDisks.${name} != null;
         message = "sandboxvm: fleet-windows VM ${name} needs fleetWindows.runtimeDisk, or a pi-config input with lib.mkFleetWindowsRuntime and pkgs.pi.";
+      }
+      {
+        # A store runtime comes as a derivation, never as a bare string.
+        assertion = !(isExternalRuntimeDisk vm && lib.hasPrefix "${builtins.storeDir}/" "${vm.fleetWindows.runtimeDisk}/");
+        message = "sandboxvm: fleetWindows.runtimeDisk of ${name} must not be a Nix store path string; pass the derivation or package.";
       }
       {
         assertion = lib.hasPrefix "ssh-ed25519 " vm.sshHostPublicKey;
@@ -355,26 +371,14 @@ in {
     ])
     fleetWindowsVms);
 
-  users = lib.mkMerge (lib.mapAttrsToList (_: vm: {
-      users."sandboxvm-${vm.id}" = {
-        isSystemUser = true;
-        group = "sandboxvm-${vm.id}";
-        description = "Cloud Hypervisor for sandbox VM ${vm.id}";
-      };
-      groups."sandboxvm-${vm.id}" = {};
-    })
-    fleetWindowsVms);
+  users = lib.mkMerge (lib.mapAttrsToList (_: common.mkVmUser) fleetWindowsVms);
 
-  systemd.tmpfiles.rules = lib.optionals (fleetWindowsVms != {}) (
-    ["d ${stateRoot} 0755 root root -"]
-    ++ lib.concatLists (lib.mapAttrsToList (_: vm: [
-        # Root-owned: only the disk units write here. The VM user may only
-        # traverse it to open its own disks.
-        "d ${stateRoot}/${vm.id} 0710 root sandboxvm-${vm.id} -"
-        "d /run/sandboxvm-${vm.id} 0750 sandboxvm-${vm.id} sandboxvm-${vm.id} -"
-      ])
-      fleetWindowsVms)
-  );
+  systemd.tmpfiles.rules =
+    lib.concatMap (vm:
+      common.mkBaseTmpfiles vm
+      # Root-owned: only the host-key disk unit writes here.
+      ++ ["d /run/sandboxvm-${vm.id}-hostkey 0710 root sandboxvm-${vm.id} -"])
+    (lib.attrValues fleetWindowsVms);
 
   systemd.services = lib.mkMerge (lib.mapAttrsToList mkUnits fleetWindowsVms);
 }

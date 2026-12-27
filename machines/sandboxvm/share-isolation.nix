@@ -23,8 +23,9 @@
   vmList = lib.attrValues cfg.vms;
   windowsVmList = lib.filter (vm: vm.os == "windows") vmList;
   allUnique = values: lib.length values == lib.length (lib.unique values);
-  # "fleet-nixos" VMs have no inputDir/piDir/gcloudDir (null); they export
-  # only their host-key directory.
+  # "fleet-nixos" and "fleet-windows" VMs have no inputDir/piDir/gcloudDir
+  # (null). A "fleet-nixos" VM exports only its host-key directory; a
+  # "fleet-windows" VM exports nothing (its key is copied onto a disk).
   nonNull = lib.filter (d: d != null);
 
   # Paths are absolute and normalized (options.nix absPathType): no trailing

@@ -15,11 +15,14 @@
 
   # Unit that hands the staged key to the guest; staging must finish first.
   consumerUnit = name: vm:
-    if vm.os == "nixos" || vm.os == "fleet-nixos"
-    then "microvm-virtiofsd@${name}.service"
-    else if vm.os == "fleet-windows"
-    then "sandboxvm-${vm.id}-hostkey-disk.service"
-    else "sandboxvm-${vm.id}-virtiofsd-hostkey.service";
+    {
+      nixos = "microvm-virtiofsd@${name}.service";
+      fleet-nixos = "microvm-virtiofsd@${name}.service";
+      fleet-windows = "sandboxvm-${vm.id}-hostkey-disk.service";
+      windows = "sandboxvm-${vm.id}-virtiofsd-hostkey.service";
+    }.${
+      vm.os
+    };
 in {
   sops.secrets =
     lib.mapAttrs' (_: vm:
@@ -53,6 +56,7 @@ in {
       # RuntimeDirectory= is relative to /run; vm.hostKeyShareDir is its path.
       runtimeDir = lib.removePrefix "/run/" vm.hostKeyShareDir;
       keyFile = vm.sshHostKeyFileName;
+      isFleetWindows = vm.os == "fleet-windows";
     in
       lib.nameValuePair "${vm.id}-ssh-host-key" {
         description = "Stage SSH host key for ${
@@ -63,6 +67,11 @@ in {
         requiredBy = [(consumerUnit name vm)];
         before = [(consumerUnit name vm)];
         after = ["sops-install-secrets.service"];
+        # A rebuild (also with a rotated secret) must never restart a running
+        # Windows worker through this unit; every restart of its VM stages the
+        # key again.
+        restartIfChanged = !isFleetWindows;
+        partOf = lib.optional isFleetWindows "sandboxvm-${vm.id}.service";
         path = [
           pkgs.coreutils
           pkgs.openssh
@@ -87,6 +96,11 @@ in {
           ProtectControlGroups = true;
           RestrictAddressFamilies = "AF_UNIX";
           SystemCallArchitectures = "native";
+
+          # In the Windows worker's restart path, so bounded (a oneshot has no
+          # start timeout by default).
+          TimeoutStartSec = lib.mkIf isFleetWindows "10s";
+          TimeoutStopSec = lib.mkIf isFleetWindows "10s";
         };
         script = ''
           set -euo pipefail

@@ -30,8 +30,10 @@ in {
   toolCatalog = capability "toolCatalog" (hasFile "agent/lib/fleet-protocol/tool-catalog.ts");
   autoRouteDailyLimit = capability "autoRouteDailyLimit" (fileMentions "fleet/hub/route.ts" "maxTasksPer24h");
   gitService = capability "gitService" (hasFile "fleet/git-service/main.ts");
+  perWorkerRecyclerUids = capability "perWorkerRecyclerUids" (fileMentions "fleet/hub/main.ts" "FLEET_RECYCLER_UIDS");
   windowsWorker = capability "windowsWorker" (
     fileMentions "fleet/hub/main.ts" "FLEET_RECYCLER_UNITS"
+    && fileMentions "fleet/hub/main.ts" "FLEET_RECYCLER_UIDS"
     && fileMentions "fleet/hub/route.ts" "windows-shareless-vm"
     && builtins.isAttrs piConfig
     && piConfig ? lib
