@@ -28,7 +28,13 @@
   ...
 }: let
   inherit (lib) mkOption types;
+  inherit (import ../../lib/fleet-common.nix {inherit lib;}) absPathType credentialPathType;
   cfg = config.services.fleetHub;
+  ed25519KeyData = import ../../lib/ed25519.nix;
+  # The sshKeyFiles name of the Darwin guest worker key.
+  darwinWorkerCredential = "fleet-darwin-worker-key";
+  checkDarwinKey = cfg.enableDarwinProxy || cfg.darwinExpectedWorkerPublicKey != null || cfg.darwinForbiddenPublicKeys != [];
+  darwinExpectedKeyData = ed25519KeyData cfg.darwinExpectedWorkerPublicKey;
 
   hasVertex = cfg.vertexCredentialsFile != null || cfg.vertexProject != null;
   hasCopilot = cfg.copilotOAuthFile != null;
@@ -41,22 +47,6 @@
   # otherwise the hub binds each worker to its own recycler's UID.
   needsPerWorkerRecyclerUids = lib.length cfg.recyclers > 1 || lib.any (r: r.user != "fleet-recycler") cfg.recyclers;
 
-  # Absolute path without `..` segments, whitespace, `:` or `%` (systemd
-  # specifiers), so it is safe inside LoadCredential= and Environment=.
-  absPathType =
-    types.addCheck (types.strMatching "(/[A-Za-z0-9._-]+)+")
-    (p: !(lib.any (s: s == "." || s == "..") (lib.splitString "/" p)));
-  # A secret in the Nix store is world-readable. The context check also
-  # rejects strings built from derivations or store sources.
-  credentialPathType = lib.mkOptionType {
-    name = "credentialPath";
-    description = "absolute path string of a credential file outside the world-readable Nix store, without Nix store context";
-    check = p:
-      absPathType.check p
-      && !(lib.hasPrefix "${builtins.storeDir}/" "${p}/")
-      && !(builtins.hasContext p);
-    merge = lib.mergeEqualOption;
-  };
   credentialNameType = types.strMatching "[A-Za-z0-9_-]{1,64}";
 
   # The hub caps client UIDs at 64 and operator UIDs at 16. The dedicated
@@ -195,6 +185,34 @@
       export FLEET_HUB_ROUTE_POLICY="/run/fleet-hub/route-policy.json"
     ''}
     exec ${cfg.package}/bin/fleet-hub
+  '';
+
+  # The worker key must be the expected one, and not also a key that controls the
+  # VM's host accounts. Compared by content, so a second copy of a key file is
+  # caught.
+  darwinKeyCheck = pkgs.writeShellScript "fleet-hub-darwin-key-check" ''
+    set -eu
+    public="$(${pkgs.openssh}/bin/ssh-keygen -y -P "" -f "$CREDENTIALS_DIRECTORY/${darwinWorkerCredential}" </dev/null)" || {
+      echo "fleet-hub: cannot read the Darwin worker key" >&2
+      exit 1
+    }
+    read -r type blob _ <<<"$public"
+    if [[ $type != ssh-ed25519 || -z $blob ]]; then
+      echo "fleet-hub: the Darwin worker key is not an ssh-ed25519 key" >&2
+      exit 1
+    fi
+    ${lib.optionalString (cfg.darwinExpectedWorkerPublicKey != null) ''
+      if [[ $blob != ${lib.escapeShellArg (toString darwinExpectedKeyData)} ]]; then
+        echo "fleet-hub: the Darwin worker key does not match darwinExpectedWorkerPublicKey" >&2
+        exit 1
+      fi
+    ''}
+    for forbidden in ${lib.escapeShellArgs (map ed25519KeyData (builtins.filter (key: ed25519KeyData key != null) cfg.darwinForbiddenPublicKeys))}; do
+      if [[ $blob == "$forbidden" ]]; then
+        echo "fleet-hub: the Darwin worker key is a forbidden (VM control or relay) key" >&2
+        exit 1
+      fi
+    done
   '';
 
   hardening = {
@@ -429,6 +447,28 @@ in {
       '';
     };
 
+    enableDarwinProxy = lib.mkEnableOption "grant fleet-hub group access to /run/fleet-darwin-vm (sandboxvm-fleet-darwin.service)";
+
+    darwinExpectedWorkerPublicKey = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = ''
+        `ssh-ed25519` public key that the Darwin worker key
+        (`sshKeyFiles.${darwinWorkerCredential}`) must match: the hub does not
+        start otherwise. Required with `enableDarwinProxy`.
+      '';
+    };
+
+    darwinForbiddenPublicKeys = mkOption {
+      type = types.listOf types.str;
+      default = [];
+      description = ''
+        `ssh-ed25519` public keys that the Darwin worker key
+        (`sshKeyFiles.${darwinWorkerCredential}`) must not be: the hub does not
+        start if it is one of them.
+      '';
+    };
+
     hubMemoryMax = mkOption {
       type = types.strMatching "[1-9][0-9]*[KMG]";
       default = "1G";
@@ -456,7 +496,7 @@ in {
             description = "User the worker's recycler runs as; the hub accepts only its UID for this worker.";
           };
           recyclerUnit = mkOption {
-            type = types.enum ["fleet-recycler.service" "fleet-recycler-windows.service"];
+            type = types.enum ["fleet-recycler.service" "fleet-recycler-windows.service" "fleet-recycler-darwin.service"];
             default = "fleet-recycler.service";
           };
         };
@@ -516,6 +556,30 @@ in {
       {
         assertion = !cfg.enableArtifacts || (config.services.fleetGitService.enable or false);
         message = "services.fleetHub: enableArtifacts = true requires services.fleetGitService.enable = true.";
+      }
+      {
+        assertion = !cfg.enableDarwinProxy || (config.services.fleetDarwinProxy.enable or false);
+        message = "services.fleetHub: enableDarwinProxy = true requires services.fleetDarwinProxy.enable = true.";
+      }
+      {
+        assertion = lib.all (key: ed25519KeyData key != null) cfg.darwinForbiddenPublicKeys;
+        message = "services.fleetHub: darwinForbiddenPublicKeys entries must be single-line ssh-ed25519 public keys.";
+      }
+      {
+        assertion = !checkDarwinKey || cfg.sshKeyFiles ? ${darwinWorkerCredential};
+        message = "services.fleetHub: enableDarwinProxy, darwinExpectedWorkerPublicKey and darwinForbiddenPublicKeys require sshKeyFiles.${darwinWorkerCredential}.";
+      }
+      {
+        assertion = !cfg.enableDarwinProxy || cfg.darwinExpectedWorkerPublicKey != null;
+        message = "services.fleetHub: enableDarwinProxy = true requires darwinExpectedWorkerPublicKey.";
+      }
+      {
+        assertion = cfg.darwinExpectedWorkerPublicKey == null || darwinExpectedKeyData != null;
+        message = "services.fleetHub: darwinExpectedWorkerPublicKey must be a single-line ssh-ed25519 public key.";
+      }
+      {
+        assertion = !(builtins.elem darwinExpectedKeyData (map ed25519KeyData (builtins.filter (key: ed25519KeyData key != null) cfg.darwinForbiddenPublicKeys)));
+        message = "services.fleetHub: darwinExpectedWorkerPublicKey must not be one of darwinForbiddenPublicKeys.";
       }
       {
         assertion =
@@ -596,7 +660,10 @@ in {
         fleet-hub = {
           isSystemUser = true;
           group = "fleet-hub";
-          extraGroups = ["fleet-hub-llm"] ++ lib.optional cfg.enableArtifacts "fleet-hub-git";
+          extraGroups =
+            ["fleet-hub-llm"]
+            ++ lib.optional cfg.enableArtifacts "fleet-hub-git"
+            ++ lib.optional cfg.enableDarwinProxy "fleet-hub-darwin";
           description = "Fleet hub (holds the worker SSH keys)";
           home = hubStateDir;
           shell = "${pkgs.shadow}/bin/nologin";
@@ -711,7 +778,11 @@ in {
             else "${cfg.package}/bin/fleet-hub";
           User = "fleet-hub";
           Group = "fleet-hub";
-          SupplementaryGroups = ["fleet-hub-llm"] ++ lib.optional cfg.enableArtifacts "fleet-hub-git";
+          SupplementaryGroups =
+            ["fleet-hub-llm"]
+            ++ lib.optional cfg.enableArtifacts "fleet-hub-git"
+            # ./fleet-darwin-proxy.nix declares the group.
+            ++ lib.optional cfg.enableDarwinProxy "fleet-hub-darwin";
           # PID 1 creates/chowns the artifacts dir (the tmpfs mount root) to
           # fleet-hub:fleet-hub 0700 before the unprivileged hub starts.
           StateDirectory = ["fleet-hub" "fleet-hub/receipts"] ++ lib.optional cfg.enableArtifacts "fleet-hub/artifacts";
@@ -728,6 +799,9 @@ in {
           LoadCredential = lib.mapAttrsToList (name: file: "${name}:${file}") cfg.sshKeyFiles;
           Restart = "on-failure";
           RestartSec = "5s";
+        }
+        // lib.optionalAttrs checkDarwinKey {
+          ExecStartPre = "${darwinKeyCheck}";
         };
     };
   };

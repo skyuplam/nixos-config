@@ -1,7 +1,8 @@
-# nix-darwin configuration for "tlamini", the bare-metal, headless Mac Mini M1
-# that runs the pi coding agent directly (no Tart VM). It mirrors the guest
-# side of machines/sandboxvm/nixos-guest.nix and machines/tart-agent.nix as
-# closely as macOS allows.
+# nix-darwin configuration for "tlamini", the headless Mac Mini M1 that runs
+# the pi coding agent directly on bare metal. The separate, default-off Fleet
+# Tart VM is described in machines/sandboxvm/darwin/README.md. The bare-metal
+# configuration mirrors the guest side of machines/sandboxvm/nixos-guest.nix and
+# machines/tart-agent.nix as closely as macOS allows.
 #
 # Setup and deployment: machines/tlamini.md. In short, on the MacBook:
 #   tlamini-deploy "$(nix build --no-link --print-out-paths \
@@ -140,9 +141,10 @@
     websocket_origins = [];
   });
 in {
-  imports = [./tlamini-fleet-worker.nix];
+  imports = [./tlamini-fleet-worker.nix ./tlamini-fleet-darwin-vm.nix];
 
   fleet.tlamini.enable = lib.mkDefault true;
+  fleet.tlaminiDarwinVm.enable = lib.mkDefault false;
 
   nixpkgs = {
     hostPlatform = "aarch64-darwin";

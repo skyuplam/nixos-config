@@ -23,6 +23,7 @@
       package = option types.package pkgs.systemd;
       services = attrsOption;
       sockets = attrsOption;
+      timers = attrsOption;
       mounts = listOption types.anything;
       tmpfiles.rules = listOption types.str;
     };
@@ -30,6 +31,10 @@
     users.groups = attrsOption;
   };
   failedAssertions = cfg: map (entry: entry.message) (builtins.filter (entry: !entry.assertion) cfg.assertions);
+  requireFields = label: expected: actual:
+    lib.concatMap (field:
+      lib.optional ((actual.${field} or null) != expected.${field}) "${label}: incorrect or missing ${field}")
+    (builtins.attrNames expected);
   defaultUtils = import (pkgs.path + "/nixos/lib/utils.nix") {
     inherit lib pkgs;
     config = {};
@@ -84,6 +89,7 @@
   compat = piConfig: import ../lib/pi-config-compat.nix {inherit lib piConfig;};
   capabilities = [
     "autoRouteDailyLimit"
+    "darwinWorker"
     "gitService"
     "llmProxy"
     "recyclerSocket"
@@ -140,6 +146,16 @@
         expected = false;
       }
       {
+        label = "policy table and shim marker";
+        piConfig = windowsPiConfig {source = ./fixtures/pi-config-darwin/policy-table;};
+        expected = true;
+      }
+      {
+        label = "policy table with only the shim marker missing";
+        piConfig = windowsPiConfig {source = ./fixtures/pi-config-darwin/policy-table-no-shim-marker;};
+        expected = false;
+      }
+      {
         label = "declared opt-out";
         piConfig = supported // {fleetCapabilities.windowsTools = false;};
         expected = false;
@@ -161,6 +177,25 @@
       lib.optional (actual != expected)
       "pi-config-compat windowsTools (${label}): expected ${lib.boolToString expected}, got ${builtins.toJSON actual}")
     cases;
+  darwinCapabilityViolations = let
+    supported = {
+      outPath = ./fixtures/pi-config-darwin/full;
+      lib.mkFleetDarwinRuntime = _: throw "capability probing must not call mkFleetDarwinRuntime";
+    };
+    unsupported = {
+      "no runtime builder" = removeAttrs supported ["lib"];
+      "no isolation profile marker" = supported // {outPath = ./fixtures/pi-config-darwin/no-profile;};
+      "no recycler service marker" = supported // {outPath = ./fixtures/pi-config-darwin/no-unit;};
+      "no mount policy marker" = supported // {outPath = ./fixtures/pi-config-darwin/no-mount-policy;};
+      "explicit opt-out" = supported // {fleetCapabilities.darwinWorker = false;};
+    };
+  in
+    lib.optional (((compat supported).darwinWorker or null) != true)
+    "pi-config-compat darwinWorker is missing or does not recognize all four legacy markers"
+    ++ lib.concatMap (name:
+      lib.optional (((compat unsupported.${name}).darwinWorker or null) != false)
+      "pi-config-compat darwinWorker must be false with ${name}")
+    (builtins.attrNames unsupported);
   # A declared boolean is authoritative: the source tree is never read.
   declaredViolations =
     lib.concatMap (value: let
@@ -199,23 +234,32 @@
         inherit pkgs;
         inputs = {};
       };
-      modules = [
-        ../modules/services/fleet-hub.nix
-        ../modules/services/fleet-recycler.nix
-        ../modules/services/fleet-git-service.nix
-        ../modules/services/fleet-host-options.nix
-        ./tlamini-fleet-worker.nix
-        {
-          options.systemd.sockets = lib.mkOption {
-            type = lib.types.lazyAttrsOf lib.types.raw;
-            default = {};
-          };
-          config._module.check = false;
-        }
-        settings
-      ];
+      modules =
+        [
+          ../modules/services/fleet-hub.nix
+          ../modules/services/fleet-recycler.nix
+          ../modules/services/fleet-git-service.nix
+          ../modules/services/fleet-host-options.nix
+          ./tlamini-fleet-worker.nix
+          {
+            options.systemd.sockets = lib.mkOption {
+              type = lib.types.lazyAttrsOf lib.types.raw;
+              default = {};
+            };
+            config._module.check = false;
+          }
+          settings
+        ]
+        ++ [darwinProxyPath];
     }).config;
 
+  darwinProxyPath = ../modules/services/fleet-darwin-proxy.nix;
+  darwinDefaultSwitches = [
+    ["fleet" "host" "darwinWorker"]
+    ["services" "fleetDarwinProxy" "enable"]
+    ["services" "fleetRecycler" "darwin" "enable"]
+    ["services" "fleetHub" "enableDarwinProxy"]
+  ];
   # Every Fleet feature is opt-in.
   defaults = evalFleet {};
   hostSwitches = builtins.attrNames defaults.fleet.host;
@@ -233,7 +277,9 @@
     ++ lib.optional ((defaults.fleet.host.windowsWorkspaceTools or null) != false)
     "fleet.host.windowsWorkspaceTools is missing or does not default to false"
     ++ map (path: "${lib.concatStringsSep "." path} does not default to false")
-    (builtins.filter (path: lib.getAttrFromPath path defaults != false) switches);
+    (builtins.filter (path: lib.getAttrFromPath path defaults != false) switches)
+    ++ map (path: "${lib.concatStringsSep "." path} is missing or does not default to false")
+    (builtins.filter (path: lib.attrByPath path null defaults != false) darwinDefaultSwitches);
 
   # Every `Accept=true` socket is bounded, removed on stop and closed to others.
   enabled = evalFleet {
@@ -625,14 +671,16 @@
 
   # Evaluate the public hub/recycler options and their generated service
   # configuration without realizing the runtime package or loading host secrets.
-  evalRecycler = settings:
+  evalRecycler = evalRecyclerWith pkgs mockFleetRuntime;
+  evalRecyclerWith = testPkgs: runtime: settings:
     (lib.evalModules {
       specialArgs = {
-        inherit pkgs;
+        pkgs = testPkgs;
         inputs = {};
       };
       modules = [
         ../modules/services/fleet-recycler.nix
+        darwinProxyPath
         commonStubs
         {
           options = {
@@ -654,7 +702,7 @@
                 allowedModelsJson = mockModelsJson;
                 workersJson = mockWorkersJson;
                 allowedClientUids = [1000];
-                package = mockFleetRuntime;
+                package = runtime;
               };
             }
             settings;
@@ -684,10 +732,6 @@
 
   recyclerViolations = let
     inherit (recyclerModes) dual linuxOnly windowsOnly;
-    requireFields = label: expected: actual:
-      lib.concatMap (field:
-        lib.optional ((actual.${field} or null) != expected.${field}) "${label}: incorrect or missing ${field}")
-      (builtins.attrNames expected);
     hubEnv = config: config.systemd.services.fleet-hub.environment or {};
     dualServices = dual.systemd.services;
     dualSockets = dual.systemd.sockets;
@@ -872,6 +916,362 @@
       "recycler fixture did not reject ${name} with a failed assertion")
     (builtins.attrNames invalid);
 
+  darwinUnit = "sandboxvm-fleet-darwin.service";
+  darwinProxyName = "sandboxvm-fleet-darwin";
+  darwinKnownHosts = "/run/fleet-darwin-vm/known_hosts";
+  darwinSocket = "/run/fleet-darwin-vm/vsock.sock";
+  darwinProxyFixture = {
+    enable = true;
+    hostAlias = "darwin-host.fixture";
+    hostPublicKey = windowsVm.sshHostPublicKey;
+    workerPublicKey = darwinVmKeys.darwinWorker;
+    vmctlKeyFile = "/run/secrets/fixture-vmctl-key";
+    relayKeyFile = "/run/secrets/fixture-relay-key";
+  };
+  evalDarwinProxy = evalDarwinProxyWith pkgs;
+  evalDarwinProxyWith = testPkgs: settings:
+    lib.evalModules {
+      specialArgs = {
+        pkgs = testPkgs;
+        utils = defaultUtils;
+      };
+      modules = [darwinProxyPath commonStubs {services.fleetDarwinProxy = settings;}];
+    };
+  darwinProxy = (evalDarwinProxy darwinProxyFixture).config;
+  darwinProxyService = darwinProxy.systemd.services.${darwinProxyName} or {};
+  darwinProxySsh = darwinProxy.services.fleetDarwinProxy.sshBin;
+  darwinProxyViolations = let
+    disabled = (evalDarwinProxy {}).config;
+    cfg = darwinProxy.services.fleetDarwinProxy;
+    service = darwinProxyService.serviceConfig or {};
+    invalid = {
+      "null worker public key" = {workerPublicKey = null;};
+      "invalid worker public key" = {workerPublicKey = "ssh-rsa AAAA";};
+      "null VM-control credential file" = {vmctlKeyFile = null;};
+      "null relay credential file" = {relayKeyFile = null;};
+      "shared credential file" = {relayKeyFile = darwinProxyFixture.vmctlKeyFile;};
+      "leading dash in hostAlias" = {hostAlias = "-darwin-host";};
+      "129-character hostAlias" = {hostAlias = lib.concatStrings (lib.replicate 129 "a");};
+      "non-ed25519 hostPublicKey" = {hostPublicKey = "ssh-rsa AAAA";};
+      "multiline hostPublicKey" = {hostPublicKey = darwinProxyFixture.hostPublicKey + "\nsecond line";};
+      "invalid vmctlUser" = {vmctlUser = "-vmctl";};
+      "invalid relayUser" = {relayUser = "-relay";};
+      "invalid guestUser" = {guestUser = "-guest";};
+      "shared vmctl and relay user" = {
+        vmctlUser = "shared";
+        relayUser = "shared";
+      };
+      "readyTimeoutSec below minimum" = {readyTimeoutSec = 9;};
+      "readyTimeoutSec above maximum" = {readyTimeoutSec = 221;};
+    };
+    validBoundary = readyTimeoutSec: let
+      cfg = (evalDarwinProxy (darwinProxyFixture // {inherit readyTimeoutSec;})).config;
+    in
+      lib.optional (failedAssertions cfg != []) "Darwin proxy rejects valid readyTimeoutSec=${toString readyTimeoutSec}"
+      ++ requireFields "Darwin proxy timeout boundary ${toString readyTimeoutSec}" {
+        TimeoutStopSec = "20s";
+        TimeoutStartSec = "${toString (readyTimeoutSec + 30)}s";
+      }
+      cfg.systemd.services.${darwinProxyName}.serviceConfig;
+    storeContextPath = builtins.appendContext "/run/secrets/context-fixture" (builtins.getContext "${pkgs.emptyDirectory}");
+    user = darwinProxy.users.users.fleet-darwin-vm or {};
+  in
+    lib.optional (disabled.systemd.services ? ${darwinProxyName}) "disabled Darwin proxy defines a systemd unit"
+    ++ lib.optional (disabled.users.users ? fleet-darwin-vm) "disabled Darwin proxy defines a user"
+    ++ lib.optional (disabled.users.groups ? fleet-hub-darwin) "disabled Darwin proxy defines a group"
+    ++ map (message: "enabled Darwin proxy failed an assertion: ${message}") (failedAssertions darwinProxy)
+    ++ requireFields "enabled Darwin proxy default" {
+      vmctlUser = "fleet-darwin-vmctl";
+      relayUser = "fleet-darwin-relay";
+      guestUser = "fleet-worker";
+      readyTimeoutSec = 210;
+      knownHostsPath = darwinKnownHosts;
+      vsockSocketPath = darwinSocket;
+    }
+    cfg
+    ++ lib.concatMap (field:
+      lib.optional (!((evalDarwinProxy {}).options.services.fleetDarwinProxy.${field}.readOnly or false))
+      "Darwin proxy ${field} is not read-only") ["knownHostsPath" "vsockSocketPath" "sshBin"]
+    ++ lib.optional (!(lib.hasPrefix "${builtins.storeDir}/" (toString darwinProxySsh)
+      && (builtins.baseNameOf (toString darwinProxySsh)
+        == "fleet-darwin-ssh"
+        || lib.hasSuffix "-fleet-darwin-ssh" (builtins.baseNameOf (toString darwinProxySsh)))))
+    "Darwin proxy sshBin is not a pinned fleet-darwin-ssh executable"
+    ++ requireFields "Darwin proxy system account" {
+      isSystemUser = true;
+      group = "fleet-hub-darwin";
+    }
+    user
+    ++ lib.optional (builtins.baseNameOf (toString (user.shell or "")) != "nologin") "Darwin proxy account lacks a nologin shell"
+    ++ lib.optional (!(darwinProxy.users.groups ? fleet-hub-darwin)) "Darwin proxy lacks fleet-hub-darwin group"
+    ++ requireFields "Darwin proxy unit" {restartIfChanged = false;} darwinProxyService
+    ++ requireFields "Darwin proxy unit" {
+      User = "fleet-darwin-vm";
+      Group = "fleet-hub-darwin";
+      Type = "notify";
+      NotifyAccess = "main";
+      Restart = "no";
+      RuntimeDirectory = "fleet-darwin-vm";
+      RuntimeDirectoryMode = "0750";
+      TimeoutStopSec = "20s";
+      TimeoutStartSec = "240s";
+      NoNewPrivileges = true;
+      CapabilityBoundingSet = "";
+      ProtectSystem = "strict";
+      UMask = "0027";
+      SystemCallFilter = ["@system-service"];
+      RemoveIPC = true;
+      MemorySwapMax = "0";
+      KillMode = "mixed";
+    }
+    service
+    ++ requireFields "Darwin recovery timer" {
+      OnActiveSec = "5min";
+      OnUnitInactiveSec = "5min";
+    }
+    darwinProxy.systemd.timers.sandboxvm-fleet-darwin-recovery.timerConfig
+    ++ lib.optional (!(lib.all (entry: lib.elem entry (service.LoadCredential or [])) [
+      "vmctl-key:${darwinProxyFixture.vmctlKeyFile}"
+      "relay-key:${darwinProxyFixture.relayKeyFile}"
+    ])) "Darwin proxy unit lacks its separate VM-control and relay credentials"
+    ++ lib.optional ((service.ExecStopPost or []) == [] && (darwinProxyService.postStop or "") == "")
+    "Darwin proxy unit has no ExecStopPost cleanup"
+    ++ lib.concatMap validBoundary [10 220]
+    ++ lib.optional (failedAssertions (evalDarwinProxy (removeAttrs darwinProxyFixture ["workerPublicKey"])).config == [])
+    "Darwin proxy does not reject a missing worker public key"
+    ++ lib.concatMap (label: let
+      cfg = (evalDarwinProxy (darwinProxyFixture // invalid.${label})).config;
+    in
+      lib.optional (failedAssertions cfg == []) "Darwin proxy did not reject ${label} with an assertion")
+    (builtins.attrNames invalid)
+    ++ lib.concatMap (field:
+      lib.concatMap (path: let
+        cfg = (evalDarwinProxy (darwinProxyFixture // {${field} = path;})).config;
+      in
+        lib.optional (!rejects cfg.services.fleetDarwinProxy.${field})
+        "Darwin proxy ${field} accepts a store path or a path with store context")
+      ["${builtins.storeDir}/darwin-credential-fixture" storeContextPath]) ["vmctlKeyFile" "relayKeyFile"];
+
+  proxyToolPackage = pkgs.runCommand "fleet-proxy-behavior-stubs" {} ''
+    mkdir -p "$out/bin"
+    for tool in ssh ssh-keygen socat systemd-notify systemctl; do
+      { printf '#!%s/bin/python3\n' ${pkgs.python3}; cat ${./fixtures/pi-config-darwin/proxy-tools.py}; } > "$out/bin/$tool"
+      chmod 0755 "$out/bin/$tool"
+    done
+  '';
+  proxyBehaviorPkgs =
+    pkgs
+    // {
+      openssh = proxyToolPackage;
+      socat = proxyToolPackage;
+      systemd = proxyToolPackage;
+    };
+  proxyBehaviorSettings =
+    darwinProxyFixture
+    // {
+      runtimeDir = "/fleet-proxy-runtime-fixture";
+      guestUser = "test-guest";
+      readyTimeoutSec = 10;
+    };
+  proxyBehavior = (evalDarwinProxyWith proxyBehaviorPkgs proxyBehaviorSettings).config;
+  proxyBehaviorService = proxyBehavior.systemd.services.${darwinProxyName}.serviceConfig;
+  proxyBehaviorManifest = pkgs.writeText "fleet-proxy-behavior.json" (builtins.toJSON {
+    proxy = proxyBehaviorService.ExecStart;
+    inherit (proxyBehaviorSettings) runtimeDir hostAlias hostPublicKey;
+    inherit (proxyBehavior.services.fleetDarwinProxy) vmctlUser;
+    wrapper = proxyBehavior.services.fleetDarwinProxy.sshBin;
+    recovery = proxyBehavior.systemd.services.sandboxvm-fleet-darwin-recovery.serviceConfig.ExecStart;
+    cleanup = proxyBehaviorService.ExecStopPost;
+    keys = map (key: lib.concatStringsSep " " (lib.take 2 (lib.splitString " " key))) [darwinVmKeys.vmctl darwinVmKeys.relay darwinVmKeys.worker darwinVmKeys.darwinWorker];
+  });
+
+  # Run the real hub launcher with fixture UID lookup and an inert hub that
+  # records only the recycler environment. No users or units are started.
+  probeId = pkgs.writeShellScript "darwin-recycler-probe-id" ''
+    [[ $# -eq 3 && $1 == -u && $2 == -- ]] || exit 1
+    case "$3" in
+      fleet-recycler) printf '%s\n' 4101 ;;
+      fleet-recycler-windows) printf '%s\n' 4102 ;;
+      fleet-recycler-darwin) printf '%s\n' 4103 ;;
+      *) exit 1 ;;
+    esac
+  '';
+  recyclerProbePkgs =
+    pkgs
+    // {
+      coreutils = pkgs.runCommand "darwin-recycler-probe-coreutils" {} ''
+        mkdir -p "$out/bin"
+        for tool in ${pkgs.coreutils}/bin/*; do
+          [[ ''${tool##*/} == id ]] || ln -s "$tool" "$out/bin/"
+        done
+        ln -s ${probeId} "$out/bin/id"
+      '';
+    };
+  recyclerProbeRuntime = pkgs.writeShellScriptBin "fleet-hub" ''
+    [[ -z ''${FLEET_RECYCLER_UID+x} ]] || exit 1
+    printf '%s\n' "$FLEET_RECYCLER_UIDS"
+  '';
+  evalDarwinRecycler = settings:
+    evalRecyclerWith recyclerProbePkgs recyclerProbeRuntime settings;
+  darwinHubFixture = {
+    enableDarwinProxy = true;
+    darwinExpectedWorkerPublicKey = darwinVmKeys.darwinWorker;
+    inherit darwinForbiddenPublicKeys;
+    sshKeyFiles.fleet-darwin-worker-key = "/run/secrets/fixture-darwin-worker-key";
+  };
+  darwinRecyclerModes = {
+    triple = evalDarwinRecycler {
+      fleetRecycler =
+        linux
+        // {
+          inherit windows;
+          darwin.enable = true;
+        };
+      fleetHub = darwinHubFixture;
+      fleetDarwinProxy = darwinProxyFixture;
+    };
+    darwinOnly = evalDarwinRecycler {fleetRecycler.darwin.enable = true;};
+  };
+  darwinHubKeyViolations = let
+    invalid =
+      {
+        "null worker key" = {darwinExpectedWorkerPublicKey = null;};
+        "invalid worker key" = {darwinExpectedWorkerPublicKey = "ssh-rsa AAAA";};
+        "invalid denylist entry" = {darwinForbiddenPublicKeys = ["ssh-rsa AAAA"];};
+        "missing worker credential" = {sshKeyFiles = {};};
+      }
+      // lib.genAttrs darwinForbiddenRoles (role: {
+        darwinExpectedWorkerPublicKey = (lib.concatStringsSep " " (lib.take 2 (lib.splitString " " darwinVmKeys.${role}))) + " retagged";
+      });
+    check = label: settings: let
+      cfg = evalDarwinRecycler {
+        fleetHub = settings;
+        fleetDarwinProxy = darwinProxyFixture;
+      };
+    in
+      lib.optional (failedAssertions cfg == []) "hub accepted Darwin key fixture: ${label}";
+  in
+    check "missing worker key" (removeAttrs darwinHubFixture ["darwinExpectedWorkerPublicKey"])
+    ++ lib.concatLists (lib.mapAttrsToList (label: override: check label (darwinHubFixture // override)) invalid);
+  darwinRecyclerViolations = let
+    inherit (darwinRecyclerModes) triple darwinOnly;
+    workerUnits = {
+      fleet-linux = "microvm@fleet-fixture.service";
+      fleet-windows = "sandboxvm-fleet-windows.service";
+      fleet-darwin = darwinUnit;
+    };
+    recyclerUnits = {
+      fleet-linux = "fleet-recycler.service";
+      fleet-windows = "fleet-recycler-windows.service";
+      fleet-darwin = "fleet-recycler-darwin.service";
+    };
+    checkHubMaps = cfg: ids: let
+      env = cfg.systemd.services.fleet-hub.environment;
+      mapEntries = units: map (id: "${id}=${units.${id}}") ids;
+      readEntries = key: lib.sort builtins.lessThan (lib.splitString "," (env.${key} or ""));
+    in
+      lib.optional (readEntries "FLEET_RECYCLER_WORKERS" != mapEntries workerUnits) "Darwin recycler hub exports incorrect FLEET_RECYCLER_WORKERS"
+      ++ lib.optional (readEntries "FLEET_RECYCLER_UNITS" != mapEntries recyclerUnits) "Darwin recycler hub exports incorrect FLEET_RECYCLER_UNITS";
+    groups = cfg: cfg.systemd.services.fleet-hub.serviceConfig.SupplementaryGroups or [];
+    helper = triple.systemd.services."fleet-vm-restart-darwin@".serviceConfig or {};
+    systemctl = command: let
+      argv = execWords command;
+    in
+      argv != [] && builtins.baseNameOf (builtins.head argv) == "systemctl";
+    reloadCommands = builtins.filter systemctl (lib.toList (helper.ExecStart or []));
+    validRestart = command: let
+      args = execWords command;
+      operands = lib.drop (1 + lib.length (takeWhile (arg: !lib.elem arg ["restart" "try-restart"]) args)) args;
+    in
+      lib.filter (arg: arg != "--") operands == [darwinUnit];
+    socket = triple.systemd.sockets.fleet-vm-restart-darwin or {};
+    socketConfig = socket.socketConfig or {};
+    listenStreams =
+      lib.foldl' (paths: stream:
+        if stream == ""
+        then []
+        else paths ++ [stream])
+      [] (lib.toList (socketConfig.ListenStream or []))
+      ++ (socket.listenStreams or []);
+    checkHiddenSockets = recycler: paths: let
+      hidden = map (lib.removePrefix "-") (triple.systemd.services.${recycler}.serviceConfig.InaccessiblePaths or []);
+    in
+      lib.concatMap (path: lib.optional (!(lib.elem path hidden)) "${recycler} does not hide ${path}") paths;
+    linuxPath = "/run/fleet-vm-restart.sock";
+    windowsPath = "/run/fleet-vm-restart-windows.sock";
+    darwinPath = "/run/fleet-vm-restart-darwin.sock";
+    darwinService = triple.systemd.services.fleet-recycler-darwin or {};
+  in
+    requireFields "Darwin recycler default" {
+      enable = false;
+      workerId = "fleet-darwin";
+      unit = darwinUnit;
+    }
+    defaults.services.fleetRecycler.darwin
+    ++ lib.concatMap (mode:
+      map (message: "${mode} Darwin recycler failed an assertion: ${message}") (failedAssertions darwinRecyclerModes.${mode}))
+    ["triple" "darwinOnly"]
+    ++ requireFields "Darwin recycler unit" {
+      User = "fleet-recycler-darwin";
+      Group = "fleet-recycler-darwin";
+      PrivateNetwork = true;
+      ProtectProc = "invisible";
+      ProcSubset = "pid";
+      PrivateIPC = true;
+    } (darwinService.serviceConfig or {})
+    ++ checkHiddenSockets "fleet-recycler" [windowsPath darwinPath]
+    ++ checkHiddenSockets "fleet-recycler-windows" [linuxPath darwinPath]
+    ++ checkHiddenSockets "fleet-recycler-darwin" [linuxPath windowsPath]
+    ++ requireFields "Darwin recycler socket" {
+      Accept = true;
+      SocketGroup = "fleet-recycler-darwin";
+      SocketMode = "0660";
+      MaxConnections = 1;
+      Backlog = 4;
+      RemoveOnStop = true;
+    }
+    socketConfig
+    ++ lib.optional (listenStreams != [darwinPath]) "Darwin recycler socket does not listen exclusively on ${darwinPath}"
+    ++ lib.optional (reloadCommands == [] || !(lib.all validRestart reloadCommands)) "Darwin recycler helper must restart only ${darwinUnit}"
+    ++ lib.optional (!(triple.systemd.services ? fleet-recycler-darwin-notify)
+      || !(lib.elem "fleet-recycler-darwin-notify.service" (darwinService.onFailure or [])))
+    "Darwin recycler does not wire failure notification with notifyUser configured"
+    ++ lib.optional (!(darwinOnly.systemd.services ? fleet-recycler-darwin)
+      || !(darwinOnly.systemd.sockets ? fleet-vm-restart-darwin)
+      || darwinOnly.systemd.services ? fleet-recycler
+      || darwinOnly.systemd.services ? fleet-recycler-windows
+      || darwinOnly.systemd.services ? fleet-recycler-darwin-notify
+      || darwinOnly.systemd.sockets ? fleet-vm-restart
+      || darwinOnly.systemd.sockets ? fleet-vm-restart-windows)
+    "Darwin-only recycler does not create just the Darwin worker without a notifier"
+    ++ lib.optional (!(lib.elem "fleet-hub-darwin" (groups triple)) || lib.elem "fleet-hub-darwin" (groups darwinOnly))
+    "hub needs the Darwin supplementary group exactly when enableDarwinProxy is true"
+    ++ lib.optional (!(lib.elem "fleet-hub-darwin" triple.users.users.fleet-hub.extraGroups))
+    "hub user is not in the Darwin proxy group"
+    ++ lib.optional (failedAssertions (evalDarwinRecycler {fleetHub = darwinHubFixture;})
+      != [
+        "services.fleetHub: enableDarwinProxy = true requires services.fleetDarwinProxy.enable = true."
+      ]) "hub does not reject Darwin proxy group access without the proxy enabled"
+    ++ checkHubMaps triple ["fleet-darwin" "fleet-linux" "fleet-windows"]
+    ++ checkHubMaps darwinOnly ["fleet-darwin"]
+    ++ lib.optional (!rejects (evalDarwinRecycler {fleetRecycler.darwin.unit = "other.service";}).services.fleetRecycler.darwin.unit)
+    "Darwin recycler accepts an override of its fixed unit"
+    ++ lib.concatMap (workerId: let
+      cfg = evalDarwinRecycler {
+        fleetRecycler =
+          linux
+          // {
+            inherit windows;
+            darwin = {
+              enable = true;
+              inherit workerId;
+            };
+          };
+      };
+    in
+      lib.optional (failedAssertions cfg == []) "Darwin recycler does not reject duplicate workerId ${workerId}")
+    ["fleet-linux" "fleet-windows"];
+
   # Evaluate the real amd-ws host module and Fleet services, not the whole
   # desktop or its private inputs. Only the surrounding NixOS options needed
   # to observe Fleet outputs are stubbed.
@@ -880,6 +1280,7 @@
     capabilitiesOverride ? {},
     provisioned ? true,
     windowsOverrides ? {},
+    darwinVm ? null,
     windowsService ? (hostOverrides.windowsWorker or true),
   }:
     (lib.evalModules {
@@ -896,27 +1297,29 @@
                 // capabilitiesOverride;
               packages.${pkgs.stdenv.hostPlatform.system}.fleet-runtime = pkgs.hello;
             };
-          nix-secrets = {
-            sandboxvm.name = "agent-fixture";
-            sandboxvmFleet = {
-              name = "fleet-linux-fixture";
-              guestAddress = "192.0.2.10";
-              inherit (windowsVm) sshHostPublicKey;
-            };
-            sandboxvmFleetWindows =
-              if provisioned
-              then
-                removeAttrs windowsVm ["fleetWindows"]
-                // windowsVm.fleetWindows
-                // {
-                  name = "fleet-windows";
-                  readyTimeoutSec = 220;
-                }
-                // windowsOverrides
-              else null;
-            tlamini.sshHostPublicKey = windowsVm.sshHostPublicKey;
-            fleetVertexProject = "fixture-project";
-          };
+          nix-secrets =
+            {
+              sandboxvm.name = "agent-fixture";
+              sandboxvmFleet = {
+                name = "fleet-linux-fixture";
+                guestAddress = "192.0.2.10";
+                inherit (windowsVm) sshHostPublicKey;
+              };
+              sandboxvmFleetWindows =
+                if provisioned
+                then
+                  removeAttrs windowsVm ["fleetWindows"]
+                  // windowsVm.fleetWindows
+                  // {
+                    name = "fleet-windows";
+                    readyTimeoutSec = 220;
+                  }
+                  // windowsOverrides
+                else null;
+              tlamini = darwinVmHostSettings // {inherit (windowsVm) sshHostPublicKey;};
+              fleetVertexProject = "fixture-project";
+            }
+            // lib.optionalAttrs (darwinVm != null) {tlaminiDarwinVm = darwinVm;};
         };
       };
       modules = [
@@ -925,12 +1328,14 @@
             inherit pkgs lib config;
             inherit (args) inputs;
           };
-          fleetModules = [
-            ../modules/services/fleet-git-service.nix
-            ../modules/services/fleet-host-options.nix
-            ../modules/services/fleet-hub.nix
-            ../modules/services/fleet-recycler.nix
-          ];
+          fleetModules =
+            [
+              ../modules/services/fleet-git-service.nix
+              ../modules/services/fleet-host-options.nix
+              ../modules/services/fleet-hub.nix
+              ../modules/services/fleet-recycler.nix
+            ]
+            ++ [darwinProxyPath];
         in
           host // {imports = builtins.filter (path: lib.elem path fleetModules) host.imports;})
         commonStubs
@@ -1130,6 +1535,643 @@
       "amd-ws did not report exactly the Windows assertion(s) ${builtins.toJSON expected}")
     invalid;
 
+  darwinPairingSettings =
+    darwinVmSecrets
+    // {
+      tlaminiHost = "darwin-host.fixture";
+      tlaminiHostPublicKey = windowsVm.sshHostPublicKey;
+      vmctlUser = "fleet-darwin-vmctl";
+      relayUser = "fleet-darwin-relay";
+      guestUser = "test-guest";
+      readyTimeoutSec = 220;
+    };
+  amdWsDarwinViolations = let
+    darwinVm = darwinPairingSettings;
+    base = {
+      inherit darwinVm;
+      hostOverrides = {
+        tlamini = true;
+        windowsWorker = false;
+        windowsWorkspaceTools = false;
+      };
+      capabilitiesOverride = {
+        llmProxy = true;
+        darwinWorker = true;
+        perWorkerRecyclerUids = true;
+      };
+    };
+    fixture = on: args: let
+      merged = lib.recursiveUpdate (base
+        // {
+          hostOverrides = base.hostOverrides // {darwinWorker = on;};
+        }) (removeAttrs args ["omitCapability" "omitDarwinField"]);
+    in
+      evalAmdWs (merged
+        // {
+          darwinVm =
+            if args ? omitDarwinField
+            then removeAttrs merged.darwinVm [args.omitDarwinField]
+            else merged.darwinVm;
+          capabilitiesOverride = removeAttrs merged.capabilitiesOverride (lib.optional (args ? omitCapability) args.omitCapability);
+        });
+    checkedIn = evalAmdWs (base // {darwinVm = null;});
+    optedIn = fixture true {};
+    workerName = "fleet-darwin";
+    workersById = cfg: id:
+      builtins.filter (worker: worker.workerId == id)
+      (builtins.fromJSON (builtins.unsafeDiscardStringContext cfg.services.fleetHub.workersJson.text));
+    checkCanary = label: cfg:
+      lib.optional (map (worker: worker.isolationProfile or null) (workersById cfg "tlamini") != ["darwin-canary-user"])
+      "amd-ws ${label} does not retain the separate tlamini bare-metal canary";
+    workerKey = "fleet-darwin-worker-key";
+    vmctlKey = "fleet-darwin-vmctl-key";
+    relayKey = "fleet-darwin-relay-key";
+    hubKeys = optedIn.services.fleetHub.sshKeyFiles;
+    secrets = optedIn.sops.secrets;
+    proxy = optedIn.services.fleetDarwinProxy;
+    pairedVm =
+      (evalDarwinVm {
+        enable = true;
+        inputs = mkDarwinVmInputs {vm = darwinVm;};
+      }).config;
+    optedInWorkers = workersById optedIn workerName;
+    worker =
+      if lib.length optedInWorkers == 1
+      then builtins.head optedInWorkers
+      else {};
+    invalid =
+      {
+        "null worker public key" = {
+          args.darwinVm.workerPublicKey = null;
+          identifies = ["workerPublicKey"];
+        };
+        "invalid worker public key" = {
+          args.darwinVm.workerPublicKey = "ssh-rsa AAAA";
+          identifies = ["workerPublicKey"];
+        };
+        "missing VM inputs" = {
+          args.darwinVm = null;
+          exact = "amd-ws: enableFleetDarwin needs inputs.nix-secrets.tlaminiDarwinVm.";
+        };
+        "bad host" = {
+          args.darwinVm.tlaminiHost = "-bad host";
+          identifies = ["tlaminiHost" "hostAlias"];
+        };
+        "non-ed25519 host public key" = {
+          args.darwinVm.tlaminiHostPublicKey = "ssh-rsa AAAA";
+          identifies = ["tlaminiHostPublicKey" "hostPublicKey"];
+        };
+        "bad VM-control user" = {
+          args.darwinVm.vmctlUser = "-bad";
+          identifies = ["vmctlUser"];
+        };
+        "bad relay user" = {
+          args.darwinVm.relayUser = "-bad";
+          identifies = ["relayUser"];
+        };
+        "bad guest user" = {
+          args.darwinVm.guestUser = "-bad";
+          identifies = ["guestUser"];
+        };
+        "shared VM-control / relay user" = {
+          args.darwinVm.vmctlUser = darwinVm.relayUser;
+          identifies = ["vmctlUser" "relayUser"];
+        };
+        "different valid VM-control user" = {
+          args.darwinVm.vmctlUser = "test-vmctl";
+          identifies = ["vmctlUser"];
+        };
+        "different valid relay user" = {
+          args.darwinVm.relayUser = "test-relay";
+          identifies = ["relayUser"];
+        };
+        "under-budget startup timeout" = {
+          args.darwinVm.readyTimeoutSec = 9;
+          identifies = ["readyTimeoutSec"];
+        };
+        "non-integer startup timeout" = {
+          args.darwinVm.readyTimeoutSec = 20.5;
+          identifies = ["readyTimeoutSec"];
+        };
+        "over-budget startup timeout" = {
+          args.darwinVm.readyTimeoutSec = 221;
+          identifies = ["readyTimeoutSec"];
+        };
+        "no Darwin capability" = {
+          args.omitCapability = "darwinWorker";
+          identifies = ["darwinWorker" "darwin-shareless-vm"];
+        };
+        "no per-worker UID capability" = {
+          args.capabilitiesOverride.perWorkerRecyclerUids = false;
+          identifies = ["perWorkerRecyclerUids" "FLEET_RECYCLER_UIDS"];
+        };
+        "autoRecycle disabled" = {
+          args.hostOverrides.autoRecycle = false;
+          identifies = ["autoRecycle"];
+        };
+      }
+      // lib.genAttrs ["workerPublicKey" "vmctlAuthorizedKey" "relayAuthorizedKey"] (field: {
+        args.omitDarwinField = field;
+        identifies = [field];
+      })
+      // lib.genAttrs darwinForbiddenRoles (role: {
+        args.darwinVm.workerPublicKey = (lib.concatStringsSep " " (lib.take 2 (lib.splitString " " darwinVmKeys.${role}))) + " retagged";
+        exact = "tlaminiDarwinVm.workerPublicKey is required: an ssh-ed25519 public key that differs from the vmctl, relay, agent, admin and fleet-worker keys.";
+      });
+  in
+    lib.optional (checkedIn.fleet.host.darwinWorker != false) "amd-ws enables Darwin worker in the checked-in host"
+    ++ lib.optional (workersById checkedIn workerName != []) "amd-ws registers a Darwin VM worker when opted out"
+    ++ lib.optional (checkedIn.systemd.services ? ${darwinProxyName} || checkedIn.systemd.services ? fleet-recycler-darwin)
+    "amd-ws defines a Darwin VM unit or recycler when opted out"
+    ++ lib.optional ((checkedIn.services.fleetHub.enableDarwinProxy or null) != false) "amd-ws grants the Darwin proxy group when opted out"
+    ++ lib.optional (failedAssertions checkedIn != []) "amd-ws fails an assertion with checked-in Darwin opt-out and no VM inputs"
+    ++ lib.optional (failedAssertions (fixture false {darwinVm = "not-a-VM-record";}) != [])
+    "amd-ws evaluates malformed Darwin VM inputs despite opt-out"
+    ++ checkCanary "opt-out" checkedIn
+    ++ checkCanary "opt-in" optedIn
+    ++ map (message: "amd-ws Darwin opt-in failed an assertion: ${message}") (failedAssertions optedIn)
+    ++ lib.optional (lib.length optedInWorkers != 1) "amd-ws does not register exactly one fleet-darwin VM worker when opted in"
+    ++ requireFields "amd-ws Darwin worker" {
+      platform = "darwin";
+      isolationProfile = "darwin-shareless-vm";
+      toolProfile = "none";
+    }
+    worker
+    ++ requireFields "amd-ws Darwin worker SSH" {
+      hostAlias = "fleet-darwin";
+      knownHostsFile = darwinKnownHosts;
+      identityFile = "/run/credentials/fleet-hub.service/${workerKey}";
+      sshBin = builtins.unsafeDiscardStringContext (toString proxy.sshBin);
+      user = darwinVm.guestUser;
+      remoteCommand = ["pi-worker-shim" "--stdio" "--darwin-vm"];
+    } (worker.ssh or {})
+    ++ requireFields "amd-ws Darwin worker-key binding" {
+      darwinExpectedWorkerPublicKey = darwinVmKeys.darwinWorker;
+      inherit darwinForbiddenPublicKeys;
+    }
+    optedIn.services.fleetHub
+    ++ lib.optional ((hubKeys.${workerKey} or null) != "/run/secrets/${workerKey}") "amd-ws hub lacks the Darwin guest worker credential"
+    ++ lib.concatMap (name:
+      lib.optional (hubKeys ? ${name} || lib.elem "/run/secrets/${name}" (builtins.attrValues hubKeys))
+      "amd-ws exposes proxy-only credential ${name} to the hub") [vmctlKey relayKey]
+    ++ lib.concatMap (name:
+      requireFields "amd-ws secret ${name}" {
+        owner = "root";
+        group = "root";
+        mode = "0400";
+        restartUnits = [];
+      } (secrets.${name} or {})) [workerKey vmctlKey relayKey]
+    ++ requireFields "amd-ws Darwin proxy wiring" {
+      enable = true;
+      hostAlias = darwinVm.tlaminiHost;
+      hostPublicKey = darwinVm.tlaminiHostPublicKey;
+      inherit (darwinVm) vmctlUser relayUser guestUser readyTimeoutSec workerPublicKey;
+      vmctlKeyFile = "/run/secrets/${vmctlKey}";
+      relayKeyFile = "/run/secrets/${relayKey}";
+    }
+    proxy
+    ++ lib.optional (failedAssertions pairedVm != []) "tlamini rejects the shared amd-ws Darwin VM record"
+    ++ lib.optional (lib.sort builtins.lessThan pairedVm.users.knownUsers != lib.sort builtins.lessThan [proxy.vmctlUser proxy.relayUser])
+    "amd-ws proxy SSH accounts do not match the accounts provisioned on tlamini"
+    ++ lib.optional (!(optedIn.services.fleetRecycler.darwin.enable or false)) "amd-ws does not enable Darwin recycling when opted in"
+    ++ lib.optional (!(optedIn.systemd.services ? ${darwinProxyName}) || !(optedIn.systemd.services ? fleet-recycler-darwin))
+    "amd-ws opt-in does not generate both Darwin units"
+    ++ lib.optional (!(optedIn.services.fleetHub.enableDarwinProxy or false)) "amd-ws does not enable Darwin proxy access for the hub"
+    ++ lib.concatMap (label: let
+      test = invalid.${label};
+      inherit (test) args;
+      errors = failedAssertions (fixture true args);
+      identifiesFailure = message:
+        if test ? exact
+        then message == test.exact
+        else lib.any (name: lib.hasInfix (lib.toLower name) (lib.toLower message)) test.identifies;
+    in
+      lib.optional (failedAssertions (fixture false args) != []) "amd-ws runs Darwin-only assertions when opted out (${label})"
+      ++ lib.optional (!(lib.any identifiesFailure errors)) "amd-ws lacks a targeted Darwin assertion for ${label}")
+    (builtins.attrNames invalid);
+
+  # Exercise the real nix-darwin module, but never activate it on the Linux runner.
+  darwinVmPath = ./tlamini-fleet-darwin-vm.nix;
+  darwinVmSource = ./sandboxvm/darwin;
+  darwinVmFiles = [
+    "net-sink-exec.c"
+    "vsock-connect.c"
+    "vsock-sshd-bridge.c"
+    "fleet-darwin-adapt.sh"
+    "fleet-darwin-boot.sh"
+    "fleet-darwin-seal.sh"
+  ];
+  darwinVmKeys = {
+    # Disposable public test keys; no production input is loaded.
+    darwinWorker = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO93+9FQ9LkZCKJFwG0F/Lr3Uw52pZ1+vXDe0ofMcaIW darwin-worker-unit-fixture";
+    agent = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG9LypPynvw1PvH/KtzMb/LrsCV2UMZZtdmgoohjrbuF agent-unit-fixture";
+    admin = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEnHQQuNuuo0/T4M/XFX4FcylNHpSkW8EsJusNRy/WzR admin-unit-fixture";
+    worker = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ8JX4SEjmhpuCdspXvD+FHVZfUl/AgDjitS/qRnjogT worker-unit-fixture";
+    vmctl = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIICGv6HIymnsWYcV1q/CBwt2kz+z3nL7BZIajJIhwq4i vmctl-unit-fixture";
+    relay = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAP/IrwtWFltn6zykl0i33RkB2vQ5elCurGJhSnvjPt3 relay-unit-fixture";
+  };
+  darwinForbiddenRoles = ["vmctl" "relay" "agent" "admin" "worker"];
+  darwinForbiddenPublicKeys = map (role: darwinVmKeys.${role}) darwinForbiddenRoles;
+  darwinVmHostSettings = {
+    authorizedKey = darwinVmKeys.agent;
+    adminAuthorizedKey = darwinVmKeys.admin;
+    fleetWorkerAuthorizedKey = darwinVmKeys.worker;
+    agentUid = 502;
+    fleetWorkerUid = 531;
+  };
+  darwinVmSecrets = {
+    workerPublicKey = darwinVmKeys.darwinWorker;
+    vmctlAuthorizedKey = darwinVmKeys.vmctl;
+    relayAuthorizedKey = darwinVmKeys.relay;
+  };
+  # Match the worker shell fixture's macOptions, not the Linux option stub.
+  darwinVmOptions.options = {
+    inherit (commonStubs.options) assertions;
+    users.knownUsers = listOption types.str;
+    users.users = option (types.lazyAttrsOf types.raw) {};
+    environment.etc = option (types.lazyAttrsOf types.raw) {};
+    environment.systemPackages = commonStubs.options.environment.systemPackages;
+    system.activationScripts.preActivation.text = option types.lines "";
+    system.activationScripts.postActivation.text = option types.lines "";
+  };
+  mkDarwinVmInputs = {
+    vm ? darwinVmSecrets,
+    tlamini ? darwinVmHostSettings,
+    old ? false,
+  }: {
+    nix-secrets = {inherit tlamini;} // lib.optionalAttrs (vm != null) {tlaminiDarwinVm = vm;};
+    pi-config =
+      {
+        outPath = ./.;
+        packages.${pkgs.stdenv.hostPlatform.system}.fleet-runtime = mockFleetRuntime;
+      }
+      // lib.optionalAttrs (!old) {fleetCapabilities.darwinWorker = true;};
+  };
+  runtimeTreeFixture = pkgs.runCommand "darwin-runtime-tree-fixture" {} ''
+    mkdir -p "$out/bin" "$out/share/pi-config/fleet/worker-shim" "$out/share/pi-config/fleet/cli" \
+      "$out/share/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle"
+    printf 'runtime fixture\n' > "$out/bin/bun"
+    touch "$out/share/pi-config/fleet/worker-shim/main.ts" "$out/share/pi-config/fleet/cli/bunfig.toml" \
+      "$out/share/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+  '';
+  evalDarwinVm = {
+    inputs ? mkDarwinVmInputs {},
+    enable ? null,
+    testPkgs ? pkgs,
+  }:
+    lib.evalModules {
+      specialArgs = {
+        inherit inputs;
+        pkgs = testPkgs;
+      };
+      modules =
+        [darwinVmOptions darwinVmPath]
+        ++ lib.optional (enable != null) {fleet.tlaminiDarwinVm.enable = enable;};
+    };
+  darwinVmDefault = evalDarwinVm {inputs = {};};
+  darwinVmEnabled = (evalDarwinVm {enable = true;}).config;
+  darwinVmCustom =
+    (evalDarwinVm {
+      enable = true;
+      inputs = mkDarwinVmInputs {
+        vm =
+          darwinVmSecrets
+          // {
+            vmctlUid = 501;
+            relayUid = 540;
+            vmUser = "_custom-vm.1";
+            guestUser = "u1234567890123456789012345678901";
+            stateDir = "/var/lib/fleet-darwin-alt";
+          };
+        tlamini = removeAttrs darwinVmHostSettings ["fleetWorkerAuthorizedKey"];
+      };
+    }).config;
+  darwinVmOffViolations = label: cfg:
+    lib.optional (cfg.users.knownUsers != [] || cfg.users.users != {}) "${label}: adds users"
+    ++ lib.optional (cfg.environment.etc != {}) "${label}: adds sshd/other etc files"
+    ++ lib.optional (cfg.environment.systemPackages != []) "${label}: adds packages"
+    ++ lib.optional (cfg.system.activationScripts.preActivation.text != "" || cfg.system.activationScripts.postActivation.text != "")
+    "${label}: adds activation text"
+    ++ lib.optional (failedAssertions cfg != []) "${label}: fails an assertion";
+  darwinVmOnViolations = label: uids: cfg:
+    lib.optional (failedAssertions cfg != []) "${label}: valid configuration fails an assertion"
+    ++ lib.concatMap (role: let
+      name = "fleet-darwin-${role}";
+      account = cfg.users.users.${name} or {};
+      keys = account.openssh.authorizedKeys.keys or [];
+      keyMatch =
+        if builtins.length keys == 1
+        then
+          builtins.match
+          "restrict,command=\"[^\"[:cntrl:]]+\" (ssh-ed25519 [A-Za-z0-9+/]+)([ \t]+[^\r\n]*)?" (builtins.head keys)
+        else null;
+      expectedKey = lib.concatStringsSep " " (lib.take 2 (lib.splitString " " darwinVmKeys.${role}));
+    in
+      lib.optional (!(lib.elem name cfg.users.knownUsers)) "${label}: ${name} is not a known user"
+      ++ requireFields ("${label}: " + name) {
+        uid = uids.${role};
+        gid = 20;
+        isHidden = true;
+      }
+      account
+      ++ lib.optional (keyMatch == null || builtins.head keyMatch != expectedKey)
+      "${label}: ${name} lacks the sole forced-command restricted fixture key") ["vmctl" "relay"]
+    ++ lib.concatMap (package:
+      lib.optional
+      (!(lib.any (p: lib.getName p == package) cfg.environment.systemPackages))
+      "${label}: missing ${package} system package") ["fleet-darwin-build-fleetrt" "fleet-darwin-seal"];
+  invalidDarwinVmFields = {
+    workerPublicKey =
+      [null "ssh-rsa AAAA" "ssh-ed25519 AAAA"]
+      ++ map (role:
+        (lib.concatStringsSep " " (lib.take 2 (lib.splitString " " darwinVmKeys.${role}))) + " retagged")
+      darwinForbiddenRoles;
+    vmctlAuthorizedKey = ["ssh-rsa AAAA" "ssh-ed25519 AAAA" null (darwinVmKeys.vmctl + "\n")];
+    relayAuthorizedKey = ["ssh-rsa AAAA" "ssh-ed25519 AAAA" null (darwinVmKeys.relay + "\r\n")];
+    vmctlUid = [500 501.5 "504" 502 531 505];
+    relayUid = [500 501.5 "505" 502 531 504];
+    vmUser = ["" "root" "agent" "terrencelam" "fleet-worker" "fleet-darwin-vmctl" "fleet-darwin-relay" "Uppercase" "has space" "bad;name" "u12345678901234567890123456789012" 1];
+    guestUser = ["" "root" "Uppercase" "has space" "bad;name" "u12345678901234567890123456789012" 1];
+    vmctlUser = ["test-vmctl" null];
+    relayUser = ["test-relay" null];
+    stateDir = ["relative/path" "/nix/store" "/nix/store/fleet-darwin-fixture" "/nix/store-sibling/fleet-darwin-fixture" "/tmp/x" "/var/lib/../x" "/var/lib/./x" "/var/lib/a/b" ("/var/lib/" + lib.concatStrings (lib.replicate 48 "a")) 1];
+  };
+  invalidDarwinVm =
+    [
+      {
+        label = "missing workerPublicKey";
+        args.vm = removeAttrs darwinVmSecrets ["workerPublicKey"];
+      }
+      {
+        label = "missing pi-config darwinWorker capability";
+        args.old = true;
+      }
+      {
+        label = "missing VM secrets record";
+        args.vm = null;
+      }
+      {
+        label = "non-record VM secrets";
+        args.vm = "not a record";
+      }
+    ]
+    ++ lib.concatMap (role: let
+      field = "${role}AuthorizedKey";
+      other =
+        if role == "vmctl"
+        then "relay"
+        else "vmctl";
+    in
+      [
+        {
+          label = "missing ${field}";
+          args.vm = removeAttrs darwinVmSecrets [field];
+        }
+      ]
+      ++ map (reused: {
+        label = "reused ${reused} key as ${field} (different comment)";
+        args.vm =
+          darwinVmSecrets
+          // {
+            ${field} = lib.concatStringsSep " " (lib.take 2 (lib.splitString " " darwinVmKeys.${reused})) + " renamed-fixture";
+          };
+      }) [other "agent" "admin" "worker"]) ["vmctl" "relay"]
+    ++ lib.concatMap (field:
+      lib.imap1 (idx: value: {
+        label = "invalid ${field} case ${toString idx}";
+        args.vm = darwinVmSecrets // {${field} = value;};
+      })
+      invalidDarwinVmFields.${field}) (builtins.attrNames invalidDarwinVmFields);
+  tlaminiDarwinVmViolations =
+    lib.optional (darwinVmDefault.options.fleet.tlaminiDarwinVm.enable.type.name
+      != "bool"
+      || darwinVmDefault.config.fleet.tlaminiDarwinVm.enable != false)
+    "fleet.tlaminiDarwinVm.enable must be a boolean defaulting to false"
+    ++ darwinVmOffViolations "default-off Darwin VM (no inputs)" darwinVmDefault.config
+    ++ darwinVmOffViolations "explicitly disabled Darwin VM (valid inputs)" (evalDarwinVm {enable = false;}).config
+    ++ darwinVmOnViolations "Darwin VM with defaults" {
+      vmctl = 504;
+      relay = 505;
+    }
+    darwinVmEnabled
+    ++ darwinVmOnViolations "Darwin VM with overrides" {
+      vmctl = 501;
+      relay = 540;
+    }
+    darwinVmCustom
+    ++ lib.concatMap ({
+      label,
+      args,
+      exact ? null,
+    }: let
+      inputs = mkDarwinVmInputs args;
+      errors =
+        failedAssertions
+        (evalDarwinVm {
+          inherit inputs;
+          enable = true;
+        }).config;
+    in
+      lib.optional (
+        if exact == null
+        then errors == []
+        else errors != exact
+      )
+      "Darwin VM did not fail the expected assertion(s) for ${label}"
+      ++ darwinVmOffViolations "disabled Darwin VM with ${label}"
+      (evalDarwinVm {
+        inherit inputs;
+        enable = false;
+      }).config)
+    invalidDarwinVm;
+
+  darwinVmBuildScript = stateDir: let
+    inputs = mkDarwinVmInputs {vm = darwinVmSecrets // {inherit stateDir;};};
+    cfg =
+      (evalDarwinVm {
+        enable = true;
+        inputs = inputs // {pi-config = inputs.pi-config // {lib.mkFleetDarwinRuntime = _: {tree = runtimeTreeFixture;};};};
+        testPkgs = pkgs // {stdenv = pkgs.stdenv // {hostPlatform = pkgs.stdenv.hostPlatform // {isDarwin = true;};};};
+      }).config;
+  in "${lib.findFirst (p: lib.getName p == "fleet-darwin-build-fleetrt") null cfg.environment.systemPackages}/bin/fleet-darwin-build-fleetrt";
+  darwinVmActivation = cfg: vmUser: stateDir: {
+    inherit vmUser;
+    inherit (darwinPairingSettings) guestUser;
+    pre = cfg.system.activationScripts.preActivation.text;
+    post = cfg.system.activationScripts.postActivation.text;
+    allow = cfg.environment.etc."ssh/sshd_config.d/052-fleet-darwin-vm.conf".text or "";
+    matches = cfg.environment.etc."ssh/sshd_config.d/901-fleet-darwin-vm.conf".text or "";
+    buildScript = darwinVmBuildScript stateDir;
+    runtimeTree = runtimeTreeFixture;
+  };
+  darwinVmManifest = pkgs.writeText "fleet-darwin-vm-invariant.json" (builtins.toJSON [
+    (darwinVmActivation darwinVmEnabled "fleet-vm" "/var/lib/fleet-darwin")
+    (darwinVmActivation darwinVmCustom "_custom-vm.1" "/var/lib/fleet-darwin-alt")
+  ]);
+  darwinTools = pkgs.runCommand "fleet-darwin-behavior-stubs" {} ''
+    mkdir -p "$out/bin"
+    for tool in id dscl stat ls lockf cp chown install hdiutil launchctl sudo net-sink-exec tart \
+      vsock-connect vsock-sshd-bridge diskutil plutil mount ifconfig netstat sync chmod mv dseditgroup visudo; do
+      { printf '#!%s/bin/python3\n' ${pkgs.python3}; cat ${./fixtures/pi-config-darwin/darwin-tools.py}; } > "$out/bin/$tool"
+      chmod 0755 "$out/bin/$tool"
+    done
+  '';
+  # Inspect effective directive blocks and the actual staged sudoers content;
+  # do not execute privileged activation or guest commands on the Linux runner.
+  checkDarwinVm = pkgs.writeText "check-fleet-darwin-vm.cjs" ''
+    const assert = require("node:assert/strict");
+    const fs = require("node:fs");
+    const { spawnSync } = require("node:child_process");
+    const accounts = ["fleet-darwin-vmctl", "fleet-darwin-relay"];
+    const sudoers = "/etc/sudoers.d/fleet-darwin-vm";
+    const code = text => text.replace(/\\\n/g, " ").split("\n")
+      .map(line => line.trim()).filter(line => line && !line.startsWith("#"));
+    const words = line => line.split(/\s+/);
+    function checkSsh(allow, matches) {
+      let global = true;
+      const granted = [];
+      for (const [directive, ...args] of code(allow).map(words)) {
+        if (/^match$/i.test(directive)) global = false;
+        if (global && /^allowusers$/i.test(directive)) granted.push(...args);
+      }
+      assert.deepEqual(granted.sort(), accounts.toSorted(), "052: exact VM accounts must be granted globally");
+      const blocks = new Map();
+      let active;
+      const lines = code(matches).map(words);
+      assert.equal(lines.at(-1)?.join(" ").toLowerCase(), "match all", "901 must end with Match all");
+      for (const [directive, ...args] of lines.slice(0, -1)) {
+        if (/^match$/i.test(directive)) {
+          assert.ok(args.length === 2 && /^user$/i.test(args[0]) && accounts.includes(args[1]),
+            "901 must have separate per-account Match User blocks");
+          assert.ok(!blocks.has(args[1]), "901 has a duplicate account block");
+          active = new Map();
+          blocks.set(args[1], active);
+        } else {
+          assert.ok(active, "901 has an unexpected pre-Match directive");
+          const key = directive.toLowerCase();
+          assert.ok(!active.has(key), "901 has duplicate directives in an account block");
+          active.set(key, args.join(" "));
+        }
+      }
+      for (const account of accounts) {
+        const block = blocks.get(account);
+        assert.ok(block, "901: missing Match for " + account);
+        for (const [key, value] of Object.entries({ permittty: "no", permituserrc: "no", disableforwarding: "yes" })) {
+          assert.equal(block.get(key)?.toLowerCase(), value, account + ": incorrect or missing " + key);
+        }
+        const cmd = block.get("forcecommand");
+        assert.ok(cmd && !/^(?:none|internal-sftp)(?:\s|$)/i.test(cmd), account + ": missing forced helper command");
+        const max = block.get("maxsessions");
+        assert.ok(/^\d+$/.test(max) && Number(max) > 0 && Number(max) <= 2147483647,
+          account + ": missing positive bounded OpenSSH MaxSessions");
+      }
+    }
+    // Recognize a literal store source or a staged here-document; allow shell
+    // quoting, command paths and flag ordering without executing postActivation.
+    const shellWords = line => (line.match(/"[^"]*"|'[^']*'|[^\s"';]+/g) || [])
+      .map(word => word.replace(/^["']|["']$/g, ""));
+    const commandIndex = (args, name) => args.findIndex(arg => arg.split("/").at(-1) === name);
+    function checkSudo(post, vmUser) {
+      const lines = code(post);
+      const installs = lines.map((line, index) => {
+        const args = shellWords(line);
+        const cmd = commandIndex(args, "install");
+        return { index, args: cmd >= 0 ? args.slice(cmd + 1) : [] };
+      }).filter(({ args }) => args.includes(sudoers));
+      assert.equal(installs.length, 1, "postActivation must install the exact VM sudoers file once");
+      const { args, index } = installs[0];
+      const option = flag => args[args.indexOf(flag) + 1];
+      assert.ok(args.includes("-m") && /^0?440$/.test(option("-m")), "sudoers install mode must be 0440");
+      assert.ok(args.includes("-o") && option("-o") === "root", "sudoers must be installed as root");
+      assert.ok(args.includes("-g") && option("-g") === "wheel", "sudoers must be installed as wheel");
+      const staged = args[args.indexOf(sudoers) - 1];
+      assert.ok(staged && staged !== sudoers, "sudoers must be staged before install");
+      assert.ok(lines.slice(0, index).some(line => {
+        const args = shellWords(line);
+        const cmd = commandIndex(args, "visudo");
+        const cf = args.indexOf("-cf");
+        return cmd >= 0 && cf > cmd && args[cf + 1] === staged;
+      }), "visudo -cf must validate the same staged sudoers file before installation");
+      let source = staged;
+      const name = staged.match(/^\$\{?(\w+)\}?$/)?.[1];
+      if (name) {
+        const assignment = lines.slice(0, index).find(line => line.startsWith(name + "="));
+        source = assignment?.slice(name.length + 1).replace(/^["']|["']$/g, "");
+      }
+      let policy;
+      if (source?.startsWith("/nix/store/")) {
+        policy = fs.readFileSync(source, "utf8");
+      } else {
+        for (let i = 0; i < index; i++) {
+          const here = lines[i].match(/<<-?\s*["']?(\w+)/);
+          const redirect = lines[i].match(/(^|\s)>\s*("[^"]+"|'[^']+'|[^\s]+)/);
+          if (here && redirect && shellWords(redirect[2])[0] === staged) {
+            const end = lines.indexOf(here[1], i + 1);
+            assert.ok(end > i && end < index, "unterminated staged sudoers here-document");
+            policy = lines.slice(i + 1, end).join("\n");
+            break;
+          }
+        }
+      }
+      assert.ok(policy, "cannot locate the staged sudoers policy in postActivation");
+      const grants = code(policy);
+      assert.ok(!/^\s*[@#]include/m.test(policy), "sudoers policy must not include other rules");
+      assert.equal(grants.length, accounts.length, "sudoers must contain only the two exact VM rules");
+      return accounts.map((account, i) => {
+        const runAs = i === 0 ? "root" : vmUser;
+        const helper = i === 0 ? "vmctl-root" : "vsock-relay";
+        const rule = grants.find(line => line.startsWith(account + " "));
+        const m = rule?.match(/^\S+\s+ALL\s*=\s*\(\s*([^\s:)]+)\s*\)\s*NOPASSWD:\s*(\/nix\/store\/[^\s,]+)\s+""$/);
+        assert.ok(m && m[1] === runAs && (m[2].endsWith("/bin/" + helper) || m[2].endsWith("-" + helper)),
+          account + ": expected sole exact zero-argument NOPASSWD sudo rule for " + runAs + " " + helper);
+        return m[2];
+      });
+    }
+    const checked = new Set();
+    const helpers = [];
+    for (const { allow, matches, pre, post, vmUser, buildScript } of JSON.parse(fs.readFileSync(process.argv[2]))) {
+      checkSsh(allow, matches);
+      const preflight = code(pre).join("\n");
+      for (const account of [...accounts, vmUser]) {
+        assert.ok(new RegExp("(?:^|[^\\w.-])" + account.replaceAll(".", "\\.") + "(?:$|[^\\w.-])", "m").test(preflight),
+          "preActivation does not reference " + account);
+      }
+      assert.match(preflight, /\bUniqueID\b|\bdscacheutil\b.*\buid\b/, "preActivation missing UID ownership lookup");
+      assert.match(preflight, /\badmin\b/, "preActivation missing admin group check");
+      assert.match(preflight, /\b(?:dseditgroup|dsmemberutil)\b|\bid\b[^\n]*\s-[a-zA-Z]*[Gn]/, "preActivation missing group membership lookup");
+      const commands = checkSudo(post, vmUser);
+      helpers.push(commands);
+      for (const script of [...commands, buildScript]) {
+        if (checked.has(script)) continue;
+        checked.add(script);
+        for (const [tool, flags] of [["bash", ["-n"]], ["shellcheck", []]]) {
+          const result = spawnSync(tool, [...flags, script], { stdio: "inherit" });
+          assert.equal(result.status, 0, tool + " failed for generated " + script.split("/").at(-1));
+        }
+      }
+    }
+    fs.writeFileSync(process.argv[3], JSON.stringify(helpers));
+  '';
+
+  # Resolve the executable of a systemd command while preserving the build
+  # dependency on the command or its script. NixOS script/postStop shorthands
+  # are also supported by inspecting the exact shell text they would emit.
+  commandExecutable = command: let
+    args = execWords command;
+  in
+    builtins.appendContext (builtins.head args) (builtins.getContext (toString command));
+  darwinProxyScript =
+    if (darwinProxyService.script or "") != ""
+    then pkgs.writeShellScript "darwin-proxy-test-start" darwinProxyService.script
+    else commandExecutable darwinProxyService.serviceConfig.ExecStart;
+  darwinCleanupCommands = lib.toList (darwinProxyService.serviceConfig.ExecStopPost or []);
+  darwinCleanupScript = pkgs.writeText "darwin-proxy-test-cleanup" (darwinProxyService.postStop or "");
+  darwinCleanupDirect = pkgs.writeText "darwin-proxy-test-exec-stop-post" (lib.concatMapStringsSep "\n" toString darwinCleanupCommands);
+  darwinCleanupArtifacts = map commandExecutable (builtins.filter (command:
+      lib.hasPrefix "${builtins.storeDir}/" (toString command)
+      && !(lib.elem (builtins.baseNameOf (commandExecutable command)) ["rm" "bash" "sh"]))
+    darwinCleanupCommands);
+  darwinPolkitRules = pkgs.writeText "darwin-recycler-polkit.js" darwinRecyclerModes.triple.security.polkit.extraConfig;
   # Read only the real generated files, as build dependencies instead of IFD.
   readinessScript = windowsConfig.systemd.services.${windowsUnit}.serviceConfig.ExecStartPost;
   hubLauncher = mode: recyclerModes.${mode}.systemd.services.fleet-hub.serviceConfig.ExecStart;
@@ -1142,6 +2184,7 @@
     const verdict = user => rules.map(rule => rule({}, {user})).find(value => value !== undefined);
     assert.equal(verdict("fleet-recycler"), polkit.Result.NO);
     assert.equal(verdict("fleet-recycler-windows"), polkit.Result.NO);
+    assert.equal(verdict("fleet-recycler-darwin"), polkit.Result.NO);
     assert.equal(verdict("unrelated-fixture"), undefined);
   '';
   expectedKnownHosts = pkgs.writeText "expected-windows-known-hosts" "192.168.83.20 ${windowsVm.sshHostPublicKey}\n";
@@ -1151,16 +2194,50 @@
     ++ declaredViolations
     ++ nonBooleanViolations
     ++ windowsCapabilityViolations
+    ++ darwinCapabilityViolations
     ++ windowsToolsCapabilityViolations
     ++ defaultViolations
     ++ amdWsWindowsViolations
+    ++ amdWsDarwinViolations
+    ++ darwinProxyViolations
     ++ socketViolations
     ++ fleetWindowsViolations
-    ++ recyclerViolations;
+    ++ recyclerViolations
+    ++ darwinHubKeyViolations
+    ++ darwinRecyclerViolations
+    ++ tlaminiDarwinVmViolations;
 in
-  pkgs.runCommand "fleet-invariants" {nativeBuildInputs = [pkgs.jq pkgs.nodejs-slim];} (
+  pkgs.runCommand "fleet-invariants" {nativeBuildInputs = [pkgs.jq pkgs.nodejs-slim pkgs.shellcheck pkgs.python3 pkgs.perl];} (
     assert lib.assertMsg (violations == [])
     "Fleet invariants violated: ${lib.concatStringsSep "; " violations}"; ''
+      missing=0
+      darwin_source=${darwinVmSource}
+      for helper in ${lib.escapeShellArgs darwinVmFiles}; do
+        if [[ ! -s "$darwin_source/$helper" ]]; then
+          echo "missing or empty machines/sandboxvm/darwin/$helper" >&2
+          missing=1
+        fi
+      done
+      if (( missing )); then exit 1; fi
+
+      for script in "$darwin_source"/*.sh; do
+        bash -n "$script"
+        shellcheck "$script"
+      done
+      for helper in net-sink-exec vsock-connect; do
+        ${pkgs.stdenv.cc}/bin/cc -O2 -Wall -Wextra -Werror "$darwin_source/$helper.c" -o "$helper"
+      done
+      ${pkgs.stdenv.cc}/bin/cc -O2 -Wall -Wextra -Werror -DRELAY_IDLE_TIMEOUT_MS=200 -DCONNECT_TIMEOUT_MS=200 \
+        "$darwin_source/vsock-connect.c" -o vsock-connect-fast
+      ${pkgs.stdenv.cc}/bin/cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -DFLEET_BRIDGE_UNIT_TEST -I "$darwin_source" \
+        ${./fixtures/pi-config-darwin/bridge-unit.c} -o bridge-unit
+      ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 python3 ${./fixtures/pi-config-darwin/check-c-helpers.py}
+      node ${checkDarwinVm} ${darwinVmManifest} vm-helpers.json
+      python3 ${./fixtures/pi-config-darwin/check-darwin-scripts.py} "$darwin_source" ${darwinVmManifest} vm-helpers.json \
+        ${darwinTools} ${pkgs.openssh} ${pkgs.perl}/bin/perl ${pkgs.openssl}/bin/openssl
+      python3 ${./fixtures/pi-config-darwin/check-proxy.py} ${proxyBehaviorManifest}
+
       for option in '-F /dev/null' 'ForwardAgent=no' 'ClearAllForwardings=yes' 'ConnectTimeout=2' 'head -c 65536'; do
         grep -Fq -- "$option" ${readinessScript} || { echo "readiness script lacks $option" >&2; exit 1; }
       done
@@ -1179,6 +2256,49 @@ in
       node ${checkPolkit} ${polkitRules}
       known_hosts=$(jq -er '.[] | select(.workerId == "fleet-windows") | .ssh.knownHostsFile' ${enabledWs.services.fleetHub.workersJson})
       cmp ${expectedKnownHosts} "$known_hosts"
+      # Validate the emitted scripts without starting systemd or connecting to a host.
+      for script in ${darwinProxyScript} ${darwinProxySsh}; do
+        bash -n "$script"
+        shellcheck "$script"
+      done
+      grep -vE '^[[:space:]]*#' ${darwinProxyScript} > darwin-proxy-code
+      grep -vE '^[[:space:]]*#' ${darwinProxySsh} > darwin-ssh-code
+      script_requires() {
+        local script=$1 pattern=$2
+        grep -Eq -- "$pattern" "$script" || { echo "$script lacks $pattern" >&2; exit 1; }
+      }
+      for option in 'StrictHostKeyChecking=yes' 'GlobalKnownHostsFile=/dev/null' \
+        'IdentitiesOnly=yes' 'PreferredAuthentications=none' 'LogLevel=DEBUG1' \
+        'INVOCATION_ID' '^[0-9a-f]{32}$' '${darwinKnownHosts}'; do
+        grep -Fq -- "$option" darwin-proxy-code || { echo "Darwin proxy script lacks $option" >&2; exit 1; }
+      done
+      script_requires darwin-proxy-code '(^|[[:space:]/])mv([[:space:]"]|$)'
+      script_requires darwin-proxy-code '(^|[[:space:]/])systemd-notify"?[[:space:]]+.*--ready([[:space:]"]|$)'
+      for option in 'ProxyCommand' '${darwinSocket}'; do
+        grep -Fq -- "$option" darwin-ssh-code || { echo "Darwin SSH wrapper lacks $option" >&2; exit 1; }
+      done
+      for script in darwin-proxy-code darwin-ssh-code; do
+        script_requires "$script" '-F[[:space:]]+"?/dev/null"?([[:space:]]|$)'
+      done
+      script_requires darwin-ssh-code '^[[:space:]]*exec[[:space:]]+([^[:space:]]*/)?ssh([[:space:]"]|$)'
+      for path in '${darwinKnownHosts}' '${darwinSocket}'; do
+        grep -Fq -- "$path" ${darwinCleanupDirect} ${darwinCleanupScript} ${lib.escapeShellArgs darwinCleanupArtifacts} \
+          || { echo "Darwin proxy ExecStopPost fails to reference $path" >&2; exit 1; }
+      done
+      grep -Eq '(^|[[:space:]/])rm([[:space:]]|$)' ${darwinCleanupDirect} ${darwinCleanupScript} ${lib.escapeShellArgs darwinCleanupArtifacts}
+
+      check_uid_map() {
+        local launcher=$1 expected=$2 actual
+        actual=$(env -u FLEET_RECYCLER_UID -u FLEET_RECYCLER_UIDS "$launcher") \
+          || { echo "Darwin recycler hub launcher failed with fixture UID lookup" >&2; exit 1; }
+        if [[ $(tr ',' '\n' <<< "$actual" | sort) != "$expected" ]]; then
+          echo "Darwin recycler launcher exported an incorrect worker-to-UID map" >&2
+          exit 1
+        fi
+      }
+      check_uid_map ${darwinRecyclerModes.triple.systemd.services.fleet-hub.serviceConfig.ExecStart} $'fleet-darwin=4103\nfleet-linux=4101\nfleet-windows=4102'
+      check_uid_map ${darwinRecyclerModes.darwinOnly.systemd.services.fleet-hub.serviceConfig.ExecStart} 'fleet-darwin=4103'
+      node ${checkPolkit} ${darwinPolkitRules}
       touch "$out"
     ''
   )

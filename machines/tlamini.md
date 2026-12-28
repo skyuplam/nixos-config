@@ -1,8 +1,9 @@
 # tlamini: headless Mac Mini M1 agent runner
 
 A dedicated, bare-metal Mac Mini M1 (16 GB RAM, 512 GB SSD) that runs the pi
-coding agent directly, with no Tart VM. It is managed with nix-darwin and
-deployed remotely from the MacBook (`macbook-pro-m2`).
+coding agent directly. It is managed with nix-darwin and deployed remotely from
+the MacBook (`macbook-pro-m2`). The Mac Mini can also host the default-off
+[Fleet Darwin Tart VM](sandboxvm/darwin/README.md).
 
 | Piece | Where |
 |---|---|

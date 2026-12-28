@@ -18,6 +18,7 @@
   enableFleetArtifacts = config.fleet.host.artifacts;
   enableFleetWindows = config.fleet.host.windowsWorker;
   enableFleetWindowsTools = config.fleet.host.windowsWorkspaceTools;
+  enableFleetDarwin = config.fleet.host.darwinWorker;
 
   # `repoId` to host directory, from the private input so that no local path is
   # checked in here.
@@ -52,6 +53,49 @@
   fleetWindowsUserValid =
     builtins.isString fleetWindowsUser
     && builtins.match "[a-z_][a-z0-9_.-]{0,63}" fleetWindowsUser != null;
+
+  # Read only while the Darwin worker is on. A value of the wrong type becomes
+  # one the assertions below reject, instead of aborting evaluation.
+  fleetDarwinVm = inputs.nix-secrets.tlaminiDarwinVm or null;
+  fleetDarwinField = name: default:
+    if builtins.isAttrs fleetDarwinVm
+    then fleetDarwinVm.${name} or default
+    else default;
+  fleetDarwinString = name: default: let
+    value = fleetDarwinField name default;
+  in
+    if builtins.isString value
+    then value
+    else "";
+  fleetDarwinHost = fleetDarwinString "tlaminiHost" "";
+  fleetDarwinHostKey = fleetDarwinString "tlaminiHostPublicKey" "";
+  # The forced-command accounts that tlamini creates; not configurable.
+  fleetDarwinVmctlUser = "fleet-darwin-vmctl";
+  fleetDarwinRelayUser = "fleet-darwin-relay";
+  fleetDarwinGuestUser = fleetDarwinString "guestUser" "fleet-worker";
+  fleetDarwinReadyTimeoutSec = let
+    value = fleetDarwinField "readyTimeoutSec" 210;
+  in
+    if builtins.isInt value
+    then value
+    else 0;
+  isValidSshUser = user: builtins.match "[a-z_][a-z0-9_.-]{0,31}" user != null && user != "root";
+  fleetDarwinWorkerKey = fleetDarwinField "workerPublicKey" null;
+  # The VM control and relay keys, when the VM record names valid ones; tlamini
+  # refuses to build without them.
+  fleetDarwinHostAccessKeys = builtins.filter (key: builtins.isString key && ed25519KeyData key != null) [
+    (fleetDarwinField "vmctlAuthorizedKey" null)
+    (fleetDarwinField "relayAuthorizedKey" null)
+  ];
+  fleetDarwinOtherKeys = let
+    bareMetal = inputs.nix-secrets.tlamini or {};
+  in
+    fleetDarwinHostAccessKeys
+    ++ [
+      (bareMetal.authorizedKey or null)
+      (bareMetal.adminAuthorizedKey or null)
+      (bareMetal.fleetWorkerAuthorizedKey or null)
+    ];
 
   # Exact numeric UID of `terrencelam` (check with `id -u terrencelam`), and the
   # Vertex model that routed tasks run on.
@@ -178,6 +222,26 @@
         connectTimeoutSec = 10;
         remoteCommand = ["pi-worker-shim" "--stdio"];
       };
+    }
+    # The Tart VM on tlamini, apart from the bare-metal `tlamini` canary.
+    ++ lib.optional enableFleetDarwin {
+      workerId = "fleet-darwin";
+      agentRole = "worker";
+      platform = "darwin";
+      isolationProfile = "darwin-shareless-vm";
+      toolProfile = "none";
+      ssh = {
+        hostAlias = "fleet-darwin";
+        user =
+          if isValidSshUser fleetDarwinGuestUser
+          then fleetDarwinGuestUser
+          else "";
+        knownHostsFile = config.services.fleetDarwinProxy.knownHostsPath;
+        identityFile = "/run/credentials/fleet-hub.service/fleet-darwin-worker-key";
+        inherit (config.services.fleetDarwinProxy) sshBin;
+        connectTimeoutSec = 10;
+        remoteCommand = ["pi-worker-shim" "--stdio" "--darwin-vm"];
+      };
     }));
 in {
   imports = [
@@ -185,6 +249,7 @@ in {
     ./hardware/amd-ws.nix
     ./linux-shared.nix
     ./disko-config-ws.nix
+    ../modules/services/fleet-darwin-proxy.nix
     ../modules/services/fleet-git-service.nix
     ../modules/services/fleet-host-options.nix
     ../modules/services/fleet-hub.nix
@@ -253,6 +318,15 @@ in {
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
     windowsWorkspaceTools = lib.mkDefault true;
+
+    # Shareless `fleet-darwin` Tart VM worker on `tlamini`, `--no-tools`. The
+    # bare-metal `tlamini` canary is separate. Needs `autoRecycle`, a pi-config
+    # input with `darwinWorker` support, `tlaminiDarwinVm` and the
+    # `fleet-darwin-{worker,vmctl,relay}-key` sops secrets in nix-secrets, and
+    # the VM accounts set up on tlamini.
+    # Enable: drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild.
+    darwinWorker = lib.mkDefault false;
   };
 
   # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.
@@ -353,6 +427,27 @@ in {
   };
 
   sops.secrets.fleet-windows-worker-key = lib.mkIf enableFleetWindows {
+    owner = "root";
+    group = "root";
+    mode = "0400";
+    restartUnits = [];
+  };
+
+  # No auto-restart: drain first. Only the worker key reaches the hub; the other
+  # two reach `sandboxvm-fleet-darwin.service` alone.
+  sops.secrets.fleet-darwin-worker-key = lib.mkIf enableFleetDarwin {
+    owner = "root";
+    group = "root";
+    mode = "0400";
+    restartUnits = [];
+  };
+  sops.secrets.fleet-darwin-vmctl-key = lib.mkIf enableFleetDarwin {
+    owner = "root";
+    group = "root";
+    mode = "0400";
+    restartUnits = [];
+  };
+  sops.secrets.fleet-darwin-relay-key = lib.mkIf enableFleetDarwin {
     owner = "root";
     group = "root";
     mode = "0400";
@@ -475,6 +570,69 @@ in {
         assertion = piCompat.windowsTools;
         message = "amd-ws: enableFleetWindowsTools needs a pi-config input with windowsTools support.";
       }
+    ]
+    ++ lib.optionals enableFleetDarwin [
+      {
+        assertion = builtins.isAttrs fleetDarwinVm;
+        message = "amd-ws: enableFleetDarwin needs inputs.nix-secrets.tlaminiDarwinVm.";
+      }
+      {
+        assertion = piCompat.darwinWorker;
+        message = "amd-ws: enableFleetDarwin needs a pi-config input with darwinWorker support (darwin-shareless-vm, sandboxvm-fleet-darwin.service, mountPolicy and lib.mkFleetDarwinRuntime).";
+      }
+      {
+        assertion = piCompat.perWorkerRecyclerUids;
+        message = "amd-ws: enableFleetDarwin needs a pi-config input with perWorkerRecyclerUids support (FLEET_RECYCLER_UIDS).";
+      }
+      {
+        # The hub refuses a VM worker that does not recycle automatically.
+        assertion = enableFleetAutoRecycle;
+        message = "amd-ws: enableFleetDarwin needs enableFleetAutoRecycle.";
+      }
+      {
+        assertion = isValidHostAlias fleetDarwinHost;
+        message = "tlaminiDarwinVm.tlaminiHost must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}, the hub's host alias grammar.";
+      }
+      {
+        assertion = ed25519KeyData fleetDarwinHostKey != null;
+        message = "tlaminiDarwinVm.tlaminiHostPublicKey must be a valid single-line ssh-ed25519 public key.";
+      }
+      {
+        assertion = fleetDarwinField "vmctlUser" fleetDarwinVmctlUser == fleetDarwinVmctlUser;
+        message = "tlaminiDarwinVm.vmctlUser is fixed to ${fleetDarwinVmctlUser}; remove the override.";
+      }
+      {
+        assertion = fleetDarwinField "relayUser" fleetDarwinRelayUser == fleetDarwinRelayUser;
+        message = "tlaminiDarwinVm.relayUser is fixed to ${fleetDarwinRelayUser}; remove the override.";
+      }
+      {
+        assertion = isValidSshUser fleetDarwinGuestUser;
+        message = "tlaminiDarwinVm.guestUser must match [a-z_][a-z0-9_.-]{0,31} and not be root.";
+      }
+      {
+        assertion = ed25519KeyData (fleetDarwinField "vmctlAuthorizedKey" null) != null;
+        message = "tlaminiDarwinVm.vmctlAuthorizedKey must be a valid single-line ssh-ed25519 public key.";
+      }
+      {
+        assertion = ed25519KeyData (fleetDarwinField "relayAuthorizedKey" null) != null;
+        message = "tlaminiDarwinVm.relayAuthorizedKey must be a valid single-line ssh-ed25519 public key.";
+      }
+      {
+        assertion =
+          ed25519KeyData fleetDarwinWorkerKey
+          != null
+          && !(builtins.elem (ed25519KeyData fleetDarwinWorkerKey) (map ed25519KeyData fleetDarwinOtherKeys));
+        message = "tlaminiDarwinVm.workerPublicKey is required: an ssh-ed25519 public key that differs from the vmctl, relay, agent, admin and fleet-worker keys.";
+      }
+      {
+        assertion = fleetDarwinReadyTimeoutSec >= 10 && fleetDarwinReadyTimeoutSec <= 220;
+        message = "tlaminiDarwinVm.readyTimeoutSec must be from 10 to 220 so VM teardown and startup fit inside the 320 s recycler helper timeout.";
+      }
+      {
+        # The unit the recycler restarts.
+        assertion = config.systemd.services ? sandboxvm-fleet-darwin;
+        message = "amd-ws: enableFleetDarwin needs sandboxvm-fleet-darwin.service to be configured.";
+      }
     ];
 
   # Manual preflight + drain + restart of `fleet-llm-proxy`; NEVER auto-restart
@@ -539,7 +697,33 @@ in {
       }
       // lib.optionalAttrs enableFleetWindows {
         fleet_windows_ssh = config.sops.secrets.fleet-windows-worker-key.path;
+      }
+      // lib.optionalAttrs enableFleetDarwin {
+        fleet-darwin-worker-key = config.sops.secrets.fleet-darwin-worker-key.path;
       };
+
+    enableDarwinProxy = enableFleetDarwin;
+    darwinExpectedWorkerPublicKey =
+      if enableFleetDarwin && ed25519KeyData fleetDarwinWorkerKey != null
+      then fleetDarwinWorkerKey
+      else null;
+    darwinForbiddenPublicKeys = lib.optionals enableFleetDarwin (builtins.filter (key: ed25519KeyData key != null) fleetDarwinOtherKeys);
+  };
+
+  services.fleetDarwinProxy = lib.mkIf enableFleetDarwin {
+    enable = true;
+    hostAlias = fleetDarwinHost;
+    hostPublicKey = fleetDarwinHostKey;
+    vmctlUser = fleetDarwinVmctlUser;
+    relayUser = fleetDarwinRelayUser;
+    guestUser = fleetDarwinGuestUser;
+    workerPublicKey =
+      if builtins.isString fleetDarwinWorkerKey
+      then fleetDarwinWorkerKey
+      else null;
+    readyTimeoutSec = fleetDarwinReadyTimeoutSec;
+    vmctlKeyFile = config.sops.secrets.fleet-darwin-vmctl-key.path;
+    relayKeyFile = config.sops.secrets.fleet-darwin-relay-key.path;
   };
 
   services.fleetGitService = {
@@ -561,6 +745,10 @@ in {
     windows = {
       enable = enableFleetWindows;
       workerId = "fleet-windows";
+    };
+    darwin = {
+      enable = enableFleetDarwin;
+      workerId = "fleet-darwin";
     };
   };
 

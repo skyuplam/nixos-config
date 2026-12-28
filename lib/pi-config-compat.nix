@@ -40,8 +40,26 @@ in {
     && builtins.isAttrs piConfig.lib
     && piConfig.lib ? mkFleetWindowsRuntime
   );
+  # Hub and shim markers are paired per source layout, without and with the
+  # hub's profile policy table: `platform === 'win32'` alone proves nothing.
   windowsTools = capability "windowsTools" (
-    fileMentions "fleet/hub/hub.ts" "profile !== 'windows-shareless-vm'"
-    && fileMentions "fleet/worker-shim/shim.ts" "platform !== 'win32'"
+    (
+      fileMentions "fleet/hub/hub.ts" "profile !== 'windows-shareless-vm'"
+      && fileMentions "fleet/worker-shim/shim.ts" "platform !== 'win32'"
+    )
+    || (
+      fileMentions "fleet/hub/hub.ts" "windows-shareless-vm"
+      && fileMentions "fleet/hub/hub.ts" "allowsWorkspaceTools: true"
+      && fileMentions "fleet/worker-shim/shim.ts" "platform === 'win32'"
+    )
+  );
+  darwinWorker = capability "darwinWorker" (
+    fileMentions "fleet/hub/route.ts" "darwin-shareless-vm"
+    && fileMentions "fleet/recycler/systemd.ts" "sandboxvm-fleet-darwin.service"
+    && fileMentions "agent/lib/fleet-protocol/validate.ts" "mountPolicy"
+    && builtins.isAttrs piConfig
+    && piConfig ? lib
+    && builtins.isAttrs piConfig.lib
+    && piConfig.lib ? mkFleetDarwinRuntime
   );
 }

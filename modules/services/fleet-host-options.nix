@@ -9,5 +9,6 @@
     artifacts = lib.mkEnableOption "isolated artifact staging via `fleet-git-service`";
     windowsWorker = lib.mkEnableOption "the shareless `fleet-windows` worker on the Fleet hub";
     windowsWorkspaceTools = lib.mkEnableOption "workspace tools for `fleet-windows`";
+    darwinWorker = lib.mkEnableOption "unattended macOS Tart VM Fleet worker on tlamini (via local proxy unit)";
   };
 }

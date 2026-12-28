@@ -1,15 +1,17 @@
-# Automatic recycling of Fleet worker VMs (pi-config ADR 0009): one Linux
-# microVM, one Windows VM, or both, each with its own recycler service.
+# Automatic recycling of Fleet worker VMs (pi-config ADR 0009): a Linux
+# microVM, a Windows VM and a macOS VM, each optional and with its own recycler
+# service.
 #
-# The Linux recycler runs as `fleet-recycler`, the Windows one as
-# `fleet-recycler-windows`. When the hub reports that a task finished, a recycler
+# The Linux recycler runs as `fleet-recycler`, the others as
+# `fleet-recycler-windows` and `fleet-recycler-darwin`. When the hub reports that a task finished, a recycler
 # restarts its worker's VM and confirms the recycle to the hub. It has no SSH
 # keys, model credentials or writable state, and no root of its own. Connecting to its private socket triggers one fixed root command, a
 # `systemctl try-restart` of that one unit. `polkit` grants it nothing.
 # With `notifyUser`, that user gets a desktop notification when one gives up.
 #
-# Opt-in: nothing is created or changed unless `services.fleetRecycler.enable`
-# or `services.fleetRecycler.windows.enable`.
+# Opt-in: nothing is created or changed unless `services.fleetRecycler.enable`,
+# `services.fleetRecycler.windows.enable` or
+# `services.fleetRecycler.darwin.enable`.
 {
   config,
   lib,
@@ -19,12 +21,14 @@
   inherit (lib) mkOption types;
   cfg = config.services.fleetRecycler;
   hubCfg = config.services.fleetHub;
-  anyEnabled = cfg.enable || cfg.windows.enable;
+  anyEnabled = cfg.enable || cfg.windows.enable || cfg.darwin.enable;
 
   # `toString`: an unset value must reach the assertions, not abort evaluation.
   linuxUnit = "microvm@${toString cfg.vmName}.service";
   linuxSocket = "/run/fleet-vm-restart.sock";
   windowsSocket = "/run/fleet-vm-restart-windows.sock";
+  darwinSocket = "/run/fleet-vm-restart-darwin.sock";
+  restartSockets = [linuxSocket windowsSocket darwinSocket];
 
   # pi-config's safe identifier grammar. It excludes the `,` and `=` that
   # separate entries in FLEET_RECYCLER_WORKERS.
@@ -49,7 +53,7 @@
 
   # The sockets and services of one recycler, and its entry for the hub. Each has
   # its own user and socket group, invisible foreign /proc entries, a private IPC
-  # namespace and no view of the other's restart socket.
+  # namespace and no view of the others' restart sockets.
   mkRecyclerInstance = {
     serviceName,
     notifyServiceName,
@@ -58,11 +62,12 @@
     socketPath,
     userName,
     socketGroup,
-    otherSocketPath,
     workerId,
     unit,
     label,
   }: let
+    otherSocketPaths = lib.remove socketPath restartSockets;
+
     # Runs as `notifyUser`, whose UID need not be set in the configuration. Fixed
     # text only: nothing from the journal. Fails if no one serves the bus.
     notifyLauncher = pkgs.writeShellScript notifyServiceName ''
@@ -125,7 +130,9 @@
             # 150 s each (300 s). A Windows VM restart is budgeted as 20 s stop,
             # 10 s key staging, 20 s helpers, 240 s start and 20 s stop after a
             # failed start (310 s; see readyTimeoutSec in
-            # machines/sandboxvm/options.nix).
+            # machines/sandboxvm/options.nix). A macOS VM restart is at most
+            # 20 s stop, readyTimeoutSec + 30 s start and 20 s stop after a
+            # failed start (290 s; see ./fleet-darwin-proxy.nix).
             TimeoutStartSec = 320;
             # Still ends before the client's limit if systemctl ignores SIGTERM.
             TimeoutStopSec = 5;
@@ -187,12 +194,13 @@
             # hide those of resolved, nscd and the Nix daemon. This is partial:
             # resolved is still reachable over the system bus, and a restarted
             # nscd recreates /run/nscd, visible until this service restarts.
-            InaccessiblePaths = [
-              "-/run/systemd/resolve"
-              "-/run/nscd"
-              "-/nix/var/nix/daemon-socket"
-              "-${otherSocketPath}"
-            ];
+            InaccessiblePaths =
+              [
+                "-/run/systemd/resolve"
+                "-/run/nscd"
+                "-/nix/var/nix/daemon-socket"
+              ]
+              ++ map (path: "-${path}") otherSocketPaths;
             Restart = "on-failure";
             RestartSec = "5s";
             # Automatic restarts skip `failed`, so they do not fire OnFailure=.
@@ -251,7 +259,6 @@
       socketPath = linuxSocket;
       userName = "fleet-recycler";
       socketGroup = "fleet-recycler";
-      otherSocketPath = windowsSocket;
       workerId = toString cfg.workerId;
       unit = linuxUnit;
       label = "Fleet worker VM";
@@ -264,11 +271,23 @@
       socketPath = windowsSocket;
       userName = "fleet-recycler-windows";
       socketGroup = "fleet-recycler-windows";
-      otherSocketPath = linuxSocket;
       workerId = toString cfg.windows.workerId;
       inherit (cfg.windows) unit;
       label = "Windows Fleet worker VM";
+    })
+    ++ lib.optional cfg.darwin.enable (mkRecyclerInstance {
+      serviceName = "fleet-recycler-darwin";
+      notifyServiceName = "fleet-recycler-darwin-notify";
+      socketName = "fleet-vm-restart-darwin";
+      helperName = "fleet-vm-restart-darwin@";
+      socketPath = darwinSocket;
+      userName = "fleet-recycler-darwin";
+      socketGroup = "fleet-recycler-darwin";
+      workerId = toString cfg.darwin.workerId;
+      inherit (cfg.darwin) unit;
+      label = "macOS Fleet worker VM";
     });
+  workerIds = map (i: i.hubEntry.workerId) instances;
 in {
   imports = [./fleet-hub.nix];
 
@@ -318,6 +337,23 @@ in {
         description = "Fixed systemd unit of the Windows Fleet worker VM.";
       };
     };
+
+    darwin = {
+      enable = lib.mkEnableOption "automatic recycling of the macOS Fleet worker VM";
+
+      workerId = mkOption {
+        type = workerIdType;
+        default = "fleet-darwin";
+        description = "Hub ID of the macOS worker to recycle.";
+      };
+
+      unit = mkOption {
+        type = types.enum ["sandboxvm-fleet-darwin.service"];
+        default = "sandboxvm-fleet-darwin.service";
+        readOnly = true;
+        description = "Fixed systemd unit of the macOS Fleet worker VM's proxy.";
+      };
+    };
   };
 
   config = lib.mkIf anyEnabled {
@@ -339,8 +375,8 @@ in {
         message = "services.fleetRecycler: windows.workerId must be set.";
       }
       {
-        assertion = !(cfg.enable && cfg.windows.enable) || cfg.workerId != cfg.windows.workerId;
-        message = "services.fleetRecycler: workerId and windows.workerId must differ.";
+        assertion = lib.length (lib.unique workerIds) == lib.length workerIds;
+        message = "services.fleetRecycler: workerId, windows.workerId and darwin.workerId must differ.";
       }
       {
         assertion = cfg.notifyUser == null || config.users.users ? ${cfg.notifyUser};
@@ -353,6 +389,7 @@ in {
 
     users.groups.fleet-recycler = lib.mkIf cfg.enable {};
     users.groups.fleet-recycler-windows = lib.mkIf cfg.windows.enable {};
+    users.groups.fleet-recycler-darwin = lib.mkIf cfg.darwin.enable {};
     users.users.fleet-recycler = lib.mkIf cfg.enable {
       isSystemUser = true;
       group = "fleet-recycler";
@@ -367,6 +404,13 @@ in {
       home = "/var/empty";
       shell = "${pkgs.shadow}/bin/nologin";
     };
+    users.users.fleet-recycler-darwin = lib.mkIf cfg.darwin.enable {
+      isSystemUser = true;
+      group = "fleet-recycler-darwin";
+      description = "macOS Fleet worker VM recycler";
+      home = "/var/empty";
+      shell = "${pkgs.shadow}/bin/nologin";
+    };
 
     security.polkit.enable = true;
     # These users get nothing from polkit, which cannot see a D-Bus job mode: a
@@ -375,7 +419,7 @@ in {
     # `extraConfig` rules, so none of them can grant them anything.
     security.polkit.extraConfig = lib.mkBefore ''
       polkit.addRule(function(action, subject) {
-        if (subject.user === "fleet-recycler" || subject.user === "fleet-recycler-windows") {
+        if (["fleet-recycler", "fleet-recycler-windows", "fleet-recycler-darwin"].indexOf(subject.user) >= 0) {
           return polkit.Result.NO;
         }
         return undefined;

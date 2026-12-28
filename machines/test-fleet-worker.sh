@@ -107,12 +107,13 @@ sshd_bin=$(type -P sshd) || { sshd_bin=; missing sshd; }
 # amend a lock, or instantiate a whole host's system closure.
 fixture=$T/fixture
 mkdir -p -- "$fixture"/{machines,lib,modules/services,users/terrencelam/config/git}
-cp -- machines/{tlamini,tlamini-fleet-worker,amd-ws}.nix "$fixture/machines/"
+cp -- machines/{tlamini,tlamini-fleet-worker,tlamini-fleet-darwin-vm,amd-ws}.nix "$fixture/machines/"
 mkdir -p -- "$fixture/machines/sandboxvm/windows"
+cp -R -- machines/sandboxvm/darwin "$fixture/machines/sandboxvm/"
 cp -- machines/sandboxvm/*.nix "$fixture/machines/sandboxvm/"
 cp -R -- machines/fixtures "$fixture/machines/"
 cp -- machines/sandboxvm/windows/install-vm.nix "$fixture/machines/sandboxvm/windows/"
-cp -- lib/ed25519.nix "$fixture/lib/"
+cp -- lib/{ed25519,fleet-common}.nix "$fixture/lib/"
 # The capability group diagnoses its absence in RED without stopping setup.
 if [[ -f lib/pi-config-compat.nix ]]; then
   cp -- lib/pi-config-compat.nix "$fixture/lib/"
@@ -122,7 +123,7 @@ fi
 if [[ -f lib/mkFleetSocket.nix ]]; then
   cp -- lib/mkFleetSocket.nix "$fixture/lib/"
 fi
-cp -- modules/services/{fleet-hub,fleet-recycler}.nix "$fixture/modules/services/"
+cp -- modules/services/{fleet-hub,fleet-recycler,fleet-darwin-proxy}.nix "$fixture/modules/services/"
 if [[ -f modules/services/fleet-git-service.nix ]]; then
   cp -- modules/services/fleet-git-service.nix "$fixture/modules/services/"
 fi
@@ -130,10 +131,10 @@ fi
 if [[ -f modules/services/fleet-host-options.nix ]]; then
   cp -- modules/services/fleet-host-options.nix "$fixture/modules/services/"
 fi
-for key in worker agent admin host; do
+for key in worker agent admin host vmctl relay darwin-worker; do
   ssh-keygen -q -t ed25519 -N '' -C fixture -f "$T/$key" || fail 'could not generate public key fixture'
   cp -- "$T/$key.pub" "$fixture/$key.pub"
-  rm -- "$T/$key"
+  if [[ $key == host ]]; then rm -- "$T/$key"; fi
 done
 cat > "$fixture/nix-secrets.nix" <<'NIX'
 caseName: {
@@ -160,7 +161,7 @@ caseName: {
 } else {})
 NIX
 # Strip *only* ssh-keygen's final newline: multiline keys are forbidden.
-for key in worker agent admin host; do
+for key in worker agent admin host vmctl relay darwin-worker; do
   printf '%s' "$(<"$fixture/$key.pub")" > "$fixture/$key.pub"
 done
 cat > "$fixture/eval.nix" <<'NIX'
@@ -173,12 +174,19 @@ let
   system = pkgs.stdenv.hostPlatform.system;
   package = pkgs.emptyDirectory; # inert stand-in; never built or executed
   checkedInWorkspace = caseName == "checked-in-workspace";
+  enableDarwinVm = caseName == "darwin-sshd";
   inputs = {
     nix-secrets = import ./nix-secrets.nix caseName // lib.optionalAttrs checkedInWorkspace {
       sandboxvmFleetWindows = {
         id = "fleet-windows";
         guestAddress = "192.0.2.20";
         sshHostPublicKey = builtins.readFile ./host.pub;
+      };
+    } // lib.optionalAttrs enableDarwinVm {
+      tlaminiDarwinVm = {
+        vmctlAuthorizedKey = builtins.readFile ./vmctl.pub;
+        relayAuthorizedKey = builtins.readFile ./relay.pub;
+        workerPublicKey = builtins.readFile ./darwin-worker.pub;
       };
     };
     pi-config = {
@@ -187,7 +195,7 @@ let
         mkFleetWindowsRuntime = _: throw "the checked-in Fleet workspace test must not build a Windows runtime";
       };
       packages.${system} = { fleet-runtime = package; fleet-cli = package; fleet-git-service = package; };
-    };
+    } // lib.optionalAttrs enableDarwinVm { fleetCapabilities = { darwinWorker = true; llmProxy = true; }; };
   };
   eval = modules: (lib.evalModules { inherit modules; specialArgs = { inherit inputs lib pkgs; }; }).config;
   opt = type: default: mkOption { inherit type default; };
@@ -195,15 +203,19 @@ let
   lines = opt types.lines "";
   assertions = opt (types.listOf types.raw) [];
   failed = cfg: map (v: v.message) (builtins.filter (v: !v.assertion) cfg.assertions);
-  # Closed registry: every override uses these eight workstation keys, plus
-  # the separate Darwin worker. Omitted keys cannot inherit host opt-ins.
-  hostKeys = [ "artifacts" "autoRecycle" "autoRoute" "copilot" "tlamini" "windowsWorker" "windowsWorkspaceTools" "workspaceTools" ];
+  # Closed workstation registry, separate from the bare-metal tlamini option.
+  # Omitted keys cannot inherit host opt-ins.
+  hostKeys = [ "artifacts" "autoRecycle" "autoRoute" "copilot" "darwinWorker" "tlamini" "windowsWorker" "windowsWorkspaceTools" "workspaceTools" ];
   hostOptionsPath = ./modules/services/fleet-host-options.nix;
   hostOptions = if builtins.pathExists hostOptionsPath then hostOptionsPath
     else throw "missing modules/services/fleet-host-options.nix in the evaluation fixture";
+  proxyModule = ./modules/services/fleet-darwin-proxy.nix;
   workerModule = ./machines/tlamini-fleet-worker.nix;
+  darwinVmModule = ./machines/tlamini-fleet-darwin-vm.nix;
+  darwinVmSwitch = [ "fleet" "tlaminiDarwinVm" "enable" ];
   wsOverrides = lib.optionalAttrs (toggles != null) {
-    fleet.host = lib.genAttrs hostKeys (key: lib.mkForce (toggles.${key} or false));
+    fleet.host = lib.genAttrs hostKeys
+      (key: lib.mkForce (toggles.${key} or false));
   };
   macOverrides = lib.optionalAttrs (toggles != null) {
     fleet.tlamini.enable = lib.mkForce (toggles.worker or false);
@@ -222,12 +234,15 @@ let
     };
   };
   macHost = {
-    imports = assert builtins.elem workerModule darwinHost.imports; [ workerModule ];
-    fleet.tlamini.enable = rawHost.fleet.tlamini.enable;
+    imports = assert builtins.elem workerModule darwinHost.imports;
+      assert lib.assertMsg (builtins.elem darwinVmModule darwinHost.imports)
+        "tlamini.nix must import tlamini-fleet-darwin-vm.nix";
+      [ workerModule darwinVmModule ];
+    inherit (rawHost) fleet;
   };
   mac = eval [ macOptions macHost macOverrides {
     users.users.agent.uid = inputs.nix-secrets.tlamini.agentUid;
-  } ];
+  } (lib.mkIf enableDarwinVm { fleet.tlaminiDarwinVm.enable = lib.mkForce true; }) ];
   linux = args@{ config, ... }: let
     host = import ./machines/amd-ws.nix (args // { inherit pkgs lib inputs; });
     cfg = host.config or host;
@@ -239,10 +254,11 @@ let
     # unrelated hardware, desktop, personal and microVM configuration.
     imports = assert builtins.elem recycler host.imports;
       assert builtins.elem hostOptions host.imports;
-      [ recycler hostOptions ] ++ lib.optionals hasGitService (assert builtins.elem gitService host.imports; [ gitService ]);
+      [ recycler hostOptions ] ++ lib.optionals hasGitService (assert builtins.elem gitService host.imports; [ gitService ])
+      ++ (assert builtins.elem proxyModule host.imports; [ proxyModule ]);
     fleet.host = cfg.fleet.host;
     inherit (cfg) assertions sops;
-    services = { inherit (cfg.services) fleetHub fleetRecycler; }
+    services = { inherit (cfg.services) fleetHub fleetRecycler fleetDarwinProxy; }
       // lib.optionalAttrs hasGitService { inherit (cfg.services) fleetGitService; };
     microvm.vms = lib.optionalAttrs (caseName != "missing-vm") { fleet-fixture = {}; };
   } // lib.optionalAttrs checkedInWorkspace {
@@ -260,6 +276,7 @@ let
       systemd.package = opt types.package pkgs.systemd;
       systemd.services = attrs;
       systemd.sockets = attrs;
+      systemd.timers = attrs;
       systemd.slices = attrs;
       systemd.mounts = opt (types.listOf types.raw) [];
       sops.secrets = opt (types.attrsOf (types.submodule ({ name, ... }: {
@@ -281,8 +298,11 @@ let
   serviceSwitches = [
     [ "services" "fleetHub" "enable" ]
     [ "services" "fleetHub" "enableArtifacts" ]
+    [ "services" "fleetHub" "enableDarwinProxy" ]
     [ "services" "fleetRecycler" "enable" ]
     [ "services" "fleetRecycler" "windows" "enable" ]
+    [ "services" "fleetRecycler" "darwin" "enable" ]
+    [ "services" "fleetDarwinProxy" "enable" ]
     [ "services" "fleetGitService" "enable" ]
   ];
   workerSwitch = [ "fleet" "tlamini" "enable" ];
@@ -386,10 +406,12 @@ in {
   workstationToggles = ws.fleet.host;
   workerToggle = mac.fleet.tlamini.enable;
   serviceDefaultsOff = requireDefaultOff serviceSwitches (eval [ linuxOptions
-    ./modules/services/fleet-hub.nix ./modules/services/fleet-recycler.nix ./modules/services/fleet-git-service.nix
+    ./modules/services/fleet-hub.nix ./modules/services/fleet-recycler.nix ./modules/services/fleet-git-service.nix proxyModule
   ]);
   hostDefaultsOff = requireDefaultOff (map (key: [ "fleet" "host" key ]) hostKeys) (eval [ hostOptions ]);
-  workerDefaultOff = requireDefaultOff [ workerSwitch ] (eval [ macOptions workerModule ]);
+  workerDefaultOff = requireDefaultOff
+    [ workerSwitch darwinVmSwitch ] (eval [ macOptions workerModule darwinVmModule ]);
+  checkedInDarwinVmOff = requireDefaultOff [ darwinVmSwitch ] mac;
   defaultOffNegativeControl = requireDefaultOff [ workerSwitch ] (eval [{
     options.fleet.tlamini.enable = (lib.mkEnableOption "fixture worker") // { default = true; };
   }]);
@@ -422,6 +444,39 @@ in {
     workers = ws.services.fleetHub.workersJson.text;
     routePolicy = let policy = ws.services.fleetHub.routePolicyJson; in
       if policy == null then null else { path = toString policy; inherit (policy) text; };
+  };
+  darwinHubKey = let
+    expected = builtins.readFile ./darwin-worker.pub;
+    forbidden = map builtins.readFile [ ./vmctl.pub ./relay.pub ./agent.pub ./admin.pub ./worker.pub ];
+    cfg = eval [ linuxOptions ./modules/services/fleet-hub.nix proxyModule {
+      services.fleetHub = artifactHub // {
+        enableDarwinProxy = caseName != "forbidden-only";
+        # The second variant tests content-based separation without the
+        # expected-key mismatch masking a missing denylist comparison.
+        darwinExpectedWorkerPublicKey = if caseName == "forbidden-only" then null else expected;
+        darwinForbiddenPublicKeys = forbidden;
+        sshKeyFiles.fleet-darwin-worker-key = "/fixture/fleet-darwin-worker-key";
+      };
+      services.fleetDarwinProxy = {
+        enable = true;
+        hostAlias = "darwin-host.fixture";
+        hostPublicKey = builtins.readFile ./host.pub;
+        workerPublicKey = expected;
+        vmctlKeyFile = "/fixture/vmctl-key";
+        relayKeyFile = "/fixture/relay-key";
+      };
+    } ];
+    check = cfg.systemd.services.fleet-hub.serviceConfig.ExecStartPre;
+  in {
+    errors = failed cfg;
+    drv = drvOf check;
+    path = toString check;
+  };
+  darwinSsh = {
+    errors = failed mac;
+    ssh = dropins;
+    authorized = lib.genAttrs [ "fleet-darwin-vmctl" "fleet-darwin-relay" ]
+      (account: mac.users.users.${account}.openssh.authorizedKeys.keys);
   };
   artifacts = let
     ssh = dropins."ssh/sshd_config.d/900-fleet-worker.conf";
@@ -519,9 +574,13 @@ in {
     declaration = builtins.fromJSON caseName;
     root = /. + source;
     piConfig = if declaration == null then root else { outPath = root; }
-      // builtins.removeAttrs declaration [ "windowsRuntime" ]
-      // lib.optionalAttrs (declaration.windowsRuntime or false) {
-        lib.mkFleetWindowsRuntime = _: throw "compatibility probe must not call the runtime builder";
+      // builtins.removeAttrs declaration [ "windowsRuntime" "darwinRuntime" ]
+      // lib.optionalAttrs ((declaration.windowsRuntime or false) || (declaration.darwinRuntime or false)) {
+        lib = (declaration.lib or {}) // lib.optionalAttrs (declaration.windowsRuntime or false) {
+          mkFleetWindowsRuntime = _: throw "compatibility probe must not call the Windows runtime builder";
+        } // lib.optionalAttrs (declaration.darwinRuntime or false) {
+          mkFleetDarwinRuntime = _: throw "compatibility probe must not call the Darwin runtime builder";
+        };
       };
     result = compat { inherit lib piConfig; };
   in builtins.tryEval (builtins.deepSeq result result);
@@ -673,6 +732,7 @@ pi_config_compat_case() {
   local label=$1 source=$2 declaration=$3 expected=$4
   evaluate "$source" "$declaration" piConfigCompat | jq -e --argjson expected "$expected" '
     if .success and (.value | has("windowsTools") | not) then error("missing windowsTools capability")
+    elif .success and (.value | has("darwinWorker") | not) then error("missing darwinWorker capability")
     else . == (if $expected == null then {success:false,value:false}
                else {success:true,value:$expected} end) end
   ' >/dev/null || fail "pi-config-compat: $label"
@@ -688,8 +748,8 @@ pi_config_compat() {
     'gitService:fleet/git-service/main.ts:'
     'perWorkerRecyclerUids:fleet/hub/main.ts:FLEET_RECYCLER_UIDS'
   )
-  local none='{"llmProxy":false,"recyclerSocket":false,"toolCatalog":false,"autoRouteDailyLimit":false,"gitService":false,"perWorkerRecyclerUids":false,"windowsTools":false,"windowsWorker":false}'
-  local all='{"llmProxy":true,"recyclerSocket":true,"toolCatalog":true,"autoRouteDailyLimit":true,"gitService":true,"perWorkerRecyclerUids":true,"windowsTools":false,"windowsWorker":false}'
+  local none='{"llmProxy":false,"recyclerSocket":false,"toolCatalog":false,"autoRouteDailyLimit":false,"gitService":false,"perWorkerRecyclerUids":false,"windowsTools":false,"windowsWorker":false,"darwinWorker":false}'
+  local all='{"llmProxy":true,"recyclerSocket":true,"toolCatalog":true,"autoRouteDailyLimit":true,"gitService":true,"perWorkerRecyclerUids":true,"windowsTools":false,"windowsWorker":false,"darwinWorker":false}'
   mkdir -p -- "$dir"/{empty,legacy,wrong-symbol}
   for isolated in "${cases[@]}"; do
     IFS=: read -r name path text <<< "$isolated"
@@ -743,6 +803,23 @@ pi_config_compat() {
   for value in '"yes"' 1 null; do
     declaration=$(jq -cn --argjson value "$value" '{fleetCapabilities:{windowsTools:$value}}')
     pi_config_compat_case "windowsTools rejects non-boolean declaration ($value)" "$windows/full" "$declaration" null
+  done
+  local darwin=$fixture/machines/fixtures/pi-config-darwin darwin_runtime='{"darwinRuntime":true}'
+  pi_config_compat_case 'Windows tools policy table and shim marker' "$darwin/policy-table" '{}' "$(jq -c '.windowsTools = true' <<< "$none")"
+  pi_config_compat_case 'Windows tools policy table without the shim marker' "$darwin/policy-table-no-shim-marker" '{}' "$none"
+  expected=$(jq -c '.darwinWorker = true' <<< "$none")
+  pi_config_compat_case 'all four Darwin prerequisites' "$darwin/full" "$darwin_runtime" "$expected"
+  pi_config_compat_case 'Darwin markers without runtime builder' "$darwin/full" '{}' "$none"
+  for name in profile unit mount-policy; do
+    pi_config_compat_case "Darwin marker absent: $name" "$darwin/no-$name" "$darwin_runtime" "$none"
+  done
+  pi_config_compat_case 'Darwin explicitly disabled despite all four markers' "$darwin/full" \
+    '{"darwinRuntime":true,"fleetCapabilities":{"darwinWorker":false}}' "$none"
+  pi_config_compat_case 'Darwin explicitly enabled without markers' "$dir/empty" \
+    '{"fleetCapabilities":{"darwinWorker":true}}' "$expected"
+  for value in '"yes"' 1 null; do
+    declaration=$(jq -cn --argjson value "$value" '{darwinRuntime:true,fleetCapabilities:{darwinWorker:$value}}')
+    pi_config_compat_case "darwinWorker rejects non-boolean declaration ($value)" "$darwin/full" "$declaration" null
   done
   pass 'pi-config-compat: exact capabilities, per-key precedence and fallback, non-boolean rejection'
 }
@@ -813,7 +890,7 @@ default_off() {
 }
 host_toggle_registry() {
   evaluate "$T/no-runtime" good hostToggleRegistry | jq -e '
-    . == ["artifacts","autoRecycle","autoRoute","copilot","tlamini","windowsWorker","windowsWorkspaceTools","workspaceTools"]
+    . == ["artifacts","autoRecycle","autoRoute","copilot","darwinWorker","tlamini","windowsWorker","windowsWorkspaceTools","workspaceTools"]
   ' >/dev/null || fail 'fleet.host registry must match the override matrix one-for-one'
   pass 'fleet.host registry matches every workstation override key one-for-one'
 }
@@ -821,13 +898,17 @@ checked_in_toggles() {
   local invalid=0
   # The checked-in artifacts opt-in is asserted alongside its service wiring.
   if ! evaluate "$T/no-runtime" good workstationToggles | jq -e '
-    del(.artifacts) == {autoRecycle:true,autoRoute:true,copilot:true,tlamini:true,windowsWorker:true,windowsWorkspaceTools:true,workspaceTools:true}
+    del(.artifacts) == {autoRecycle:true,autoRoute:true,copilot:true,darwinWorker:false,tlamini:true,windowsWorker:true,windowsWorkspaceTools:true,workspaceTools:true}
   ' >/dev/null; then
     printf '%s\n' 'FAIL: expected checked-in amd-ws toggle values' >&2
     invalid=1
   fi
   if ! evaluate "$T/no-runtime" good workerToggle | jq -e '. == true' >/dev/null; then
     printf '%s\n' 'FAIL: expected checked-in tlamini worker opt-in' >&2
+    invalid=1
+  fi
+  if ! evaluate "$T/no-runtime" good checkedInDarwinVmOff | jq -e '. == true' >/dev/null; then
+    printf '%s\n' 'FAIL: expected checked-in tlamini Darwin VM opt-out' >&2
     invalid=1
   fi
   (( invalid == 0 )) || return 1
@@ -1848,7 +1929,7 @@ config_state() {
   evaluate "$src" good config "$toggles" > "$cfg" || fail "cannot evaluate state $state"
   jq -e --argjson w "$w" --argjson r "$r" --argjson c "$c" --argjson old "$old" '
     def enabled($n; $v): if $n == 1 then [$v] else [] end;
-    .toggleValues == {host:{artifacts:false,autoRecycle:false,autoRoute:false,copilot:($c == 1),
+    .toggleValues == {host:{artifacts:false,autoRecycle:false,autoRoute:false,copilot:($c == 1),darwinWorker:false,
       tlamini:($r == 1),windowsWorker:false,windowsWorkspaceTools:false,workspaceTools:false},worker:($w == 1)} and
     (.errors | length) == (if $old then $r + $c else 0 end) and
     (.macErrors | length) == (if $old then $w else 0 end) and
@@ -2348,6 +2429,56 @@ check_shellcheck() {
   "$shellcheck_bin" "$T/raw/"{reset,shim,pre,post,proxy} || fail 'ShellCheck warning or error'
   pass 'ShellCheck: no warnings or errors across five generated Fleet scripts'
 }
+darwin_hub_key() {
+  local mode cfg drv script installed key expected credential=$T/darwin-credentials/fleet-darwin-worker-key
+  mkdir -m 0700 -- "${credential%/*}"
+  ssh-keygen -q -t ed25519 -N '' -f "$T/wrong-darwin" || fail 'generate wrong-key fixture'
+  ssh-keygen -q -t rsa -b 2048 -N '' -f "$T/rsa-darwin" || fail 'generate non-ed25519 fixture'
+  for mode in expected forbidden-only; do
+    cfg=$(evaluate "$T/no-runtime" "$mode" darwinHubKey) || fail 'evaluate hub key preflight fixture'
+    jq -e '.errors == []' <<< "$cfg" >/dev/null || fail 'hub key preflight fixture has failed module assertions'
+    drv=$(jq -er '.drv | select(test("^/nix/store/[a-z0-9]+-fleet-hub-darwin-key-check\\.drv$"))' <<< "$cfg")
+    script=$(jq -er '.path' <<< "$cfg")
+    installed=$(nix_test build --offline --no-link --print-out-paths "$drv^out") || fail 'build generated hub key preflight'
+    [[ $script == "$installed" && -x $script ]] || fail 'hub ExecStartPre did not resolve to the generated executable'
+    for key in darwin-worker vmctl relay admin agent worker; do
+      # Model PID 1 placing each private credential at the same path. A file
+      # copy must not hide that its public key belongs to a host account.
+      install -m 0600 -- "$T/$key" "$credential"
+      if [[ $key == darwin-worker ]]; then
+        CREDENTIALS_DIRECTORY=${credential%/*} "$script" || fail 'expected Darwin worker rejected'
+      else
+        expected='does not match darwinExpectedWorkerPublicKey'
+        if [[ $mode == forbidden-only ]]; then expected='is a forbidden'; fi
+        if CREDENTIALS_DIRECTORY=${credential%/*} "$script" > "$T/hub-key-out" 2>&1; then
+          fail "reused host credential accepted by $mode preflight ($key)"
+        else
+          [[ $? == 1 ]] || fail "wrong exit status for reused host credential ($mode/$key)"
+          grep -Fq -- "$expected" "$T/hub-key-out" || fail "wrong refusal for reused host credential ($mode/$key)"
+        fi
+      fi
+    done
+    if [[ $mode == expected ]]; then
+      for key in wrong-darwin rsa-darwin missing unreadable; do
+        rm -f -- "$credential"
+        case $key in
+          wrong-darwin) expected='does not match darwinExpectedWorkerPublicKey'; install -m 0600 -- "$T/$key" "$credential" ;;
+          rsa-darwin) expected='is not an ssh-ed25519 key'; install -m 0600 -- "$T/$key" "$credential" ;;
+          missing) expected='cannot read the Darwin worker key' ;;
+          unreadable) expected='cannot read the Darwin worker key'; install -m 0000 -- "$T/darwin-worker" "$credential" ;;
+        esac
+        if CREDENTIALS_DIRECTORY=${credential%/*} "$script" > "$T/hub-key-out" 2>&1; then
+          fail "invalid Darwin worker credential accepted ($key)"
+        else
+          [[ $? == 1 ]] || fail "wrong Darwin preflight exit status ($key)"
+          grep -Fq -- "$expected" "$T/hub-key-out" || fail "wrong Darwin preflight refusal ($key)"
+        fi
+      done
+    fi
+  done
+  pass 'hub ExecStartPre: real disposable keys, expected key, forbidden copies, wrong type, missing and unreadable key'
+}
+
 worker_keys() {
   local cfg=$T/raw/artifacts.json shim key known drv
   shim=$(jq -er .shimPath "$cfg")
@@ -2398,7 +2529,50 @@ ssh_config() {
         || fail "worker Match leaked settings to $user"
     fi
   done
-  pass 'sshd -T: exact AllowUsers and worker restrictions, other users unchanged'
+  # OpenSSH's effective config, not just text matching: compare both SSH
+  # Match families in isolation to the same users with both drop-ins loaded.
+  local darwin=$T/darwin-sshd.json expected command role compare
+  evaluate "$T/no-runtime" darwin-sshd darwinSsh '{"worker":true}' > "$darwin"
+  jq -e '.errors == []' "$darwin" >/dev/null || fail 'Darwin SSH fixture has failed module assertions'
+  mkdir -p -- "$sshroot/both" "$sshroot/darwin"
+  cp -- "$sshroot/on/"*.conf "$sshroot/both/"
+  cp -- "$sshroot/off/050-tlamini.conf" "$sshroot/darwin/"
+  for name in 052-fleet-darwin-vm 901-fleet-darwin-vm; do
+    jq -erj --arg path "ssh/sshd_config.d/$name.conf" '.ssh[$path]' "$darwin" > "$sshroot/both/$name.conf"
+    cp -- "$sshroot/both/$name.conf" "$sshroot/darwin/"
+  done
+  for name in both darwin; do
+    printf 'HostKey %s/key\nInclude %s/%s/*.conf\n' "$sshroot" "$sshroot" "$name" > "$sshroot/$name.conf"
+  done
+  for user in fleet-darwin-vmctl fleet-darwin-relay fleet-worker agent terrencelam; do
+    "$sshd_bin" -T -f "$sshroot/both.conf" -C "user=$user,host=fixture,addr=192.0.2.1" > "$sshroot/$user.both"
+    expected=$'agent\nfleet-darwin-relay\nfleet-darwin-vmctl\nfleet-worker\nterrencelam'
+    [[ $(awk 'tolower($1)=="allowusers"{for(i=2;i<=NF;i++) print $i}' "$sshroot/$user.both" | sort) == "$expected" ]] \
+      || fail "sshd combined AllowUsers for $user"
+    case $user in
+      fleet-darwin-*)
+        role=${user#fleet-darwin-}
+        command=$(jq -er --arg account "$user" '
+          .authorized[$account] | select(length == 1) | .[0] |
+          capture("^restrict,command=\"(?<command>[^\"]+)\" ssh-ed25519 ").command
+        ' "$darwin")
+        [[ $command == */*-"$user"-force ]] || fail "wrong forced helper role for $user"
+        [[ $(awk 'tolower($1)=="forcecommand"{sub(/^[^ ]+ /, ""); print}' "$sshroot/$user.both") == "$command" ]] \
+          || fail "sshd ForceCommand differs from authorized_keys for $user"
+        expected=1
+        [[ $role != relay ]] || expected=4
+        for name in "maxsessions $expected" 'permittty no' 'disableforwarding yes' 'permituserrc no'; do
+          grep -Fixq -- "$name" "$sshroot/$user.both" || fail "sshd Darwin account effective setting: $user / $name"
+        done
+        "$sshd_bin" -T -f "$sshroot/darwin.conf" -C "user=$user,host=fixture,addr=192.0.2.1" > "$sshroot/$user.darwin"
+        compare=$sshroot/$user.darwin
+        ;;
+      *) compare=$sshroot/$user.on ;;
+    esac
+    cmp -s -- <(grep -iv '^allowusers ' "$sshroot/$user.both") <(grep -iv '^allowusers ' "$compare") \
+      || fail "900/901 Match settings leaked to $user"
+  done
+  pass 'sshd -T: exact AllowUsers and forced commands, separate worker/VM-control/relay restrictions, no 900/901 leakage'
 }
 
 # Inspect evaluated builders as data; do not execute their shell bodies or
@@ -2883,6 +3057,7 @@ check_stubbed_mac() {
   check "$@"
 }
 prior_failures=$failures
+check 'Darwin hub worker key preflight' darwin_hub_key
 check 'generate Fleet script artifacts' artifacts
 if (( failures == prior_failures )); then
   check 'worker SSH keys' worker_keys

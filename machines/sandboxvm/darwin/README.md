@@ -1,0 +1,136 @@
+# Fleet Darwin VM
+
+This how-to enables the `fleet-darwin` worker: a disposable macOS Tart VM on
+`tlamini` that the Fleet hub on `amd-ws` drives. It is off by default. The
+design is pi-config ADR 0013.
+
+| Piece | Where |
+|---|---|
+| Host accounts, VM launch, image tools | `machines/tlamini-fleet-darwin-vm.nix` |
+| SSH proxy and recovery timer on `amd-ws` | `modules/services/fleet-darwin-proxy.nix` |
+| Guest scripts and relays | `machines/sandboxvm/darwin/` |
+
+## Requirements
+
+- A `pi-config` input with `darwinWorker` support, for both hosts.
+- `fleet.host.autoRecycle` on `amd-ws`.
+- FileVault off on `tlamini`. macOS offers no automatic login while FileVault
+  is on, and step 3 of the setup needs automatic login.
+
+## Settings
+
+Add `tlaminiDarwinVm` to `nix-secrets`. Both hosts read it. All keys are
+`ssh-ed25519` public keys.
+
+| Field | Default | Read by |
+|---|---|---|
+| `tlaminiHost` | required | `amd-ws` |
+| `tlaminiHostPublicKey` | required | `amd-ws` |
+| `vmctlAuthorizedKey` | required | both |
+| `relayAuthorizedKey` | required | both |
+| `workerPublicKey` | required | both |
+| `guestUser` | `fleet-worker` | both |
+| `readyTimeoutSec` | `210` (10 to 220) | `amd-ws` |
+| `vmUser` | `fleet-vm` | `tlamini` |
+| `vmctlUid`, `relayUid` | `504`, `505` | `tlamini` |
+| `stateDir` | `/var/lib/fleet-darwin` | `tlamini` |
+
+`workerPublicKey` is the public half of `fleet-darwin-worker-key`. It must differ
+from the vmctl and relay keys and from the `tlamini` agent, admin and
+fleet-worker keys.
+
+`stateDir` must be a directory directly under `/var/lib`, with a name of at most
+47 characters. The account names `fleet-darwin-vmctl` and `fleet-darwin-relay`
+and the vsock port `2222` are fixed.
+
+Add three private keys to the `amd-ws` sops secrets. Use a different key for
+each.
+
+| Secret | Public key goes to | Reaches |
+|---|---|---|
+| `fleet-darwin-worker-key` | the guest (steps 5 and 6), `workerPublicKey` (required) | `fleet-hub.service` |
+| `fleet-darwin-vmctl-key` | `vmctlAuthorizedKey` | `sandboxvm-fleet-darwin.service` |
+| `fleet-darwin-relay-key` | `relayAuthorizedKey` | `sandboxvm-fleet-darwin.service` |
+
+## Set up `tlamini`
+
+1. Set `fleet.tlaminiDarwinVm.enable` to `true` in `machines/tlamini.nix` and
+   deploy (see [`tlamini.md`](../../tlamini.md)).
+2. Create a standard (not administrator) user with the `vmUser` name.
+3. Turn on automatic login for that user, and set its screen to lock at once
+   with the password required.
+4. Create a macOS VM with Tart. In Setup Assistant, create an administrator for
+   maintenance and a standard user with the `guestUser` name.
+5. Copy `/etc/fleet-darwin/guest-kit` into the guest, with the public keys of
+   the worker, vmctl and relay and of the `tlamini` agent, admin and fleet-worker
+   (`authorizedKey`, `adminAuthorizedKey`, `fleetWorkerAuthorizedKey`).
+6. In the guest, run the adaptation script, type `FLEET-DARWIN-BASE` when it
+   asks, then shut the guest down:
+
+   ```sh
+   sudo bash guest-kit/fleet-darwin-adapt.sh \
+     --forbid-key-file vmctl.pub \
+     --forbid-key-file relay.pub \
+     --forbid-key-file tlamini-agent.pub \
+     --forbid-key-file tlamini-admin.pub \
+     --forbid-key-file tlamini-fleet-worker.pub \
+     fleet-worker worker.pub guest-kit
+   sudo shutdown -h now
+   ```
+
+   The script needs at least one `--forbid-key-file`. Pass only the `tlamini`
+   keys that are set and are `ssh-ed25519` keys.
+
+7. On `tlamini`, seal the stopped VM as the base that every run clones. Run it
+   with `sudo` as the user who owns the VM, and give an absolute path. The base
+   is readable by root only.
+
+   ```sh
+   sudo fleet-darwin-seal /Users/<owner>/.tart/vms/<name>
+   ```
+
+8. Build the read-only runtime disk. Run it again after each `pi-config`
+   update.
+
+   ```sh
+   sudo fleet-darwin-build-fleetrt
+   ```
+
+Each run gets a new guest host key on a throwaway `FLEETKEY` disk. The guest
+cannot eject it, so `fleet-darwin-boot.sh` zero-wipes the whole disk and reads
+it back before it starts SSH. If that fails, SSH does not start.
+
+## Enable `amd-ws`
+
+1. Drain active Fleet workers.
+2. Set `fleet.host.darwinWorker` to `true` in `machines/amd-ws.nix` and rebuild.
+3. Check the proxy:
+
+   ```sh
+   systemctl status sandboxvm-fleet-darwin.service
+   ```
+
+A failed proxy is restarted by `sandboxvm-fleet-darwin-recovery.timer` about
+every five minutes. A proxy that you stop stays stopped.
+
+## Roll back
+
+1. Drain active Fleet workers.
+2. On `amd-ws`, set `fleet.host.darwinWorker` to `false` and rebuild.
+3. On `tlamini`, set `fleet.tlaminiDarwinVm.enable` to `false` and deploy.
+4. Remove what activation leaves behind. Stop the VM first:
+
+   ```sh
+   sudo launchctl bootout system/com.fleet.darwin.vm
+   sudo rm -f /Library/LaunchDaemons/com.fleet.darwin.vm.plist
+   sudo rm -f /etc/sudoers.d/fleet-darwin-vm
+   for account in fleet-darwin-vmctl fleet-darwin-relay; do
+     sudo dseditgroup -o edit -d "$account" -t user com.apple.access_ssh
+     sudo dscl . -delete "/Users/$account"
+   done
+   ```
+
+   `launchctl bootout` reports an error if no VM is loaded.
+
+The base image stays in `stateDir`. Delete it yourself when you no longer need
+it.
