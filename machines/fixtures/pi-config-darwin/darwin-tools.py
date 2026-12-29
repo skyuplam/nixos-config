@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import plistlib
+import re
 import shutil
 import socket
 import subprocess
@@ -106,7 +107,12 @@ elif program == "lockf":
     # the standard streams, but not the private lock descriptor.
     sys.exit(subprocess.run(args[4:], check=False).returncode)
 elif program == "cp":
-    assert args[0] in {"-R", "-cR"} and len(args) == 3
+    assert len(args) == 3 and args[0] in {"--", "-R", "-cR"}
+    if args[0] == "--":
+        source, dest = map(inside, args[1:])
+        assert source.is_file() and not pathlib.Path(args[1]).is_symlink()
+        shutil.copyfile(source, dest)
+        sys.exit(0)
     if args[0] == "-cR":
         note("clone")
         source, dest = map(inside, args[1:])
@@ -129,6 +135,7 @@ elif program == "chown":
     for arg in args[2 if args[0] == "-R" else 1:]:
         inside(arg)
 elif program == "install":
+    note("install", stream="install-events")
     options = argparse.ArgumentParser()
     options.add_argument("-d", action="store_true")
     options.add_argument("-m", required=True, type=lambda s: int(s, 8))
@@ -223,7 +230,9 @@ elif program == "vsock-connect":
     assert len(args) == 1 and inside(args[0]).is_socket()
     note("vsock-connect")
 elif program == "vsock-sshd-bridge":
-    disk = work / "dev/disk1"
+    disk = work / "dev/rdisk1"
+    if not disk.exists():
+        disk = work / "dev/disk1"
     assert disk.read_bytes() == bytes(disk.stat().st_size), "bridge must not start before the disk has been wiped"
     assert not (work / "key-mount").exists()
     note("bridge")
@@ -253,29 +262,8 @@ elif program == "diskutil":
                 {"VolumeName": "FLEETKEY", "DeviceIdentifier": "disk1s1"},
             ]})
         print(json.dumps({"AllDisksAndPartitions": partitions}))
-    elif args[0] == "mount":
-        note("mount")
-        assert args[1:3] == ["readOnly", "-mountPoint"]
-        target = inside(args[3])
-        if pathlib.Path(args[4]).name == key_slice:
-            # The disk double holds dummy bytes (not a private key). No SSH daemon uses them.
-            for name in ("ssh_host_ed25519_key", "ssh_host_ed25519_key.pub", "boot_id"):
-                (target / name).touch()
-            (target / "ssh_host_ed25519_key").write_bytes(fixture_key)
-            (work / "key-mount").write_text(str(target))
-        else:
-            assert pathlib.Path(args[4]).name == "disk2s1"
-            (work / "runtime-mount").write_text(str(target))
-    elif args[0] == "unmount" and "fleet-key." in args[-1]:
-        if mode == "unmount-key":
-            sys.exit(1)
-        target = inside(args[-1])
-        if target.is_dir():
-            for file in target.iterdir():
-                file.unlink()
-        (work / "key-mount").unlink(missing_ok=True)
-        note("unmount-key")
-    elif args[0] not in {"unmount", "unmountDisk", "eject"}:
+    else:
+        note("diskutil")
         raise SystemExit(f"unexpected diskutil args: {args}")
 elif program == "plutil":
     assert args == ["-convert", "json", "-o", "-", "-"]
@@ -283,11 +271,49 @@ elif program == "plutil":
 elif program == "mount":
     key = work / "key-mount"
     runtime = work / "runtime-mount"
-    if key.exists():
-        print(f"/dev/{key_slice} on {key.read_text()} (apfs, read-only)")
-    if runtime.exists() and mode != "missing-runtime":
-        flags = "read-write" if mode == "writable-runtime" else "read-only"
-        print(f"/dev/disk2s1 on {runtime.read_text()} (apfs, {flags})")
+    if not args:
+        if key.exists():
+            print(f"/dev/{key_slice} on {key.read_text()} (apfs, read-only)")
+        if runtime.exists() and mode != "missing-runtime":
+            flags = "read-write" if mode == "writable-runtime" else "read-only"
+            print(f"/dev/disk2s1 on {runtime.read_text()} (apfs, {flags})")
+    else:
+        assert len(args) == 6 and args[:4] == ["-t", "apfs", "-o", "rdonly,nobrowse"], args
+        device, target = map(inside, args[4:])
+        assert target.is_dir()
+        note("mount")
+        if device == work / "dev" / key_slice:
+            # The disk double holds dummy bytes (not a private key). No SSH daemon uses them.
+            (target / "ssh_host_ed25519_key").write_bytes(fixture_key)
+            (target / "ssh_host_ed25519_key.pub").write_text("fixture public key\n")
+            (target / "boot_id").write_text("fixture boot ID\n")
+            key.write_text(str(target))
+        else:
+            assert device == work / "dev/disk2s1"
+            runtime.write_text(str(target))
+elif program == "umount":
+    assert len(args) == 2 and args[0] == "-f", args
+    target = inside(args[1])
+    note("umount")
+    for volume, device in (("key-mount", key_slice), ("runtime-mount", "disk2s1")):
+        mounted = work / volume
+        if not mounted.exists():
+            continue
+        point = inside(mounted.read_text())
+        if target not in (point, work / "dev" / device):
+            continue
+        if volume == "key-mount":
+            if mode == "unmount-key":
+                sys.exit(1)
+            for name in ("ssh_host_ed25519_key", "ssh_host_ed25519_key.pub", "boot_id"):
+                (point / name).unlink(missing_ok=True)
+            # Simulate the mount table still showing FLEETKEY despite a successful umount.
+            if mode == "key-stays-mounted":
+                sys.exit(0)
+        mounted.unlink()
+        break
+    else:
+        assert target.parent == work / "dev" and re.fullmatch(r"disk[0-9]+(?:s[0-9]+)*", target.name), args
 elif program == "ifconfig":
     print("inet 127.0.0.1\ninet 169.254.10.11\ninet6 ::1\ninet6 fe80::1%lo0")
     if mode == "external-ipv4":
@@ -295,9 +321,8 @@ elif program == "ifconfig":
     elif mode == "external-ipv6":
         print("inet6 2001:db8::1")
 elif program == "netstat":
-    print("Destination  Gateway\n127.0.0.1  lo0")
-    if mode == "default-route":
-        print("default  192.168.1.1")
+    assert args == ["-rn"], args
+    sys.stdout.write((work / "routes").read_text())
 elif program == "sync":
     assert not args  # A fixture needn't flush the host's buffers.
 else:

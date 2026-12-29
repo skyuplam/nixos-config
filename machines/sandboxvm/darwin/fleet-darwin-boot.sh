@@ -1,9 +1,8 @@
 #!/bin/bash
 # Root LaunchDaemon inside the macOS guest, run on every boot. It serves SSH for
-# one boot only: it takes this boot's host key from the FLEETKEY disk, detaches
-# that disk or zero-wipes it if it stays attached, checks the read-only FLEETRT
-# runtime, then starts the vsock bridge. Every failed check leaves the guest
-# without sshd.
+# one boot only: it takes this boot's host key from the FLEETKEY disk, unmounts
+# and zero-wipes that disk, checks the read-only FLEETRT runtime, then starts the
+# vsock bridge. Every failed check leaves the guest without sshd.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 077
@@ -138,31 +137,39 @@ if [[ -n $key_phys ]]; then
 fi
 
 key_mount=$(mktemp -d /private/var/run/fleet-key.XXXXXX)
-trap 'diskutil unmount force "$key_mount" >/dev/null 2>&1 || true' EXIT
-diskutil unmount force "$key_dev" >/dev/null 2>&1 || true
-diskutil mount readOnly -mountPoint "$key_mount" "$key_dev" >/dev/null
+# mount and umount go straight to the kernel: `diskutil mount` and `unmount`
+# deadlock against diskarbitrationd this early in boot.
+trap 'umount -f "$key_mount" >/dev/null 2>&1 || true' EXIT
+umount -f "$key_dev" >/dev/null 2>&1 || true
+mount -t apfs -o rdonly,nobrowse "$key_dev" "$key_mount" >/dev/null
 require_read_only "$key_mount"
 
 for name in ssh_host_ed25519_key ssh_host_ed25519_key.pub boot_id; do
   [[ -f $key_mount/$name && ! -L $key_mount/$name ]] || fail "FLEETKEY lacks $name"
 done
 rm -rf -- "$RUN_DIR"
-install -d -m 0755 -o root -g wheel "$RUN_DIR"
-install -m 0600 -o root -g wheel "$key_mount/ssh_host_ed25519_key" "$RUN_DIR/ssh_host_ed25519_key"
-install -m 0644 -o root -g wheel "$key_mount/ssh_host_ed25519_key.pub" "$RUN_DIR/ssh_host_ed25519_key.pub"
-install -m 0644 -o root -g wheel "$key_mount/boot_id" "$RUN_DIR/boot_id"
+# Not `install`: on a fresh macOS it is a shim for the absent developer tools.
+mkdir -p "$RUN_DIR"
+chown root:wheel "$RUN_DIR"
+chmod 0755 "$RUN_DIR"
+for name in ssh_host_ed25519_key ssh_host_ed25519_key.pub boot_id; do
+  cp -- "$key_mount/$name" "$RUN_DIR/$name"
+  chown root:wheel "$RUN_DIR/$name"
+done
+chmod 0600 "$RUN_DIR/ssh_host_ed25519_key"
+chmod 0644 "$RUN_DIR/ssh_host_ed25519_key.pub" "$RUN_DIR/boot_id"
 
-# Detach FLEETKEY before any SSH session exists.
-diskutil unmount force "$key_mount" >/dev/null || fail "cannot unmount FLEETKEY"
+# Unmount FLEETKEY before any SSH session exists.
+umount -f "$key_mount" >/dev/null || fail "cannot unmount FLEETKEY"
 trap - EXIT
 rmdir "$key_mount"
 for disk in "${key_disks[@]}"; do
-  # Ejecting the APFS container may already have removed its physical disk.
   [[ -e /dev/$disk ]] || continue
-  # macOS refuses to eject a virtio block device; unmounting is then required.
-  diskutil eject "/dev/$disk" >/dev/null 2>&1 \
-    || diskutil unmountDisk force "/dev/$disk" >/dev/null \
-    || fail "cannot unmount the FLEETKEY disk $disk"
+  # Failures are ignored here: the mount table check below fails closed.
+  for sdev in "/dev/$disk" "/dev/${disk}s"[0-9]*; do
+    [[ -e $sdev ]] || continue
+    umount -f "$sdev" >/dev/null 2>&1 || true
+  done
 done
 mounts=$(mount) || fail "cannot read the mount table"
 [[ $mounts != *" on $key_mount ("* && $mounts != *FLEETKEY* ]] || fail "FLEETKEY is still mounted"
@@ -191,10 +198,12 @@ runtime_volume=$(wait_for_volume FLEETRT) || fail "FLEETRT volume not found"
 read -r runtime_name _ <<<"$runtime_volume"
 [[ $runtime_name =~ $slice_re ]] || fail "unexpected FLEETRT volume name"
 runtime_dev=/dev/$runtime_name
-diskutil unmount force "$runtime_dev" >/dev/null 2>&1 || true
+umount -f "$runtime_dev" >/dev/null 2>&1 || true
 [[ ! -L $RUNTIME ]] || fail "$RUNTIME is a symlink"
-install -d -m 0755 -o root -g wheel "$RUNTIME"
-diskutil mount readOnly -mountPoint "$RUNTIME" "$runtime_dev" >/dev/null
+mkdir -p "$RUNTIME"
+chown root:wheel "$RUNTIME"
+chmod 0755 "$RUNTIME"
+mount -t apfs -o rdonly,nobrowse "$runtime_dev" "$RUNTIME" >/dev/null
 require_read_only "$RUNTIME"
 # The entrypoints of pi-worker-shim-exec; the host checked the whole tree.
 for file in \
@@ -206,7 +215,8 @@ done
 [[ -x $RUNTIME/bin/bun ]] || fail "FLEETRT bin/bun is not executable"
 
 # Containment, checked here as well as on the host: only loopback and
-# link-local addresses, and no default route.
+# link-local addresses, and no default route. The one exception is the link-local,
+# interface-scoped IPv6 default that macOS itself adds for each utun interface.
 interfaces=$(/sbin/ifconfig -a) || fail "cannot list the network interfaces"
 [[ -n $interfaces ]] || fail "the network interface list is empty"
 printf '%s\n' "$interfaces" | awk '
@@ -221,6 +231,7 @@ printf '%s\n' "$interfaces" | awk '
 routes=$(/usr/sbin/netstat -rn) || fail "cannot list the routes"
 [[ -n $routes ]] || fail "the route list is empty"
 printf '%s\n' "$routes" | awk '
+  $1 == "default" && $2 ~ /^fe80::%utun[0-9]+$/ && $3 ~ /I/ && $4 ~ /^utun[0-9]+$/ && substr($2, 8) == $4 { next }
   $1 == "default" || $1 == "0.0.0.0" || $1 == "0.0.0.0/0" || $1 == "::" || $1 == "::/0" { bad = 1 }
   END { exit bad }
 ' || fail "the guest has a default route"

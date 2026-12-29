@@ -2046,7 +2046,7 @@
   darwinTools = pkgs.runCommand "fleet-darwin-behavior-stubs" {} ''
     mkdir -p "$out/bin"
     for tool in id dscl stat ls lockf cp chown install hdiutil launchctl sudo net-sink-exec tart \
-      vsock-connect vsock-sshd-bridge diskutil plutil mount ifconfig netstat sync chmod mv dseditgroup visudo; do
+      vsock-connect vsock-sshd-bridge diskutil plutil mount umount ifconfig netstat sync chmod mv dseditgroup visudo; do
       { printf '#!%s/bin/python3\n' ${pkgs.python3}; cat ${./fixtures/pi-config-darwin/darwin-tools.py}; } > "$out/bin/$tool"
       chmod 0755 "$out/bin/$tool"
     done

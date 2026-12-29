@@ -326,7 +326,7 @@ in {
     # the VM accounts set up on tlamini.
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
-    darwinWorker = lib.mkDefault false;
+    darwinWorker = lib.mkDefault true;
   };
 
   # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.

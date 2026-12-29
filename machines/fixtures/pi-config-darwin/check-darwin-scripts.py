@@ -352,15 +352,53 @@ def test_wrappers(base):
 
 
 def test_boot(base):
-    for mode, message in [("allow-link-local", None), ("apfs-single-store", None),
-                          ("apfs-no-store", "FLEETKEY volume not found"),
-                          ("apfs-two-stores", "FLEETKEY volume not found"),
-                          ("apfs-two-volumes", "FLEETKEY volume not found"), ("external-ipv4", "routable network address"),
-                          ("external-ipv6", "routable network address"), ("default-route", "default route"),
-                          ("missing-runtime", "is not mounted read-only"), ("writable-runtime", "is not mounted read-only"),
-                          ("unmount-key", "cannot unmount FLEETKEY"), ("node-mode", "is not restricted to root"),
-                          ("unwritable-key", "cannot wipe the FLEETKEY disk disk1")]:
+    ipv4_routes = (
+        "Routing tables\n\nInternet:\nDestination  Gateway  Flags  Netif\n"
+        "127.0.0.1  127.0.0.1  UH  lo0\n"
+        "169.254  link#4  UCS  en0\n"
+    )
+    ipv6_routes = "\nInternet6:\nDestination  Gateway  Flags  Netif\n::1  ::1  UHL  lo0\n"
+    scoped_defaults = (
+        "default  fe80::%utun0  UGcIg  utun0\n"
+        "default  fe80::%utun1  UGcIg  utun1\n"
+        "default  fe80::%utun2  UGcIg  utun2\n"
+        "default  fe80::%utun3  UGcIg  utun3\n"
+    )
+    unsafe_ipv4 = {
+        "default-route": "default  192.168.1.1",
+        "default-route-ipv4-zero": "0.0.0.0  192.168.1.1  UG  en0",
+        "default-route-ipv4-prefix": "0.0.0.0/0  192.168.1.1  UG  en0",
+    }
+    unsafe_ipv6 = {
+        "default-route-en0": "default  fe80::%en0  UGcIg  en0",
+        "default-route-unscoped": "default  fe80::%utun0  UGcg  utun0",
+        "default-route-global-gateway": "default  2001:db8::1  UGcIg  utun0",
+        "default-route-scope-mismatch": "default  fe80::%utun1  UGcIg  utun0",
+        "default-route-ipv6-zero": "::  fe80::%utun0  UGcIg  utun0",
+        "default-route-ipv6-prefix": "::/0  fe80::%utun0  UGcIg  utun0",
+    }
+    cases = [
+        ("allow-link-local", None), ("utun-link-local", None),
+        ("apfs-single-store", None), ("apfs-raw-backing", None),
+        ("apfs-no-store", "FLEETKEY volume not found"), ("apfs-two-stores", "FLEETKEY volume not found"),
+        ("apfs-two-volumes", "FLEETKEY volume not found"), ("external-ipv4", "routable network address"),
+        ("external-ipv6", "routable network address"), ("missing-runtime", "is not mounted read-only"),
+        ("writable-runtime", "is not mounted read-only"), ("unmount-key", "cannot unmount FLEETKEY"),
+        ("key-stays-mounted", "FLEETKEY is still mounted"), ("node-mode", "is not restricted to root"),
+        ("unwritable-key", "cannot wipe the FLEETKEY disk disk1"),
+    ]
+    for mode, message in cases + [(label, "default route") for label in (*unsafe_ipv4, *unsafe_ipv6)]:
         case = Case(base, mode)
+        routes = ipv4_routes
+        if mode in unsafe_ipv4:
+            routes += unsafe_ipv4[mode] + "\n"
+        routes += ipv6_routes
+        if mode == "utun-link-local" or mode in unsafe_ipv6:
+            routes += scoped_defaults
+        if mode in unsafe_ipv6:
+            # Allowed stubs must not hide a later unsafe row.
+            routes += unsafe_ipv6[mode] + "\n"
+        case.file("/routes", routes)
         (case.root / "private/var/db").mkdir(parents=True)
         (case.root / "private/var/run").mkdir()
         header = b"APFS\0" + FIXTURE_KEY
@@ -374,6 +412,11 @@ def test_boot(base):
         if apfs:
             container = case.file("/dev/disk3", "synthesized container, not the physical disk")
             nodes += [container, case.file("/dev/disk1s2")]
+        backing_node = disk
+        if mode == "apfs-raw-backing":
+            backing_node = case.file("/dev/rdisk1")
+            backing_node.write_bytes(backing)
+            nodes.append(backing_node)
         for node in nodes[1:]:
             node.chmod(0o666)
         if mode == "unwritable-key":
@@ -385,20 +428,37 @@ def test_boot(base):
         script = case.stage("boot", (SOURCE / "fleet-darwin-boot.sh").read_text())
         # Invalid layouts exercise the full device-discovery retry deadline.
         case.run(script, status=1 if message else 0, message=message, timeout=40 if apfs else 15)
-        bridges = [entry for entry in case.events() if entry[0] == "bridge"]
+        before = case.events()
+        bridges = [entry for entry in before if entry[0] == "bridge"]
         assert bridges == ([] if message else [["bridge", "2222"]]), (mode, bridges)
+        assert not any(entry[0] == "diskutil" for entry in before), mode
+        assert not case.events("install-events"), mode
         if not message:
-            before = case.events()
-            assert before[0][0:4] == ["mount", "mount", "readOnly", "-mountPoint"]
-            assert before[0][-1] == str(case.root / "dev" / key_slice)
-            assert before[1][0] == "unmount-key" and before[1][-1] == before[0][-2]
-            assert disk.read_bytes() == bytes(len(backing))
-            key = case.root / "private/var/run/fleet-sshd/ssh_host_ed25519_key"
-            assert key.read_bytes() == FIXTURE_KEY and key.stat().st_mode & 0o777 == 0o600
+            key_mount, runtime_mount = [entry for entry in before if entry[0] == "mount"]
+            mount_args = ["mount", "-t", "apfs", "-o", "rdonly,nobrowse"]
+            key_dev = str(case.root / "dev" / key_slice)
+            runtime_dev = str(case.root / "dev/disk2s1")
+            assert key_mount[:-1] == [*mount_args, key_dev]
+            assert runtime_mount == [*mount_args, runtime_dev, str(case.root / "Volumes/FLEETRT")]
+            assert before.index(["umount", "-f", key_dev]) < before.index(key_mount)
+            assert before.index(key_mount) < before.index(["umount", "-f", key_mount[-1]]) < before.index(runtime_mount)
+            assert before.index(["umount", "-f", runtime_dev]) < before.index(runtime_mount) < before.index(bridges[0])
+            assert backing_node.read_bytes() == bytes(len(backing))
+            run_dir = case.root / "private/var/run/fleet-sshd"
+            owners = case.events("ownership-events")
+            assert ["chown", "root:wheel", str(run_dir)] in owners
+            for name, contents, permissions in (
+                ("ssh_host_ed25519_key", FIXTURE_KEY, 0o600),
+                ("ssh_host_ed25519_key.pub", b"fixture public key\n", 0o644),
+                ("boot_id", b"fixture boot ID\n", 0o644),
+            ):
+                installed = run_dir / name
+                assert installed.read_bytes() == contents and installed.stat().st_mode & 0o7777 == permissions, name
+                assert ["chown", "root:wheel", str(installed)] in owners
             assert all(node.stat().st_mode & 0o777 == 0o600 for node in nodes)
             case.run(script, status=1, message="refusing to start sshd after a guest reboot")
             assert case.events() == before
-        elif apfs or mode == "unwritable-key":
+        elif apfs or mode in {"unwritable-key", "key-stays-mounted"}:
             assert disk.read_bytes() == backing
             if apfs:
                 assert case.events() == [], (mode, case.events())
