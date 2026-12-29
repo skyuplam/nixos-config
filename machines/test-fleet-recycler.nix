@@ -414,7 +414,7 @@
       from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
       label = (b"fleet-recycler triple public test identity; "
-             b"never authorize outside this fixture")
+               b"never authorize outside this fixture")
       identity = Ed25519PrivateKey.from_private_bytes(hashlib.sha256(label).digest())
       pathlib.Path(sys.argv[1]).write_bytes(identity.private_bytes(
           serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
@@ -602,9 +602,9 @@
         client = '${pi.packages.${system}.bun}/bin/bun ${client}'
         socket_client = '${pkgs.python3}/bin/python3 ${socketClient}'
         workers = {
-            ${lib.optionalString darwin "'fleet-darwin': ('sandboxvm-fleet-darwin', 'fleet-recycler-darwin', '/run/fleet-vm-restart-darwin.sock'),"}
             'fleet-linux': ('microvm@fleet-test', 'fleet-recycler', '/run/fleet-vm-restart.sock'),
             'fleet-windows': ('sandboxvm-fleet-windows', 'fleet-recycler-windows', '/run/fleet-vm-restart-windows.sock'),
+            ${lib.optionalString darwin "'fleet-darwin': ('sandboxvm-fleet-darwin', 'fleet-recycler-darwin', '/run/fleet-vm-restart-darwin.sock'),"}
         }
 
         def prop(unit, name):
@@ -641,8 +641,14 @@
           then "3"
           else "2"
         } and min(uids.values()) > 0, uids
-            assert environ['FLEET_RECYCLER_UIDS'] == ','.join(f'{worker}={uid}' for worker, uid in uids.items())
-            assert environ['FLEET_RECYCLER_UNITS'] == '${lib.optionalString darwin "fleet-darwin=fleet-recycler-darwin.service,"}fleet-linux=fleet-recycler.service,fleet-windows=fleet-recycler-windows.service'
+            assert environ['FLEET_RECYCLER_UIDS'] == ','.join(
+                f'{worker}={uid}' for worker, uid in uids.items()
+            ), environ['FLEET_RECYCLER_UIDS']
+            assert environ['FLEET_RECYCLER_UNITS'] == (
+                'fleet-linux=fleet-recycler.service,'
+                'fleet-windows=fleet-recycler-windows.service'
+                ${lib.optionalString darwin "',fleet-darwin=fleet-recycler-darwin.service'"}
+            ), environ['FLEET_RECYCLER_UNITS']
             assert 'FLEET_RECYCLER_UID' not in environ
 
         for worker, (unit, account, own_socket) in workers.items():
