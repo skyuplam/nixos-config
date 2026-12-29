@@ -61,25 +61,22 @@ each.
    with the password required.
 4. Create a macOS VM with Tart. In Setup Assistant, create an administrator for
    maintenance and a standard user with the `guestUser` name.
-5. Copy `/etc/fleet-darwin/guest-kit` into the guest, with the public keys of
-   the worker, vmctl and relay and of the `tlamini` agent, admin and fleet-worker
-   (`authorizedKey`, `adminAuthorizedKey`, `fleetWorkerAuthorizedKey`).
+5. Copy `/etc/fleet-darwin/guest-kit` and the worker public key into the guest.
+   The kit includes `expected-worker.pub` and `forbidden-keys.pub`, generated
+   from `tlaminiDarwinVm` and the `tlamini` agent, admin and fleet-worker keys in
+   `nix-secrets`. So `fleet-darwin-adapt.sh` accepts only the exact
+   `workerPublicKey`, and rejects the vmctl and relay keys and those `tlamini`
+   keys that are `ssh-ed25519` keys.
 6. In the guest, run the adaptation script, type `FLEET-DARWIN-BASE` when it
    asks, then shut the guest down:
 
    ```sh
-   sudo bash guest-kit/fleet-darwin-adapt.sh \
-     --forbid-key-file vmctl.pub \
-     --forbid-key-file relay.pub \
-     --forbid-key-file tlamini-agent.pub \
-     --forbid-key-file tlamini-admin.pub \
-     --forbid-key-file tlamini-fleet-worker.pub \
-     fleet-worker worker.pub guest-kit
+   sudo bash guest-kit/fleet-darwin-adapt.sh fleet-worker worker.pub guest-kit
    sudo shutdown -h now
    ```
 
-   The script needs at least one `--forbid-key-file`. Pass only the `tlamini`
-   keys that are set and are `ssh-ed25519` keys.
+   To forbid more keys, put one or more `--forbid-key-file <path>` flags before
+   the user name.
 
 7. On `tlamini`, seal the stopped VM as the base that every run clones. Run it
    with `sudo` as the user who owns the VM, and give an absolute path. The base
@@ -88,6 +85,9 @@ each.
    ```sh
    sudo fleet-darwin-seal /Users/<owner>/.tart/vms/<name>
    ```
+
+   Before you reseal, stop `sandboxvm-fleet-darwin.service` on `amd-ws`, and
+   start it again afterwards.
 
 8. Build the read-only runtime disk. Run it again after each `pi-config`
    update.

@@ -25,6 +25,9 @@ if program == "ssh-keygen":
     # Fixture credential files contain public keys only; they are not usable by SSH.
     print(pathlib.Path(args[4]).read_text().strip())
 elif program == "ssh":
+    if scenario == "wrapper":
+        append("wrapper", argv=args, shell=os.environ["SHELL"])
+        sys.exit(0)
     account = args[args.index("-l") + 1]
     append("ssh", account=account, argv=args)
     if account == "fleet-darwin-vmctl":
@@ -70,10 +73,21 @@ elif program == "ssh":
         assert args[-2:] == ["--", "darwin-host.fixture"] and "StrictHostKeyChecking=yes" in args
         append("relay-session")
     else:
-        assert account == "test-guest", account
         assert not (runtime / "known_hosts").exists(), "known_hosts was published before probing"
-        staged_path, = [a.split("=", 1)[1] for a in args if a.startswith("UserKnownHostsFile=")]
-        assert pathlib.Path(staged_path).read_text() == "fleet-darwin " + os.environ["FIXTURE_HOST_KEY"] + "\n"
+        staged_path, = runtime.glob("known_hosts.tmp.*")
+        options = [
+            "BatchMode=yes", "PreferredAuthentications=none", "PubkeyAuthentication=no",
+            "PasswordAuthentication=no", "KbdInteractiveAuthentication=no", "GSSAPIAuthentication=no",
+            "IdentityAgent=none", "StrictHostKeyChecking=yes", f"UserKnownHostsFile={staged_path}",
+            "GlobalKnownHostsFile=/dev/null", "HostKeyAlias=fleet-darwin", "HostKeyAlgorithms=ssh-ed25519",
+            "UpdateHostKeys=no", "ForwardAgent=no", "ClearAllForwardings=yes", "PermitLocalCommand=no",
+            f"ProxyCommand={os.environ['FIXTURE_SOCAT']} STDIO UNIX-CONNECT:{runtime / 'vsock.sock'}",
+            "ConnectTimeout=10", "LogLevel=DEBUG1",
+        ]
+        expected = ["-F", "/dev/null", "-T"] + [part for option in options for part in ("-o", option)]
+        expected += ["-l", os.environ["FIXTURE_GUEST_USER"], "--", "fleet-darwin"]
+        assert args == expected, (args, expected)
+        assert staged_path.read_text() == "fleet-darwin " + os.environ["FIXTURE_HOST_KEY"] + "\n"
         append("probe")
         if scenario == "retry" and not (runtime / "probe-attempted").exists():
             (runtime / "probe-attempted").touch()

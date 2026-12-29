@@ -18,11 +18,14 @@ program = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 state_dir = os.environ.get("FIXTURE_STATE", "/var/lib/fleet-darwin")
 vm_user = os.environ.get("FIXTURE_VM_USER", "fleet-vm")
+vm_uid = {"vmctl-uid": 504, "relay-uid": 505}.get(mode, 550)
+apfs = mode.startswith("apfs-")
+key_slice = "disk3s1" if apfs else "disk1s1"
 fixture_key = b"DISPOSABLE FIXTURE: OPENSSH PRIVATE KEY (not a key)\n"
 
 
-def note(name):
-    with (work / "events").open("a") as out:
+def note(name, *, stream="events"):
+    with (work / stream).open("a") as out:
         out.write(json.dumps([name, *args]) + "\n")
 
 
@@ -36,7 +39,8 @@ if program == "id":
     if args == ["-u"]:
         print(0)
     elif args[:1] == ["-u"]:
-        print(550)
+        assert args == ["-u", vm_user]
+        print(vm_uid)
     elif args[:1] == ["-Gn"]:
         print("staff admin" if mode == "admin" or args[1] == os.environ.get("FAKE_ADMIN_USER") else "staff")
 elif program == "dscl":
@@ -53,9 +57,11 @@ elif program == "dscl":
         note("dscl")
         sys.exit(0)
     assert args == [".", "-list", "/Users", "UniqueID"]
-    accounts = {"fleet-darwin-vmctl": 504, "fleet-darwin-relay": 505, vm_user: 550}
+    accounts = {"fleet-darwin-vmctl": 504, "fleet-darwin-relay": 505, vm_user: vm_uid}
     if mode == "uid-collision":
         accounts["collision-account"] = 504
+    elif mode == "vm-uid-collision":
+        accounts["collision-account"] = vm_uid
     elif mode == "wrong-uid":
         accounts["fleet-darwin-vmctl"] = 599
     for account, uid in accounts.items():
@@ -71,11 +77,17 @@ elif program == "stat":
     uid = os.environ.get("FAKE_STAT_UID", "0") if str(file) == os.environ.get("FAKE_STAT_PATH") else "0"
     print(f"{uid}{' ' if args[1] == '%u %Lp' else ':'}{permissions:o}")
 elif program == "ls":
-    assert args[0] == "-lde" and len(args) == 2
+    if args == ["-led", "."]:
+        target = pathlib.Path.cwd()
+    elif len(args) == 3 and args[:2] == ["-le", "--"]:
+        target = pathlib.Path.cwd() / args[2]
+    else:
+        assert len(args) == 2 and args[0] == "-lde", args
+        target = pathlib.Path(args[1])
     print("drwxr-xr-x root wheel")
-    if mode == "acl-ancestor" and pathlib.Path(args[1]) == work / "var/lib":
+    if mode == "acl-ancestor" and target == work / "var/lib":
         print(" 0: group:staff allow add_file")
-    elif args[1] == os.environ.get("FAKE_ACL_PATH"):
+    elif str(target) == os.environ.get("FAKE_ACL_PATH"):
         print(f" 0: group:staff {os.environ['FAKE_ACL_ACTION']} delete")
 elif program == "lockf":
     assert args[:3] == ["-k", "-t", "40"]
@@ -113,6 +125,7 @@ elif program == "cp":
     else:
         shutil.copy2(source, dest, follow_symlinks=False)
 elif program == "chown":
+    note("chown", stream="ownership-events")
     for arg in args[2 if args[0] == "-R" else 1:]:
         inside(arg)
 elif program == "install":
@@ -170,6 +183,8 @@ elif program == "launchctl":
             sys.exit(1)
 elif program == "sudo":
     note("sudo")
+    if mode == "wrappers":
+        sys.exit(0)  # Only record; never invoke an elevated helper.
     assert args[:3] == ["-n", "-u", vm_user]
     assert pathlib.Path(args[3]).name == "vsock-connect"
     assert args[4:6] == ["--banner", "1500"]
@@ -214,15 +229,35 @@ elif program == "vsock-sshd-bridge":
     note("bridge")
 elif program == "diskutil":
     if args == ["list", "-plist"]:
-        print(json.dumps({"AllDisksAndPartitions": [
-            {"DeviceIdentifier": "disk1", "Partitions": [{"VolumeName": "FLEETKEY", "DeviceIdentifier": "disk1s1"}]},
-            {"DeviceIdentifier": "disk2", "Partitions": [{"VolumeName": "FLEETRT", "DeviceIdentifier": "disk2s1"}]},
-        ]}))
+        partitions = [{"DeviceIdentifier": "disk2", "Partitions": [
+            {"VolumeName": "FLEETRT", "DeviceIdentifier": "disk2s1"},
+        ]}]
+        if apfs:
+            partitions.append({"DeviceIdentifier": "disk1", "Partitions": [
+                {"Content": "Apple_APFS", "DeviceIdentifier": "disk1s2"},
+            ]})
+            volumes = [{"VolumeName": "FLEETKEY", "DeviceIdentifier": "disk3s1"}]
+            stores = [{"DeviceIdentifier": "disk1s2"}]
+            if mode == "apfs-no-store":
+                stores = []
+            elif mode == "apfs-two-stores":
+                partitions.append({"DeviceIdentifier": "disk4", "Partitions": [
+                    {"Content": "Apple_APFS", "DeviceIdentifier": "disk4s2"},
+                ]})
+                stores.append({"DeviceIdentifier": "disk4s2"})
+            elif mode == "apfs-two-volumes":
+                volumes.append({"VolumeName": "FLEETKEY", "DeviceIdentifier": "disk3s2"})
+            partitions.append({"DeviceIdentifier": "disk3", "APFSVolumes": volumes, "APFSPhysicalStores": stores})
+        else:
+            partitions.append({"DeviceIdentifier": "disk1", "Partitions": [
+                {"VolumeName": "FLEETKEY", "DeviceIdentifier": "disk1s1"},
+            ]})
+        print(json.dumps({"AllDisksAndPartitions": partitions}))
     elif args[0] == "mount":
         note("mount")
         assert args[1:3] == ["readOnly", "-mountPoint"]
         target = inside(args[3])
-        if pathlib.Path(args[4]).name == "disk1s1":
+        if pathlib.Path(args[4]).name == key_slice:
             # The disk double holds dummy bytes (not a private key). No SSH daemon uses them.
             for name in ("ssh_host_ed25519_key", "ssh_host_ed25519_key.pub", "boot_id"):
                 (target / name).touch()
@@ -249,7 +284,7 @@ elif program == "mount":
     key = work / "key-mount"
     runtime = work / "runtime-mount"
     if key.exists():
-        print(f"/dev/disk1s1 on {key.read_text()} (apfs, read-only)")
+        print(f"/dev/{key_slice} on {key.read_text()} (apfs, read-only)")
     if runtime.exists() and mode != "missing-runtime":
         flags = "read-write" if mode == "writable-runtime" else "read-only"
         print(f"/dev/disk2s1 on {runtime.read_text()} (apfs, {flags})")

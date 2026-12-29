@@ -1,11 +1,11 @@
 #!/bin/bash
 # One-time adaptation, run as root INSIDE a fresh macOS guest before sealing.
-# Usage: sudo bash fleet-darwin-adapt.sh --forbid-key-file <path>... \
+# Usage: sudo bash fleet-darwin-adapt.sh [--forbid-key-file <path>]... \
 #   <guest-user> <authorized-key-file> <kit-dir>
-# Each --forbid-key-file holds public keys that must not be the worker key (the
-# VM control and relay keys, and tlamini's agent, admin and fleet-worker keys);
-# at least one is required. The kit holds vsock-sshd-bridge (built for macOS) and
-# fleet-darwin-boot.sh.
+# The kit holds vsock-sshd-bridge (built for macOS), fleet-darwin-boot.sh,
+# expected-worker.pub (the only accepted worker key) and forbidden-keys.pub (the
+# VM control and relay keys, and tlamini's agent, admin and fleet-worker keys).
+# Each --forbid-key-file holds more public keys that must not be the worker key.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 022
@@ -19,7 +19,7 @@ fail() {
 }
 
 usage() {
-  echo "usage: sudo bash fleet-darwin-adapt.sh --forbid-key-file <path> [--forbid-key-file <path>]... <guest-user> <authorized-key-file> <kit-dir>" >&2
+  echo "usage: sudo bash fleet-darwin-adapt.sh [--forbid-key-file <path>]... <guest-user> <authorized-key-file> <kit-dir>" >&2
   exit 2
 }
 
@@ -43,33 +43,46 @@ case " $groups " in
   *" admin "*) fail "the guest user must not be in the admin group" ;;
 esac
 
-[[ -f $key_file && ! -L $key_file ]] || fail "the authorized key file is not a regular file"
-# The sentinel keeps every trailing newline, so that only one is accepted.
-key_text=$(cat -- "$key_file" && printf x) || fail "cannot read the authorized key file"
-key_text=${key_text%x}
-key_text=${key_text%$'\n'}
 key_re='^(ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-P][A-Za-z0-9+/]{42})( [^[:cntrl:]]*)?$'
-[[ $key_text =~ $key_re ]] || fail "the authorized key file must hold exactly one ssh-ed25519 public key"
-public_key=${BASH_REMATCH[1]}
+# Sets single_key to the key of a file that holds exactly one. $2 names the file.
+read_single_key() {
+  local text
+  [[ -f $1 && ! -L $1 ]] || fail "$2 is not a regular file"
+  # The sentinel keeps every trailing newline, so that only one is accepted.
+  text=$(cat -- "$1" && printf x) || fail "cannot read $2"
+  text=${text%x}
+  text=${text%$'\n'}
+  [[ $text =~ $key_re ]] || fail "$2 must hold exactly one ssh-ed25519 public key"
+  single_key=${BASH_REMATCH[1]}
+}
+
+read_single_key "$key_file" "the authorized key file"
+public_key=$single_key
+
+for name in vsock-sshd-bridge fleet-darwin-boot.sh expected-worker.pub forbidden-keys.pub; do
+  [[ -f $kit_dir/$name ]] || fail "the kit lacks $name"
+done
 
 # Every non-comment line must hold a key, so that a typo cannot skip the check.
 forbidden_re='(^|[[:space:]])(ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-P][A-Za-z0-9+/]{42})($|[[:space:]])'
-((${#forbid_files[@]} > 0)) || fail "at least one --forbid-key-file is required"
+# Appended, so that the array is never empty: macOS bash 3.2 with `set -u`
+# rejects the expansion of an empty one.
+forbid_files+=("$kit_dir/forbidden-keys.pub")
 for forbid_file in "${forbid_files[@]}"; do
   [[ -f $forbid_file && ! -L $forbid_file ]] || fail "a forbidden key file is not a regular file"
   forbidden_count=0
   while IFS= read -r line || [[ -n $line ]]; do
     [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
     [[ $line =~ $forbidden_re ]] || fail "a forbidden key file has a line without an ssh-ed25519 public key"
-    [[ ${BASH_REMATCH[2]} != "$public_key" ]] || fail "the worker key must differ from every forbidden key"
+    # Anywhere in the line, in case two keys were joined on one.
+    [[ $line != *"$public_key"* ]] || fail "the worker key must differ from every forbidden key"
     forbidden_count=$((forbidden_count + 1))
   done <"$forbid_file"
   ((forbidden_count > 0)) || fail "a forbidden key file holds no public key"
 done
 
-for name in vsock-sshd-bridge fleet-darwin-boot.sh; do
-  [[ -f $kit_dir/$name ]] || fail "the kit lacks $name"
-done
+read_single_key "$kit_dir/expected-worker.pub" "the kit's expected-worker.pub"
+[[ $public_key == "$single_key" ]] || fail "the worker key is not the one in the kit's expected-worker.pub"
 
 echo "Type FLEET-DARWIN-BASE to confirm adapting this guest:"
 read -r confirm || confirm=

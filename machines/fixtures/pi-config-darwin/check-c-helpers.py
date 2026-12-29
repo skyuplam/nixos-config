@@ -168,6 +168,25 @@ def test_connect(directory):
                     assert process.wait(timeout=1) == 0
                     assert process.stdout.read() == expected
 
+        # Capacity includes only the bytes read from the wire; the output
+        # always has a newline for a complete or capacity-limited banner.
+        prefix = b"SSH-2.0-"
+        line_255 = prefix + b"a" * 247
+        line_256 = line_255 + b"Z"
+        for wire, eof, status, stdout, stderr in [
+            (line_255 + b"\n", False, 0, line_255 + b"\n", b""),
+            (line_256 + b"\n", False, 0, line_256 + b"\n", b""),
+            (line_256 + b"b" * 44 + b"\n", False, 0, line_256 + b"\n", b""),
+            (prefix + b"partial", True, 1, b"", b"vsock-connect: no banner\n"),
+        ]:
+            with child(CLIENT, "--banner", "1500", address, stdout=subprocess.PIPE) as process:
+                with configured(listener.accept()[0]) as remote:
+                    remote.sendall(wire)
+                    if eof:
+                        remote.shutdown(socket.SHUT_WR)
+                    out, err = process.communicate(timeout=1)
+                    assert (process.returncode, out, err) == (status, stdout, stderr), (len(wire), out, err)
+
         with child(CLIENT, "--banner", "1500", address, stdout=subprocess.PIPE) as process:
             with configured(listener.accept()[0]):
                 before = time.monotonic()

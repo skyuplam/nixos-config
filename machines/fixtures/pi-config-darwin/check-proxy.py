@@ -25,6 +25,8 @@ def run_checks(manifest, work):
         "FIXTURE_RUNTIME": str(runtime),
         "FIXTURE_EVENTS": str(events_path),
         "FIXTURE_HOST_KEY": guest_host,
+        "FIXTURE_SOCAT": manifest["socat"],
+        "FIXTURE_GUEST_USER": manifest["guestUser"],
     }
 
     def entries():
@@ -67,6 +69,17 @@ def run_checks(manifest, work):
             source = source.replace(manifest[dependency], str(executables[dependency]))
         staged.write_text(source)
         staged.chmod(0o700)
+
+    # Exercise the generated hub entry point, recording argv rather than
+    # re-parsing command text or opening a real SSH connection.
+    arguments = ["-T", "-o", "UserKnownHostsFile=/fixture known hosts", "--", "fleet-darwin",
+                 "", "remote arg with spaces", "$(not executed);*", "line one\nline two"]
+    subprocess.run([executables["wrapper"], *arguments], check=True, timeout=8,
+                   env=dict(env, FIXTURE_SCENARIO="wrapper", SHELL="/sbin/nologin"))
+    assert entries() == [{"event": "wrapper", "shell": manifest["shell"], "argv": [
+        "-F", "/dev/null", "-o", f"ProxyCommand={manifest['socat']} -b 65536 STDIO UNIX-CONNECT:{runtime / 'vsock.sock'}",
+        *arguments,
+    ]}]
 
     def clean_files():
         assert not (runtime / "known_hosts").exists(), "stale known_hosts after proxy exit"

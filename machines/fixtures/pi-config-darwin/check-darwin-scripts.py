@@ -56,7 +56,7 @@ class Case:
         replacements = {
             "/usr/bin/stat": TOOLS / "bin/stat", "/bin/ls": TOOLS / "bin/ls",
             "/usr/bin/dscl": TOOLS / "bin/dscl", "/usr/bin/id": TOOLS / "bin/id",
-            "/usr/bin/lockf": TOOLS / "bin/lockf", "/sbin/ifconfig": TOOLS / "bin/ifconfig",
+            "/usr/bin/sudo": TOOLS / "bin/sudo", "/usr/bin/lockf": TOOLS / "bin/lockf", "/sbin/ifconfig": TOOLS / "bin/ifconfig",
             "/usr/sbin/netstat": TOOLS / "bin/netstat", "/usr/bin/hdiutil": TOOLS / "bin/hdiutil",
             "/usr/bin/perl": PERL, "/usr/bin/openssl": OPENSSL,
             "/usr/bin/install": TOOLS / "bin/install", "/usr/sbin/visudo": TOOLS / "bin/visudo",
@@ -75,16 +75,16 @@ class Case:
         staged.chmod(0o700)
         return staged
 
-    def run(self, script, *args, data="", status=0, message=None):
+    def run(self, script, *args, data="", status=0, message=None, timeout=15):
         result = subprocess.run(["bash", script, *map(str, args)], input=data, capture_output=True,
-                                cwd=self.root, env=self.env, text=True, timeout=15)
+                                cwd=self.root, env=self.env, text=True, timeout=timeout)
         assert result.returncode == status, (script.name, result.returncode, result.stdout, result.stderr)
         if message is not None:
             assert message in result.stderr, (script.name, result.stderr)
         return result.stdout
 
-    def events(self):
-        path = self.root / "events"
+    def events(self, stream="events"):
+        path = self.root / stream
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def unsafe(self, label):
@@ -137,6 +137,8 @@ def test_vmctl(base, root, session, launch, manifest, state, *, custom=False):
         ("complete", None), ("malformed-start", "unexpected start request"),
         ("cr-start", "NUL or CR in the start request"), ("long-start", "start request too long"),
         ("admin", "must not be in the admin group"), ("wrong-owner", "must be owned by root"),
+        ("vm-uid-collision", "must be the only account with uid 550"),
+        ("vmctl-uid", "has a reserved uid"), ("relay-uid", "has a reserved uid"),
         ("exit-during-boot", "the VM exited during boot"),
         ("digest-mismatch", "fleetrt.raw does not match its digest"),
         ("symlink-ancestor", "is a symlink"), ("writable-ancestor", "not group or world writable"),
@@ -185,7 +187,13 @@ def test_vmctl(base, root, session, launch, manifest, state, *, custom=False):
                 assert not (case.state / "tart-home/vms/fleet-darwin-run").exists()
             else:
                 assert events == [], (mode, events)
+                if mode in {"vm-uid-collision", "vmctl-uid", "relay-uid"}:
+                    assert not case.events("ownership-events"), mode
+                    assert not (case.state / "tart-home/vms/fleet-darwin-run").exists(), mode
         else:
+            assert any(event[:3] == ["chown", "-R", manifest["vmUser"] + ":staff"] and
+                       event[3] == str(case.state / "tart-home/vms/fleet-darwin-run")
+                       for event in case.events("ownership-events")), "clone ownership was not set"
             assert re.fullmatch(rf"READY {invocation} ssh-ed25519 [A-Za-z0-9+/]+\n", output), "incorrect READY response"
             named = [entry[:2] for entry in events]
             assert named.index(["launchctl", "kickstart"]) < named.index(["sudo", "-n"]) < len(events) - 1
@@ -270,6 +278,7 @@ def test_live_vmctl(case, script, run, invocation):
 def test_preactivation(base):
     for mode, message in [("valid", None), ("uid-collision", "another account already has uid"),
                           ("wrong-uid", "does not have uid"), ("admin", "must not be in the admin group"),
+                          ("vm-uid-collision", "another account shares uid 550"),
                           ("symlink-home", "must not be a symlink"), ("writable-ancestor", "not group or world writable"),
                           ("wrong-owner", "must be owned by root")]:
         case = Case(base, mode)
@@ -311,8 +320,42 @@ def test_postactivation(base):
                 assert not installed.exists()
 
 
+def test_wrappers(base):
+    for i, manifest in enumerate(MANIFESTS):
+        vm_user = manifest["vmUser"]
+        (base / str(i)).mkdir()
+        case = Case(base / str(i), "wrappers", vm_user=vm_user)
+        (case.root / "etc/sudoers.d").mkdir(parents=True)
+        case.run(case.stage("postactivation", manifest["post"]))
+        sudoers = case.root / "etc/sudoers.d/fleet-darwin-vm"
+        root, relay = HELPERS[i]
+        grants = {}
+        for rule in sudoers.read_text().splitlines():
+            if not rule.strip() or rule.lstrip().startswith("#"):
+                continue
+            account, run_as, helper = re.fullmatch(
+                r'\s*(\S+)\s+ALL\s*=\s*\(\s*(\S+?)\s*\)\s*NOPASSWD:\s*(\S+)\s+""\s*', rule,
+            ).groups()
+            assert account not in grants
+            grants[account] = (run_as, helper)
+        assert grants == {"fleet-darwin-vmctl": ("root", root), "fleet-darwin-relay": (vm_user, relay)}
+        for name, argv in [("vmctl", ["-n", root]), ("relay", ["-u", vm_user, "-n", relay])]:
+            wrapper = artifact_reference(manifest["matches"], f"fleet-darwin-{name}-force")
+            script = case.stage(wrapper.name, wrapper.read_text())
+            before = case.events()
+            case.run(script)
+            after = before + [["sudo", *argv]]
+            assert case.events() == after
+            for unwanted in ("", "--"):
+                case.run(script, unwanted, status=1, message="no arguments are accepted")
+                assert case.events() == after, f"{name} invoked sudo with a nonempty argument vector"
+
+
 def test_boot(base):
-    for mode, message in [("allow-link-local", None), ("external-ipv4", "routable network address"),
+    for mode, message in [("allow-link-local", None), ("apfs-single-store", None),
+                          ("apfs-no-store", "FLEETKEY volume not found"),
+                          ("apfs-two-stores", "FLEETKEY volume not found"),
+                          ("apfs-two-volumes", "FLEETKEY volume not found"), ("external-ipv4", "routable network address"),
                           ("external-ipv6", "routable network address"), ("default-route", "default route"),
                           ("missing-runtime", "is not mounted read-only"), ("writable-runtime", "is not mounted read-only"),
                           ("unmount-key", "cannot unmount FLEETKEY"), ("node-mode", "is not restricted to root"),
@@ -325,7 +368,14 @@ def test_boot(base):
         disk = case.file("/dev/disk1")
         disk.write_bytes(backing)
         disk.chmod(0o444 if mode == "unwritable-key" else 0o666)
-        nodes = [disk, case.file("/dev/disk1s1"), case.file("/dev/rdisk1s1")]
+        apfs = mode.startswith("apfs-")
+        key_slice = "disk3s1" if apfs else "disk1s1"
+        nodes = [disk, case.file(f"/dev/{key_slice}"), case.file(f"/dev/r{key_slice}")]
+        if apfs:
+            container = case.file("/dev/disk3", "synthesized container, not the physical disk")
+            nodes += [container, case.file("/dev/disk1s2")]
+        for node in nodes[1:]:
+            node.chmod(0o666)
         if mode == "unwritable-key":
             assert not os.access(disk, os.W_OK), "fixture requires an unprivileged user for a read-only disk"
         case.file("/Volumes/FLEETRT/bin/bun").chmod(0o755)
@@ -333,13 +383,14 @@ def test_boot(base):
         case.file("/Volumes/FLEETRT/share/pi-config/fleet/cli/bunfig.toml")
         (exec_directory(case) / "vsock-sshd-bridge").symlink_to(TOOLS / "bin/vsock-sshd-bridge")
         script = case.stage("boot", (SOURCE / "fleet-darwin-boot.sh").read_text())
-        case.run(script, status=1 if message else 0, message=message)
+        # Invalid layouts exercise the full device-discovery retry deadline.
+        case.run(script, status=1 if message else 0, message=message, timeout=40 if apfs else 15)
         bridges = [entry for entry in case.events() if entry[0] == "bridge"]
         assert bridges == ([] if message else [["bridge", "2222"]]), (mode, bridges)
         if not message:
             before = case.events()
             assert before[0][0:4] == ["mount", "mount", "readOnly", "-mountPoint"]
-            assert before[0][-1] == str(case.root / "dev/disk1s1")
+            assert before[0][-1] == str(case.root / "dev" / key_slice)
             assert before[1][0] == "unmount-key" and before[1][-1] == before[0][-2]
             assert disk.read_bytes() == bytes(len(backing))
             key = case.root / "private/var/run/fleet-sshd/ssh_host_ed25519_key"
@@ -347,39 +398,86 @@ def test_boot(base):
             assert all(node.stat().st_mode & 0o777 == 0o600 for node in nodes)
             case.run(script, status=1, message="refusing to start sshd after a guest reboot")
             assert case.events() == before
-        elif mode == "unwritable-key":
+        elif apfs or mode == "unwritable-key":
             assert disk.read_bytes() == backing
+            if apfs:
+                assert case.events() == [], (mode, case.events())
+
+
+def canonical_key(configured):
+    return " ".join(configured.split()[:2])
 
 
 def test_adapt(base):
-    for mode, message in [("valid", None), ("admin", "must not be in the admin group"),
-                          ("invalid-user", "invalid guest user"), ("malformed-key", "must hold exactly one ssh-ed25519"),
-                          ("duplicate-key", "must differ from every forbidden key"),
-                          ("no-forbidden-key", "at least one --forbid-key-file is required")]:
+    manifest = MANIFESTS[0]
+    guest_kit = pathlib.Path(manifest["guestKit"])
+    worker = canonical_key(manifest["workerPublicKey"])
+    assert (guest_kit / "expected-worker.pub").read_bytes() == (worker + "\n").encode()
+    for kit, public_keys in [(guest_kit, manifest["forbiddenPublicKeys"]),
+                             (pathlib.Path(manifest["duplicateKeyKit"]), manifest["duplicateForbiddenPublicKeys"])]:
+        expected = {canonical_key(key) for key in public_keys}
+        actual = (kit / "forbidden-keys.pub").read_text().splitlines(keepends=True)
+        assert sorted(actual) == sorted(key + "\n" for key in expected), "incorrect guest kit denylist"
+    denied = (guest_kit / "forbidden-keys.pub").read_text().splitlines(keepends=True)
+
+    # A disposable host key for sshd -T, also a valid but unrelated worker key.
+    key = base / "test-host-key"
+    subprocess.run([OPENSSH / "bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
+    unrelated = key.with_suffix(".pub").read_text()
+    collisions = [(f"denied-line-{i}", "must differ from every forbidden key", i) for i in range(len(denied))]
+    for mode, message, collision in [
+        ("valid", None, None), ("valid-extra", None, None),
+        ("admin", "must not be in the admin group", None),
+        ("invalid-user", "invalid guest user", None),
+        ("malformed-key", "must hold exactly one ssh-ed25519", None),
+        ("mismatched-key", "is not the one in the kit's expected-worker.pub", None),
+        ("missing-expected", "the kit lacks expected-worker.pub", None),
+        ("empty-expected", "expected-worker.pub must hold exactly one ssh-ed25519", None),
+        ("missing-forbidden", "the kit lacks forbidden-keys.pub", None),
+        ("empty-forbidden", "a forbidden key file holds no public key", None),
+        ("extra-comment", "a forbidden key file holds no public key", None),
+        ("extra-empty", "a forbidden key file holds no public key", None),
+        ("extra-collision", "must differ from every forbidden key", None),
+        *collisions,
+    ]:
         case = Case(base, mode)
         (case.root / "etc/ssh").mkdir(parents=True)
         (case.root / "Library/LaunchDaemons").mkdir(parents=True)
-        case.file("kit/fleet-darwin-boot.sh")
-        case.file("kit/vsock-sshd-bridge")
-        key = case.root / "key"
-        subprocess.run([OPENSSH / "bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
-        public_key = key.with_suffix(".pub").read_text()
-        user_key = case.file("worker.pub", "not an SSH key\n" if mode == "malformed-key" else public_key)
-        forbidden = case.root / "other"
-        subprocess.run([OPENSSH / "bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", forbidden], check=True)
-        if mode == "duplicate-key":
-            forbidden.with_suffix(".pub").write_text(public_key)
-        args = [] if mode == "no-forbidden-key" else ["--forbid-key-file", forbidden.with_suffix(".pub")]
-        script = case.stage("adapt", (SOURCE / "fleet-darwin-adapt.sh").read_text())
-        case.run(script, *args, "Bad User" if mode == "invalid-user" else GUEST, user_key, case.root / "kit",
+        kit = guest_kit
+        if mode.startswith(("missing-", "empty-")) or collision is not None:
+            kit = case.root / "kit"
+            kit.mkdir()
+            # Keep all unaffected files byte-identical to the generated kit.
+            for source in guest_kit.iterdir():
+                (kit / source.name).symlink_to(source)
+            # The key manifests must be regular files, never symlinks.
+            for name in ("expected-worker.pub", "forbidden-keys.pub"):
+                (kit / name).unlink()
+                if mode != "missing-" + name.split("-")[0]:
+                    content = (guest_kit / name).read_bytes()
+                    if mode == "empty-" + name.split("-")[0]:
+                        content = b""
+                    elif name == "forbidden-keys.pub" and collision is not None:
+                        lines = denied.copy()
+                        lines[collision] = worker + " retagged\n"
+                        content = "".join(lines).encode()
+                    (kit / name).write_bytes(content)
+        user_key = case.file("worker.pub", {"malformed-key": "not an SSH key\n", "mismatched-key": unrelated}.get(
+            mode, worker + " worker-comment\n"))
+        extras = {"valid-extra": unrelated, "extra-comment": "# no key\n", "extra-empty": "", "extra-collision": worker + "\n"}
+        args = ["--forbid-key-file", case.file("extra.pub", extras[mode])] if mode in extras else []
+        script = case.stage("adapt", (guest_kit / "fleet-darwin-adapt.sh").read_text())
+        case.run(script, *args, "Bad User" if mode == "invalid-user" else GUEST, user_key, kit,
                  data="FLEET-DARWIN-BASE\n", status=1 if message else 0, message=message)
         config = case.root / "etc/ssh/fleet_sshd_config"
         if message:
             assert not config.exists() and not case.events()
+            assert not (case.root / "etc/ssh/fleet_authorized_keys").exists()
+            assert not (case.root / "usr/local/libexec/fleet-darwin").exists()
         else:
             assert config.is_file()
             assert {"KbdInteractiveAuthentication no", "PermitUserRC no"} <= set(config.read_text().splitlines())
-            assert (case.root / "etc/ssh/fleet_authorized_keys").read_text() == "restrict " + " ".join(public_key.split()[:2]) + "\n"
+            assert (case.root / "etc/ssh/fleet_authorized_keys").read_text() == f"restrict {worker}\n"
             assert ["launchctl", "disable", "system/com.openssh.sshd"] in case.events()
             assert ["launchctl", "bootout", "system/com.openssh.sshd"] in case.events()
             shim = (case.root / "usr/local/libexec/fleet-darwin/pi-worker-shim-exec").read_text()
@@ -399,13 +497,33 @@ def test_adapt(base):
 
 def test_seal(base):
     names = ("config.json", "disk.img", "nvram.bin")
+    seal = (SOURCE / "fleet-darwin-seal.sh").read_text()
+    root_uid = pathlib.Path("/").stat().st_uid
+    if sys.platform == "linux" and root_uid == 65534:
+        # Nix's unmapped sandbox root is neither root nor the invoker. Map
+        # that external anchor to the fixture root, like the Darwin commands
+        # and endpoints in Case.stage. Every relative step from that root
+        # still uses the real production O_NOFOLLOW/fstat and checks.
+        prefix = 'my @parts = grep { length } split m{/}, $source;'
+        anchor = 'sysopen(my $dir, "/", $flags)'
+        assert seal.count(prefix) == seal.count(anchor) == 1, "seal fixture root seam changed"
+        seal = seal.replace(prefix, r'''my $walk_root = $ENV{FLEET_TEST_SEAL_ROOT};
+  $source =~ s/^\Q$walk_root\E(?=\/)// or die "source outside the test root\n";
+  ''' + prefix).replace(anchor, 'sysopen(my $dir, $walk_root, $flags)')
+    else:
+        assert root_uid in {0, os.getuid()}, ("unexpected source fixture root owner", root_uid)
     for mode, message in [("valid", None), ("failed-install", None),
                           ("running", "the source VM is running"), ("disk-symlink", "lacks a regular disk.img"),
                           ("disk-hardlink", "must have exactly one link"),
                           ("writable-ancestor", "is group or world writable"),
                           ("source-writable", "is group or world writable"),
+                          ("source-newline", "paths must not contain newlines"),
+                          ("source-symlink-ancestor", "cannot open the directory"),
+                          ("disk-group-writable", "disk.img is group or world writable"),
+                          ("disk-world-writable", "disk.img is group or world writable"),
+                          ("disk-allow-acl", "disk.img has an ACL that is not deny-only"),
                           ("acl-ancestor", "has an ACL"), ("source-allow-acl", "is not deny-only"),
-                          ("source-wrong-owner", "is not owned by root"),
+                          ("source-wrong-owner", "is not owned by root or the invoking user"),
                           ("destination-wrong-owner", "is not owned by root"),
                           ("long-state", "must be a directory directly under /var/lib")]:
         case = Case(base, mode)
@@ -416,7 +534,8 @@ def test_seal(base):
         for name, payload in payloads.items():
             case.file(f"home/source/{name}").write_bytes(payload)
         case.env["SUDO_UID"] = str(os.getuid())
-        script = case.stage("seal", (SOURCE / "fleet-darwin-seal.sh").read_text())
+        case.env["FLEET_TEST_SEAL_ROOT"] = str(base)
+        script = case.stage("seal", seal)
         sealed = case.state / "tart-home/vms/fleet-darwin-base"
 
         def check_base(expected):
@@ -458,15 +577,31 @@ def test_seal(base):
                 os.link(origin / "disk.img", origin / "extra-link")
             if mode == "source-writable":
                 origin.parent.chmod(0o777)
+            if mode == "source-newline":
+                origin = origin.rename(origin.with_name("source\nnewline"))
+            if mode == "source-symlink-ancestor":
+                ancestor = origin.parent
+                relocated = ancestor.rename(case.root / "relocated-home")
+                ancestor.symlink_to(relocated, target_is_directory=True)
+            if mode in {"disk-group-writable", "disk-world-writable"}:
+                (origin / "disk.img").chmod(0o660 if mode == "disk-group-writable" else 0o602)
+            if mode == "disk-allow-acl":
+                case.env.update(FAKE_ACL_PATH=str(origin / "disk.img"), FAKE_ACL_ACTION="allow")
             if mode == "source-allow-acl":
                 case.env.update(FAKE_ACL_PATH=str(origin.parent), FAKE_ACL_ACTION="allow")
-            if mode.endswith("wrong-owner"):
-                case.env.update(FAKE_STAT_UID="599", FAKE_STAT_PATH=str(origin.parent if mode.startswith("source") else case.state))
+            if mode == "source-wrong-owner":
+                assert os.getuid() != 0, "fixture requires an unprivileged user for a non-root source"
+                case.env["SUDO_UID"] = str(os.getuid() + 1)
+            if mode == "destination-wrong-owner":
+                case.env.update(FAKE_STAT_UID="599", FAKE_STAT_PATH=str(case.state))
             case.unsafe(mode)
             state = case.state.parent / ("a" * 48) if mode == "long-state" else case.state
             case.run(script, origin, state, status=1, message=message)
         if message:
             assert not sealed.exists() and not case.events()
+            assert not case.events("ownership-events")
+            if mode == "source-newline":
+                assert not (case.state / "tart-home").exists()
 
 
 def artifacts(helpers):
@@ -482,10 +617,16 @@ checks = [
     (test_launcher, (launch, relay)),
     (test_vmctl, (root, session, launch, MANIFESTS[0], STATE)),
     (test_vmctl, (custom_root, custom_session, custom_launch, MANIFESTS[1], CUSTOM_STATE)),
-    (test_preactivation, ()), (test_postactivation, ()), (test_boot, ()), (test_adapt, ()), (test_seal, ()),
+    (test_preactivation, ()), (test_postactivation, ()), (test_wrappers, ()),
+    (test_adapt, ()), (test_seal, ()), (test_boot, ()),
 ]
 for check, arguments in checks:
-    with tempfile.TemporaryDirectory(prefix="fdv-", dir="/tmp") as work:
+    # The real sealing walk rejects /tmp (01777); Nix's /build and the
+    # private directory created here form a non-group/world-writable chain.
+    fixture_parent = pathlib.Path.cwd() if check is test_seal else "/tmp"
+    with tempfile.TemporaryDirectory(prefix="fdv-", dir=fixture_parent) as work:
+        if check is test_seal:
+            pathlib.Path(work).chmod(0o755)
         try:
             check(pathlib.Path(work), *arguments, **({"custom": True} if arguments and arguments[-1] == CUSTOM_STATE else {}))
         except Exception as error:

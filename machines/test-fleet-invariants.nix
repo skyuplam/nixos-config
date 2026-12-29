@@ -1077,7 +1077,9 @@
   proxyBehaviorService = proxyBehavior.systemd.services.${darwinProxyName}.serviceConfig;
   proxyBehaviorManifest = pkgs.writeText "fleet-proxy-behavior.json" (builtins.toJSON {
     proxy = proxyBehaviorService.ExecStart;
-    inherit (proxyBehaviorSettings) runtimeDir hostAlias hostPublicKey;
+    inherit (proxyBehaviorSettings) runtimeDir hostAlias hostPublicKey guestUser;
+    socat = "${proxyToolPackage}/bin/socat";
+    shell = proxyBehaviorPkgs.runtimeShell;
     inherit (proxyBehavior.services.fleetDarwinProxy) vmctlUser;
     wrapper = proxyBehavior.services.fleetDarwinProxy.sshBin;
     recovery = proxyBehavior.systemd.services.sandboxvm-fleet-darwin-recovery.serviceConfig.ExecStart;
@@ -1985,23 +1987,46 @@
       }).config)
     invalidDarwinVm;
 
-  darwinVmBuildScript = stateDir: let
-    inputs = mkDarwinVmInputs {vm = darwinVmSecrets // {inherit stateDir;};};
-    cfg =
-      (evalDarwinVm {
-        enable = true;
-        inputs = inputs // {pi-config = inputs.pi-config // {lib.mkFleetDarwinRuntime = _: {tree = runtimeTreeFixture;};};};
-        testPkgs = pkgs // {stdenv = pkgs.stdenv // {hostPlatform = pkgs.stdenv.hostPlatform // {isDarwin = true;};};};
-      }).config;
-  in "${lib.findFirst (p: lib.getName p == "fleet-darwin-build-fleetrt") null cfg.environment.systemPackages}/bin/fleet-darwin-build-fleetrt";
-  darwinVmActivation = cfg: vmUser: stateDir: {
+  darwinVmBuildConfig = stateDir: tlamini: let
+    inputs = mkDarwinVmInputs {
+      vm = darwinVmSecrets // {inherit stateDir;};
+      inherit tlamini;
+    };
+  in
+    (evalDarwinVm {
+      enable = true;
+      inputs = inputs // {pi-config = inputs.pi-config // {lib.mkFleetDarwinRuntime = _: {tree = runtimeTreeFixture;};};};
+      testPkgs =
+        pkgs
+        // {
+          stdenv = pkgs.stdenv // {hostPlatform = pkgs.stdenv.hostPlatform // {isDarwin = true;};};
+          # The guest kit is real; only its macOS-only bridge is substituted.
+          runCommandCC = name:
+            if name == "vsock-sshd-bridge"
+            then _: _: darwinTools
+            else pkgs.runCommandCC name;
+        };
+    }).config;
+  darwinVmBuild = stateDir: darwinVmBuildConfig stateDir darwinVmHostSettings;
+  darwinVmDuplicateKeyBuild = darwinVmBuildConfig "/var/lib/fleet-darwin" (darwinVmHostSettings
+    // {
+      adminAuthorizedKey = "${darwinVmKeys.agent} duplicate-admin-fixture";
+    });
+  darwinVmActivation = cfg: vmUser: stateDir: let
+    build = darwinVmBuild stateDir;
+  in {
     inherit vmUser;
     inherit (darwinPairingSettings) guestUser;
     pre = cfg.system.activationScripts.preActivation.text;
     post = cfg.system.activationScripts.postActivation.text;
     allow = cfg.environment.etc."ssh/sshd_config.d/052-fleet-darwin-vm.conf".text or "";
     matches = cfg.environment.etc."ssh/sshd_config.d/901-fleet-darwin-vm.conf".text or "";
-    buildScript = darwinVmBuildScript stateDir;
+    buildScript = "${lib.findFirst (p: lib.getName p == "fleet-darwin-build-fleetrt") null build.environment.systemPackages}/bin/fleet-darwin-build-fleetrt";
+    guestKit = build.environment.etc."fleet-darwin/guest-kit".source;
+    duplicateKeyKit = darwinVmDuplicateKeyBuild.environment.etc."fleet-darwin/guest-kit".source;
+    inherit (darwinVmSecrets) workerPublicKey;
+    forbiddenPublicKeys = darwinForbiddenPublicKeys;
+    duplicateForbiddenPublicKeys = [darwinVmKeys.vmctl darwinVmKeys.relay darwinVmKeys.agent "${darwinVmKeys.agent} duplicate-admin-fixture" darwinVmKeys.worker];
     runtimeTree = runtimeTreeFixture;
   };
   darwinVmManifest = pkgs.writeText "fleet-darwin-vm-invariant.json" (builtins.toJSON [
@@ -2224,15 +2249,16 @@ in
         bash -n "$script"
         shellcheck "$script"
       done
+      cc_flags=(-O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer)
       for helper in net-sink-exec vsock-connect; do
-        ${pkgs.stdenv.cc}/bin/cc -O2 -Wall -Wextra -Werror "$darwin_source/$helper.c" -o "$helper"
+        ${pkgs.stdenv.cc}/bin/cc "''${cc_flags[@]}" "$darwin_source/$helper.c" -o "$helper"
       done
-      ${pkgs.stdenv.cc}/bin/cc -O2 -Wall -Wextra -Werror -DRELAY_IDLE_TIMEOUT_MS=200 -DCONNECT_TIMEOUT_MS=200 \
+      ${pkgs.stdenv.cc}/bin/cc "''${cc_flags[@]}" -DRELAY_IDLE_TIMEOUT_MS=200 -DCONNECT_TIMEOUT_MS=200 \
         "$darwin_source/vsock-connect.c" -o vsock-connect-fast
-      ${pkgs.stdenv.cc}/bin/cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+      ${pkgs.stdenv.cc}/bin/cc "''${cc_flags[@]}" \
         -DFLEET_BRIDGE_UNIT_TEST -I "$darwin_source" \
         ${./fixtures/pi-config-darwin/bridge-unit.c} -o bridge-unit
-      ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 python3 ${./fixtures/pi-config-darwin/check-c-helpers.py}
+      ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 python3 ${./fixtures/pi-config-darwin/check-c-helpers.py}
       node ${checkDarwinVm} ${darwinVmManifest} vm-helpers.json
       python3 ${./fixtures/pi-config-darwin/check-darwin-scripts.py} "$darwin_source" ${darwinVmManifest} vm-helpers.json \
         ${darwinTools} ${pkgs.openssh} ${pkgs.perl}/bin/perl ${pkgs.openssl}/bin/openssl

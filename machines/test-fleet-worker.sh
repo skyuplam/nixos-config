@@ -388,7 +388,9 @@ let
     };
   } ]);
   enabled = mac.users.users ? fleet-worker;
-  dropins = lib.mapAttrs (_: v: v.text) mac.environment.etc;
+  # The guest kit is a directory source, not a text sshd drop-in.
+  dropins = lib.mapAttrs (_: v: v.text)
+    (lib.filterAttrs (name: _: lib.hasPrefix "ssh/sshd_config.d/" name) mac.environment.etc);
   darwinHost = import ./machines/tlamini.nix { config = mac; inherit inputs lib pkgs; };
   rawHost = darwinHost.config or darwinHost;
   parse = import ./lib/ed25519.nix;

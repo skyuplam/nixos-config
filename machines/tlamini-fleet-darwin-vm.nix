@@ -39,6 +39,10 @@
     (tlaminiSettings.fleetWorkerAuthorizedKey or null)
   ];
   unusedElsewhere = keyData: keyData == null || !(builtins.elem keyData otherKeyData);
+  # The host-side keys that must never open the guest.
+  forbiddenGuestKeyData =
+    lib.unique (builtins.filter (keyData: keyData != null) ([vmctlKeyData relayKeyData] ++ otherKeyData));
+  publicKeyLine = keyData: "ssh-ed25519 ${keyData}\n";
 
   validUid = uid:
     builtins.isInt uid
@@ -64,6 +68,10 @@
     assert_safe_dir_chain() {
       local target=$1 current="" part info mode listing
       local -a parts
+      if [[ $target == *$'\n'* ]]; then
+        echo "error: paths must not contain newlines" >&2
+        return 1
+      fi
       # Apple's own /var -> private/var is the only symlink that is followed.
       if [[ $target == /var/* && -L /var && $(/usr/bin/readlink /var) == private/var ]]; then
         target=/private$target
@@ -141,6 +149,10 @@
     cp ${helper "vsock-sshd-bridge"} "$out/vsock-sshd-bridge"
     cp ${./sandboxvm/darwin/fleet-darwin-adapt.sh} "$out/fleet-darwin-adapt.sh"
     cp ${./sandboxvm/darwin/fleet-darwin-boot.sh} "$out/fleet-darwin-boot.sh"
+    # fleet-darwin-adapt.sh accepts only this worker key, and no forbidden key.
+    # An empty file, from a missing or invalid key, makes it fail closed.
+    cp ${pkgs.writeText "expected-worker.pub" (lib.optionalString (workerKeyData != null) (publicKeyLine workerKeyData))} "$out/expected-worker.pub"
+    cp ${pkgs.writeText "forbidden-keys.pub" (lib.concatMapStrings publicKeyLine forbiddenGuestKeyData)} "$out/forbidden-keys.pub"
   '';
 
   runtimeTree =
@@ -315,6 +327,13 @@
 
     vm_uid=$(id -u "$vm_user") || fail "user $vm_user does not exist"
     [ "$vm_uid" != 0 ] || fail "$vm_user must not be root"
+    case $vm_uid in
+      ${toString vmctlUid} | ${toString relayUid}) fail "$vm_user has a reserved uid" ;;
+    esac
+    # No other account may share the uid that gets the clone and runs the VM.
+    vm_accounts=$(/usr/bin/dscl . -list /Users UniqueID </dev/null) || fail "cannot list accounts"
+    vm_uid_owners=$(printf '%s\n' "$vm_accounts" | awk -v uid="$vm_uid" '$NF == uid { print $1 }')
+    [ "$vm_uid_owners" = "$vm_user" ] || fail "$vm_user must be the only account with uid $vm_uid"
     groups=$(id -Gn "$vm_user") || fail "cannot determine the groups of $vm_user"
     [ -n "$groups" ] || fail "cannot determine the groups of $vm_user"
     case " $groups " in
@@ -565,25 +584,23 @@ in {
     environment = {
       systemPackages = [buildFleetRt seal];
 
-      etc =
-        {
-          # Adds to the AllowUsers list in 050-tlamini.conf, outside any Match.
-          "ssh/sshd_config.d/052-fleet-darwin-vm.conf".text = ''
-            AllowUsers ${vmctlAccount} ${relayAccount}
+      etc = {
+        # Adds to the AllowUsers list in 050-tlamini.conf, outside any Match.
+        "ssh/sshd_config.d/052-fleet-darwin-vm.conf".text = ''
+          AllowUsers ${vmctlAccount} ${relayAccount}
+        '';
+
+        # A late file, so that its Match blocks capture no later settings.
+        # The keepalives end a dead control session, which frees the VM lock.
+        "ssh/sshd_config.d/901-fleet-darwin-vm.conf".text =
+          matchBlock vmctlAccount vmctlWrapper 1 "  ClientAliveInterval 15\n  ClientAliveCountMax 3\n"
+          + matchBlock relayAccount relayWrapper 4 ""
+          + ''
+            Match all
           '';
 
-          # A late file, so that its Match blocks capture no later settings.
-          # The keepalives end a dead control session, which frees the VM lock.
-          "ssh/sshd_config.d/901-fleet-darwin-vm.conf".text =
-            matchBlock vmctlAccount vmctlWrapper 1 "  ClientAliveInterval 15\n  ClientAliveCountMax 3\n"
-            + matchBlock relayAccount relayWrapper 4 ""
-            + ''
-              Match all
-            '';
-        }
-        // lib.optionalAttrs isDarwin {
-          "fleet-darwin/guest-kit".source = guestKit;
-        };
+        "fleet-darwin/guest-kit".source = guestKit;
+      };
     };
 
     system.activationScripts = {
@@ -648,6 +665,12 @@ in {
               exit 1
               ;;
           esac
+          fleet_darwin_others=$(printf '%s\n' "$fleet_darwin_accounts" \
+            | /usr/bin/awk -v name="$fleet_darwin_vm_user" -v uid="$fleet_darwin_vm_uid" '$1 != name && $NF == uid { print $1 }')
+          if [ -n "$fleet_darwin_others" ]; then
+            echo "error: another account shares uid $fleet_darwin_vm_uid with '$fleet_darwin_vm_user'" >&2
+            exit 1
+          fi
           fleet_darwin_require_non_admin "$fleet_darwin_vm_user"
         fi
       '';
