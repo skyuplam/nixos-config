@@ -220,12 +220,12 @@
         "rev": "7e70170ff8f187a434f2234c422c0ed5926ac0a8",
         "revCount": 64,
         "type": "git",
-        "url": "file:./../nix-secrets?shadow=1"
+        "url": "file:./../../nix-secrets?shadow=1"
       },
       "original": {
         "ref": "main",
         "type": "git",
-        "url": "file:./../nix-secrets?shadow=1"
+        "url": "file:./../../nix-secrets?shadow=1"
       }
     },
     "nixpkgs": {

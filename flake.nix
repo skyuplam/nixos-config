@@ -34,7 +34,7 @@
     };
     # FIXME: https://github.com/NixOS/nix/issues/12281
     nix-secrets = {
-      url = "git+file:./../nix-secrets?shadow=1&ref=main";
+      url = "git+file:./../../nix-secrets?shadow=1&ref=main";
     };
     pi-config = {
       url = "git+file:./../pexip/pi-config?shadow=1&ref=main";
