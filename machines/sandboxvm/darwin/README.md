@@ -152,6 +152,90 @@ and rebuild. That one line is enough. To also remove the guest's permission, set
 `allowWorkspaceTools` to `false`, deploy `tlamini` and run
 `sudo fleet-darwin-build-fleetrt` again.
 
+## Install or update Xcode in the base
+
+Install Xcode from an offline `.xip` archive so you never sign into an Apple ID
+inside the guest. Full Xcode also provides `git` for `repo-workspace` tasks.
+
+1. Drain active tasks and stop `sandboxvm-fleet-darwin.service` on `amd-ws`.
+2. Download the `Xcode_*.xip` matching your guest macOS version from the Apple
+   Developer portal and copy it to `tlamini`.
+3. On `tlamini`, create a staging directory, stage the `.xip` file, and clone
+   the sealed base (give `vmUser` ownership of `cache/` and `tmp/` so Tart can
+   run):
+
+   ```sh
+   stage=/private/var/lib/fleet-darwin-stage
+   sudo mkdir -p "$stage/vms" "$stage/xcode" "$stage/cache" "$stage/tmp"
+   sudo chown root:wheel "$stage" "$stage/vms" "$stage/xcode"
+   sudo chmod 0755 "$stage" "$stage/vms" "$stage/xcode"
+   sudo mv ~/Xcode.xip "$stage/xcode/Xcode.xip"
+   sudo chown root:wheel "$stage/xcode/Xcode.xip"
+   sudo chmod 0644 "$stage/xcode/Xcode.xip"
+   sudo /bin/cp -cR /var/lib/fleet-darwin/tart-home/vms/fleet-darwin-base      "$stage/vms/fleet-darwin-xcode"
+   sudo chown -R fleet-vm:staff      "$stage/vms/fleet-darwin-xcode" "$stage/cache" "$stage/tmp"
+   ```
+
+4. If the base disk is still the default `50 GB`, grow it to `100 GB` and expand
+   the APFS container. Apple places an `Apple_APFS_Recovery` partition on
+   `disk0s3` after `disk0s2`, which makes `diskutil apfs resizeContainer` fail
+   with error `-69519` unless you remove `disk0s3` from Recovery mode first:
+
+   ```sh
+   tart=$(ls -d /nix/store/*-tart-2.43.0/tart.app/Contents/MacOS/tart | tail -n 1)
+   sudo -u fleet-vm env HOME=/Users/fleet-vm TART_HOME="$stage" TART_NO_AUTO_PRUNE=1      "$tart" set fleet-darwin-xcode --disk-size 100
+   sudo -u fleet-vm env HOME=/Users/fleet-vm TART_HOME="$stage" TART_NO_AUTO_PRUNE=1      "$tart" run --recovery --vnc-experimental fleet-darwin-xcode
+   ```
+
+   Connect over VNC, choose **Options** then **Continue**, open **Utilities**
+   then **Terminal**, confirm `disk0s3` is `Apple_APFS_Recovery`, remove it,
+   expand `disk0s2`, and shut down:
+
+   ```sh
+   diskutil list physical
+   diskutil eraseVolume free none disk0s3
+   diskutil apfs resizeContainer disk0s2 0
+   shutdown -h now
+   ```
+
+5. Boot the staged VM with the read-only `.xip` share:
+
+   ```sh
+   sudo -u fleet-vm env HOME=/Users/fleet-vm TART_HOME="$stage" TART_NO_AUTO_PRUNE=1      "$tart" run --vnc-experimental fleet-darwin-xcode      --dir=xcode:"$stage/xcode":ro
+   ```
+
+   Connect over VNC, open Terminal as your maintenance administrator, unpack and
+   install Xcode, clear the one-shot boot sentinel, and shut down:
+
+   ```sh
+   cd /tmp
+   xip -x "/Volumes/My Shared Files/xcode/Xcode.xip"
+   sudo rm -rf /Applications/Xcode.app
+   sudo mv /tmp/Xcode.app /Applications/Xcode.app
+   sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
+   sudo xcodebuild -license accept
+   sudo xcodebuild -runFirstLaunch
+   git --version && xcodebuild -version && df -h /
+   sudo rm -f /private/var/db/fleet-darwin-booted
+   sudo shutdown -h now
+   ```
+
+6. On `tlamini`, reseal the stopped VM and remove the staging directory:
+
+   ```sh
+   sudo chown -R root:wheel "$stage/vms/fleet-darwin-xcode"
+   sudo fleet-darwin-seal "$stage/vms/fleet-darwin-xcode"
+   sudo rm -rf "$stage"
+   ```
+
+7. On `amd-ws`, start `sandboxvm-fleet-darwin.service` and confirm `git`,
+   `xcodebuild`, and free disk space through a workspace dispatch:
+
+   ```sh
+   sudo systemctl start sandboxvm-fleet-darwin.service
+   fleet dispatch fleet-darwin vertex      'Use bash to run "git --version && xcodebuild -version && df -h /" and reply with that output.'      --tools workspace
+   ```
+
 ## Roll back
 
 1. Drain active Fleet workers.
