@@ -144,7 +144,7 @@ in {
   imports = [./tlamini-fleet-worker.nix ./tlamini-fleet-darwin-vm.nix];
 
   fleet.tlamini.enable = lib.mkDefault true;
-  fleet.tlaminiDarwinVm.enable = lib.mkDefault false;
+  fleet.tlaminiDarwinVm.enable = lib.mkDefault true;
 
   nixpkgs = {
     hostPlatform = "aarch64-darwin";
