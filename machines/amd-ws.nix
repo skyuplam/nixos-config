@@ -19,6 +19,7 @@
   enableFleetWindows = config.fleet.host.windowsWorker;
   enableFleetWindowsTools = config.fleet.host.windowsWorkspaceTools;
   enableFleetDarwin = config.fleet.host.darwinWorker;
+  enableFleetDarwinTools = config.fleet.host.darwinWorkspaceTools;
 
   # `repoId` to host directory, from the private input so that no local path is
   # checked in here.
@@ -229,7 +230,10 @@
       agentRole = "worker";
       platform = "darwin";
       isolationProfile = "darwin-shareless-vm";
-      toolProfile = "none";
+      toolProfile =
+        if enableFleetDarwinTools
+        then "workspace"
+        else "none";
       ssh = {
         hostAlias = "fleet-darwin";
         user =
@@ -240,7 +244,9 @@
         identityFile = "/run/credentials/fleet-hub.service/fleet-darwin-worker-key";
         inherit (config.services.fleetDarwinProxy) sshBin;
         connectTimeoutSec = 10;
-        remoteCommand = ["pi-worker-shim" "--stdio" "--darwin-vm"];
+        remoteCommand =
+          ["pi-worker-shim" "--stdio" "--darwin-vm"]
+          ++ lib.optional enableFleetDarwinTools "--allow-darwin-vm-tools";
       };
     }));
 in {
@@ -319,14 +325,23 @@ in {
     # Roll back: drain, set `false`, rebuild.
     windowsWorkspaceTools = lib.mkDefault true;
 
-    # Shareless `fleet-darwin` Tart VM worker on `tlamini`, `--no-tools`. The
-    # bare-metal `tlamini` canary is separate. Needs `autoRecycle`, a pi-config
-    # input with `darwinWorker` support, `tlaminiDarwinVm` and the
-    # `fleet-darwin-{worker,vmctl,relay}-key` sops secrets in nix-secrets, and
-    # the VM accounts set up on tlamini.
+    # Shareless `fleet-darwin` Tart VM worker on `tlamini`, `--no-tools` unless
+    # `darwinWorkspaceTools` is on. The bare-metal `tlamini` canary is separate.
+    # Needs `autoRecycle`, a pi-config input with `darwinWorker` support,
+    # `tlaminiDarwinVm` and the `fleet-darwin-{worker,vmctl,relay}-key` sops
+    # secrets in nix-secrets, and the VM accounts set up on tlamini.
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
     darwinWorker = lib.mkDefault true;
+
+    # Workspace tools for `fleet-darwin`: its tasks may then use Pi's file and
+    # shell tools inside the guest. The bare-metal `tlamini` canary never has
+    # them. Needs `darwinWorker`, a pi-config input with `darwinTools` support
+    # and `tlaminiDarwinVm.allowWorkspaceTools = true`, deployed to `tlamini`
+    # first: machines/sandboxvm/darwin/README.md.
+    # Enable: drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild.
+    darwinWorkspaceTools = lib.mkDefault false;
   };
 
   # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.
@@ -569,6 +584,23 @@ in {
       {
         assertion = piCompat.windowsTools;
         message = "amd-ws: enableFleetWindowsTools needs a pi-config input with windowsTools support.";
+      }
+    ]
+    ++ lib.optionals enableFleetDarwinTools [
+      {
+        assertion = enableFleetDarwin;
+        message = "amd-ws: enableFleetDarwinTools needs enableFleetDarwin.";
+      }
+      {
+        assertion = piCompat.darwinTools;
+        message = "amd-ws: enableFleetDarwinTools needs a pi-config input with darwinTools support.";
+      }
+      {
+        assertion = let
+          value = fleetDarwinField "allowWorkspaceTools" false;
+        in
+          builtins.isBool value && value;
+        message = "amd-ws: enableFleetDarwinTools needs tlaminiDarwinVm.allowWorkspaceTools = true.";
       }
     ]
     ++ lib.optionals enableFleetDarwin [

@@ -25,6 +25,9 @@
   guestUser = settings.guestUser or "fleet-worker";
   stateDir = settings.stateDir or "/var/lib/fleet-darwin";
   workerPublicKey = settings.workerPublicKey or null;
+  # Off unless the record says `true`; a non-boolean fails an assertion below.
+  allowWorkspaceTools = settings.allowWorkspaceTools or false;
+  workspaceTools = builtins.isBool allowWorkspaceTools && allowWorkspaceTools;
   # Fixed: the guest's boot script listens on this vsock port.
   vsockPort = 2222;
 
@@ -515,6 +518,15 @@
       cp -R "$tree/." "$work/src/"
       chown -R root:wheel "$work/src"
       chmod 0755 "$work/src"
+      # The guest allows workspace tools only when FLEETRT carries this marker,
+      # so one that came with the runtime tree never survives.
+      marker=$work/src/share/darwin-vm-allow-tools
+      rm -f -- "$marker"
+      ${lib.optionalString workspaceTools ''
+        printf 'allow-workspace-tools=1\n' >"$marker"
+        chown root:wheel "$marker"
+        chmod 0444 "$marker"
+      ''}
       /usr/bin/hdiutil create -srcfolder "$work/src" -fs APFS -volname FLEETRT \
         -layout GPTSPUD -format UDTO -ov -o "$work/rt" >/dev/null
 
@@ -718,6 +730,14 @@ in {
       {
         assertion = piCompat.darwinWorker;
         message = "tlamini: the Darwin VM needs a pi-config input with darwinWorker support.";
+      }
+      {
+        assertion = builtins.isBool allowWorkspaceTools;
+        message = "tlaminiDarwinVm.allowWorkspaceTools must be a boolean.";
+      }
+      {
+        assertion = !workspaceTools || piCompat.darwinTools;
+        message = "tlamini: tlaminiDarwinVm.allowWorkspaceTools needs a pi-config input with darwinTools support.";
       }
       {
         assertion = vmctlKeyData != null;

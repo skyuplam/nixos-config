@@ -587,7 +587,7 @@ in {
           == null
           || lib.all
           (grant: !(lib.elem "repo-workspace" grant.taskClasses) || lib.elem grant.uid cfg.operatorUids)
-          (builtins.fromJSON (builtins.readFile cfg.routePolicyJson)).grants;
+          (builtins.fromJSON (cfg.routePolicyJson.text or (builtins.readFile cfg.routePolicyJson))).grants;
         message = "services.fleetHub: routePolicyJson repo-workspace grants may only target operatorUids or operatorRepoGrants.";
       }
       {

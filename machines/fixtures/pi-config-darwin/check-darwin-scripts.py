@@ -20,6 +20,7 @@ TOOLS = pathlib.Path(sys.argv[4])
 OPENSSH = pathlib.Path(sys.argv[5])
 PERL = sys.argv[6]
 OPENSSL = sys.argv[7]
+WORKSPACE_BUILDS = json.loads(pathlib.Path(sys.argv[8]).read_text())
 STATE = "/var/lib/fleet-darwin"
 CUSTOM_STATE = "/var/lib/fleet-darwin-alt"
 GUEST = MANIFESTS[0]["guestUser"]
@@ -49,7 +50,7 @@ class Case:
         dest.write_text(text)
         return dest
 
-    def stage(self, filename, text, *, keep_state=False):
+    def stage(self, filename, text, *, keep_state=False, hdiutil=None):
         # Only relocate external macOS commands and filesystem endpoints. Keep
         # parsing, validation, conditions, and command arguments unchanged.
         text = text.replace("PATH=/usr/bin:/bin:/usr/sbin:/sbin", 'PATH="$FLEET_TEST_PATH"')
@@ -57,7 +58,7 @@ class Case:
             "/usr/bin/stat": TOOLS / "bin/stat", "/bin/ls": TOOLS / "bin/ls",
             "/usr/bin/dscl": TOOLS / "bin/dscl", "/usr/bin/id": TOOLS / "bin/id",
             "/usr/bin/sudo": TOOLS / "bin/sudo", "/usr/bin/lockf": TOOLS / "bin/lockf", "/sbin/ifconfig": TOOLS / "bin/ifconfig",
-            "/usr/sbin/netstat": TOOLS / "bin/netstat", "/usr/bin/hdiutil": TOOLS / "bin/hdiutil",
+            "/usr/sbin/netstat": TOOLS / "bin/netstat", "/usr/bin/hdiutil": hdiutil or TOOLS / "bin/hdiutil",
             "/usr/bin/perl": PERL, "/usr/bin/openssl": OPENSSL,
             "/usr/bin/install": TOOLS / "bin/install", "/usr/sbin/visudo": TOOLS / "bin/visudo",
             "/usr/sbin/dseditgroup": TOOLS / "bin/dseditgroup",
@@ -66,6 +67,7 @@ class Case:
         text = re.sub("|".join(map(re.escape, replacements)), lambda m: str(replacements[m[0]]), text)
         for path in ("/Users/", "/Library/LaunchDaemons/", "/Volumes/", "/private/var/", "/etc/ssh/", "/etc/sudoers.d/", "/usr/local/libexec/"):
             text = text.replace(path, f"{self.root}{path}")
+        text = text.replace("/var/empty", f"{self.root}/var/empty")
         text = re.sub(r"/dev/(?=r?(?:\$|disk))", f"{self.root}/dev/", text)
         if not keep_state:
             # Avoid a real /var/lib directory; the seal fixture supplies this
@@ -209,9 +211,9 @@ def test_vmctl(base, root, session, launch, manifest, state, *, custom=False):
                 test_live_vmctl(case, root_script, run, invocation)
 
 
-def build_runtime(case, manifest):
+def build_runtime(case, manifest, *, hdiutil=None):
     case.env["FIXTURE_RT_TREE"] = manifest["runtimeTree"]
-    output = case.run(case.stage("build-fleetrt", pathlib.Path(manifest["buildScript"]).read_text()))
+    output = case.run(case.stage("build-fleetrt", pathlib.Path(manifest["buildScript"]).read_text(), hdiutil=hdiutil))
     image = case.state / "images/fleetrt.raw"
     digest_file = case.state / "images/fleetrt.sha256"
     assert image.read_bytes() == b"fixture-runtime-image\0runtime fixture\n"
@@ -555,6 +557,84 @@ def test_adapt(base):
             assert [line for line in raw if line.startswith("allowusers ")] == [f"allowusers {GUEST}"]
 
 
+def test_workspace_tools(base):
+    problems = []
+    for variant, expected in [("default", "absent"), ("enabled", "regular"), ("disabled", "absent")]:
+        case = Case(base, variant)
+        # Observe the actual staging tree at the disk-image boundary, before
+        # the builder's cleanup. Delegate image creation to the usual stub.
+        recorder = case.file("recorder-bin/hdiutil", f"#!{sys.executable}\n" + """
+import os
+import pathlib
+import sys
+args = sys.argv[1:]
+assert args[args.index("-volname") + 1] == "FLEETRT"
+source = pathlib.Path(args[args.index("-srcfolder") + 1]).resolve(strict=True)
+root = pathlib.Path(os.environ["DARWIN_TEST_ROOT"])
+assert root in source.parents
+marker = source / "share/darwin-vm-allow-tools"
+kind = "symlink" if marker.is_symlink() else "regular" if marker.is_file() else "other" if marker.exists() else "absent"
+(root / "runtime-marker-kind").write_text(kind)
+exe = os.environ["FIXTURE_HDIUTIL"]
+os.execv(exe, [exe, *args])
+""")
+        recorder.chmod(0o700)
+        case.env["FIXTURE_HDIUTIL"] = str(TOOLS / "bin/hdiutil")
+        for name in ("PATH", "FLEET_TEST_PATH"):
+            case.env[name] = f"{recorder.parent}:{case.env[name]}"
+        build_runtime(case, WORKSPACE_BUILDS[variant], hdiutil=recorder)
+        actual = (case.root / "runtime-marker-kind").read_text()
+        if actual != expected:
+            problems.append(f"FLEETRT marker ({variant}): expected {expected}, got {actual}")
+
+    case = Case(base, "guest-shim")
+    (case.root / "etc/ssh").mkdir(parents=True)
+    (case.root / "Library/LaunchDaemons").mkdir(parents=True)
+    (case.root / "var/empty").mkdir(parents=True)
+    manifest = MANIFESTS[0]
+    kit = pathlib.Path(manifest["guestKit"])
+    worker = case.file("worker.pub", canonical_key(manifest["workerPublicKey"]) + "\n")
+    case.run(case.stage("adapt", (kit / "fleet-darwin-adapt.sh").read_text()), GUEST, worker, kit,
+             data="FLEET-DARWIN-BASE\n")
+    installed = case.root / "usr/local/libexec/fleet-darwin/pi-worker-shim-exec"
+    assert os.access(installed, os.X_OK), "adapt must install an executable pi-worker-shim-exec"
+    # Adapt copied the already relocated heredoc into the guest filesystem.
+    argv = case.root / "bun-argv"
+    case.env["FIXTURE_BUN_ARGV"] = str(argv)
+    bun = case.file("/Volumes/FLEETRT/bin/bun", f"#!{shutil.which('bash')}\n" +
+                    "printf '%s\\0' \"$@\" > \"$FIXTURE_BUN_ARGV\"\n")
+    bun.chmod(0o700)
+    entrypoint = case.file("/Volumes/FLEETRT/share/pi-config/fleet/worker-shim/main.ts")
+    case.file("/Volumes/FLEETRT/share/pi-config/fleet/cli/bunfig.toml")
+    marker = case.root / "Volumes/FLEETRT/share/darwin-vm-allow-tools"
+    external_regular = case.file("not-a-runtime-marker")
+    for kind in ("absent", "regular", "symlink", "dangling", "directory"):
+        if kind == "regular":
+            marker.touch()
+        elif kind == "symlink":
+            marker.symlink_to(external_regular)
+        elif kind == "dangling":
+            marker.symlink_to(case.root / "missing")
+        elif kind == "directory":
+            marker.mkdir()
+        case.run(installed)
+        args = argv.read_bytes().split(b"\0")
+        argv.unlink()
+        entry = os.fsencode(entrypoint)
+        assert args.count(entry) == 1 and args[-1] == b"", "installed shim must invoke the worker entrypoint"
+        actual = args[args.index(entry) + 1:-1]
+        expected = [b"--stdio", b"--darwin-vm"]
+        if kind == "regular":
+            expected.append(b"--allow-darwin-vm-tools")
+        if actual != expected:
+            problems.append(f"pi-worker-shim-exec ({kind} marker): expected {expected!r}, got {actual!r}")
+        if kind == "directory":
+            marker.rmdir()
+        elif kind != "absent":
+            marker.unlink()
+    assert not problems, "\n".join(problems)
+
+
 def test_seal(base):
     names = ("config.json", "disk.img", "nvram.bin")
     seal = (SOURCE / "fleet-darwin-seal.sh").read_text()
@@ -678,7 +758,7 @@ checks = [
     (test_vmctl, (root, session, launch, MANIFESTS[0], STATE)),
     (test_vmctl, (custom_root, custom_session, custom_launch, MANIFESTS[1], CUSTOM_STATE)),
     (test_preactivation, ()), (test_postactivation, ()), (test_wrappers, ()),
-    (test_adapt, ()), (test_seal, ()), (test_boot, ()),
+    (test_adapt, ()), (test_seal, ()), (test_boot, ()), (test_workspace_tools, ()),
 ]
 for check, arguments in checks:
     # The real sealing walk rejects /tmp (01777); Nix's /build and the

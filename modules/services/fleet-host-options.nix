@@ -11,6 +11,7 @@
     windowsWorker = lib.mkEnableOption "the shareless `fleet-windows` worker on the Fleet hub";
     windowsWorkspaceTools = lib.mkEnableOption "workspace tools for `fleet-windows`";
     darwinWorker = lib.mkEnableOption "unattended macOS Tart VM Fleet worker on tlamini (via local proxy unit)";
+    darwinWorkspaceTools = lib.mkEnableOption "workspace tools for the shareless `fleet-darwin` Tart VM worker on `tlamini`";
   };
 in
   assert builtins.sort builtins.lessThan (builtins.attrNames hostOptions)

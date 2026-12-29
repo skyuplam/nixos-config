@@ -1278,6 +1278,7 @@
   # to observe Fleet outputs are stubbed.
   evalAmdWs = {
     hostOverrides ? {},
+    hostOpinion ? {},
     checkedInHostOptions ? [],
     capabilitiesOverride ? {},
     provisioned ? true,
@@ -1341,6 +1342,7 @@
         in
           host // {imports = builtins.filter (path: lib.elem path fleetModules) host.imports;})
         commonStubs
+        {fleet.host = hostOpinion;}
         {
           options = {
             microvm.vms = attrsOption;
@@ -1551,7 +1553,7 @@
       guestUser = "test-guest";
       readyTimeoutSec = 220;
     };
-  amdWsDarwinViolations = let
+  amdWsDarwin = let
     darwinVm = darwinPairingSettings;
     base = {
       inherit darwinVm;
@@ -1583,14 +1585,18 @@
         });
     checkedIn = evalAmdWs (base
       // {
-        darwinVm = null;
-        checkedInHostOptions = ["darwinWorker"];
+        checkedInHostOptions = ["darwinWorker" "darwinWorkspaceTools"];
       });
+  in {inherit fixture checkedIn;};
+  workersById = cfg: id:
+    builtins.filter (worker: worker.workerId == id)
+    (builtins.fromJSON (builtins.unsafeDiscardStringContext cfg.services.fleetHub.workersJson.text));
+  amdWsDarwinViolations = let
+    inherit (amdWsDarwin) fixture checkedIn;
+    darwinVm = darwinPairingSettings;
     optedIn = fixture true {};
+    rolledBack = fixture false {darwinVm = null;};
     workerName = "fleet-darwin";
-    workersById = cfg: id:
-      builtins.filter (worker: worker.workerId == id)
-      (builtins.fromJSON (builtins.unsafeDiscardStringContext cfg.services.fleetHub.workersJson.text));
     checkCanary = label: cfg:
       lib.optional (map (worker: worker.isolationProfile or null) (workersById cfg "tlamini") != ["darwin-canary-user"])
       "amd-ws ${label} does not retain the separate tlamini bare-metal canary";
@@ -1690,15 +1696,21 @@
         exact = "tlaminiDarwinVm.workerPublicKey is required: an ssh-ed25519 public key that differs from the vmctl, relay, agent, admin and fleet-worker keys.";
       });
   in
-    lib.optional (checkedIn.fleet.host.darwinWorker != false) "amd-ws enables Darwin worker in the checked-in host"
-    ++ lib.optional (workersById checkedIn workerName != []) "amd-ws registers a Darwin VM worker when opted out"
-    ++ lib.optional (checkedIn.systemd.services ? ${darwinProxyName} || checkedIn.systemd.services ? fleet-recycler-darwin)
+    lib.optional (checkedIn.fleet.host.darwinWorker != true) "amd-ws does not enable Darwin worker in the checked-in host"
+    ++ lib.optional ((checkedIn.fleet.host.darwinWorkspaceTools or null) != false) "amd-ws enables Darwin workspace tools in the checked-in host"
+    ++ lib.optional (map (worker: worker.toolProfile or null) (workersById checkedIn workerName) != ["none"])
+    "amd-ws must register exactly one fleet-darwin worker with toolProfile none in the checked-in host"
+    ++ map (message: "amd-ws checked-in Darwin fixture failed an assertion: ${message}") (failedAssertions checkedIn)
+    ++ checkCanary "checked-in" checkedIn
+    ++ lib.optional (rolledBack.fleet.host.darwinWorker != false) "amd-ws does not honor explicit Darwin opt-out"
+    ++ lib.optional (workersById rolledBack workerName != []) "amd-ws registers a Darwin VM worker when opted out"
+    ++ lib.optional (rolledBack.systemd.services ? ${darwinProxyName} || rolledBack.systemd.services ? fleet-recycler-darwin)
     "amd-ws defines a Darwin VM unit or recycler when opted out"
-    ++ lib.optional ((checkedIn.services.fleetHub.enableDarwinProxy or null) != false) "amd-ws grants the Darwin proxy group when opted out"
-    ++ lib.optional (failedAssertions checkedIn != []) "amd-ws fails an assertion with checked-in Darwin opt-out and no VM inputs"
+    ++ lib.optional ((rolledBack.services.fleetHub.enableDarwinProxy or null) != false) "amd-ws grants the Darwin proxy group when opted out"
+    ++ lib.optional (failedAssertions rolledBack != []) "amd-ws fails an assertion with explicit Darwin opt-out and no VM inputs"
     ++ lib.optional (failedAssertions (fixture false {darwinVm = "not-a-VM-record";}) != [])
     "amd-ws evaluates malformed Darwin VM inputs despite opt-out"
-    ++ checkCanary "opt-out" checkedIn
+    ++ checkCanary "opt-out" rolledBack
     ++ checkCanary "opt-in" optedIn
     ++ map (message: "amd-ws Darwin opt-in failed an assertion: ${message}") (failedAssertions optedIn)
     ++ lib.optional (lib.length optedInWorkers != 1) "amd-ws does not register exactly one fleet-darwin VM worker when opted in"
@@ -1760,6 +1772,48 @@
       lib.optional (failedAssertions (fixture false args) != []) "amd-ws runs Darwin-only assertions when opted out (${label})"
       ++ lib.optional (!(lib.any identifiesFailure errors)) "amd-ws lacks a targeted Darwin assertion for ${label}")
     (builtins.attrNames invalid);
+  amdWsDarwinToolsViolations = let
+    inherit (amdWsDarwin) fixture;
+    allowed = {
+      checkedInHostOptions = ["darwinWorkspaceTools"];
+      hostOpinion.darwinWorkspaceTools = true;
+      capabilitiesOverride.darwinTools = true;
+      darwinVm.allowWorkspaceTools = true;
+    };
+    on = fixture true allowed;
+    defaultOff = fixture true (removeAttrs allowed ["hostOpinion"]);
+    weakerOptIn = fixture true (allowed // {hostOpinion.darwinWorkspaceTools = lib.mkOverride 1200 true;});
+    explicitOff = fixture true (allowed // {hostOpinion.darwinWorkspaceTools = false;});
+    shim = ["pi-worker-shim" "--stdio" "--darwin-vm"];
+    check = label: profile: command: cfg: let
+      workers = workersById cfg "fleet-darwin";
+    in
+      lib.optional (failedAssertions cfg != []) "amd-ws Darwin workspace tools ${label}: unexpected failed assertions"
+      ++ lib.optional (map (worker: worker.toolProfile or null) workers != [profile])
+      "amd-ws Darwin workspace tools ${label}: expected exactly one fleet-darwin with toolProfile ${profile}"
+      ++ lib.optional (map (worker: worker.ssh.remoteCommand or null) workers != [command])
+      "amd-ws Darwin workspace tools ${label}: incorrect fleet-darwin remoteCommand";
+    reject = label: workerEnabled: args:
+      lib.optional (failedAssertions (fixture workerEnabled args) == [])
+      "amd-ws Darwin workspace tools opt-in must fail an assertion when ${label}";
+    canary = workersById on "tlamini";
+  in
+    lib.optional ((defaultOff.fleet.host.darwinWorkspaceTools or null) != false)
+    "amd-ws fleet.host.darwinWorkspaceTools must default to false"
+    ++ lib.optional ((weakerOptIn.fleet.host.darwinWorkspaceTools or null) != false)
+    "amd-ws Darwin workspace tools default must beat a weaker host opinion"
+    ++ check "default off" "none" shim defaultOff
+    ++ check "explicit off" "none" shim explicitOff
+    ++ check "opt-in" "workspace" (shim ++ ["--allow-darwin-vm-tools"]) on
+    ++ lib.optional (map (worker: worker.isolationProfile or null) canary
+      != ["darwin-canary-user"]
+      || lib.any (worker: (worker.toolProfile or null) == "workspace") canary
+      || map (worker: worker.ssh.remoteCommand or null) canary != [["pi-worker-shim" "--stdio"]])
+    "amd-ws Darwin workspace tools opt-in changes the separate tlamini canary's isolation or tool access"
+    ++ reject "darwinWorker is false" false allowed
+    ++ reject "pi-config darwinTools is false" true (allowed // {capabilitiesOverride.darwinTools = false;})
+    ++ reject "tlaminiDarwinVm.allowWorkspaceTools is absent" true (allowed // {omitDarwinField = "allowWorkspaceTools";})
+    ++ reject "tlaminiDarwinVm.allowWorkspaceTools is false" true (allowed // {darwinVm.allowWorkspaceTools = false;});
 
   # Exercise the real nix-darwin module, but never activate it on the Linux runner.
   darwinVmPath = ./tlamini-fleet-darwin-vm.nix;
@@ -1809,6 +1863,7 @@
     vm ? darwinVmSecrets,
     tlamini ? darwinVmHostSettings,
     old ? false,
+    toolsCapability ? null,
   }: {
     nix-secrets = {inherit tlamini;} // lib.optionalAttrs (vm != null) {tlaminiDarwinVm = vm;};
     pi-config =
@@ -1816,7 +1871,9 @@
         outPath = toString ./.;
         packages.${pkgs.stdenv.hostPlatform.system}.fleet-runtime = mockFleetRuntime;
       }
-      // lib.optionalAttrs (!old) {fleetCapabilities.darwinWorker = true;};
+      // lib.optionalAttrs (!old) {
+        fleetCapabilities = {darwinWorker = true;} // lib.optionalAttrs (toolsCapability != null) {darwinTools = toolsCapability;};
+      };
   };
   runtimeTreeFixture = pkgs.runCommand "darwin-runtime-tree-fixture" {} ''
     mkdir -p "$out/bin" "$out/share/pi-config/fleet/worker-shim" "$out/share/pi-config/fleet/cli" \
@@ -1839,6 +1896,136 @@
         [darwinVmOptions darwinVmPath]
         ++ lib.optional (enable != null) {fleet.tlaminiDarwinVm.enable = enable;};
     };
+  # These modules share one macOS account namespace. sysadminctl can silently
+  # abort activation if two accounts have the same RealName (description).
+  darwinRealNameViolations = let
+    inputs = mkDarwinVmInputs {};
+    host =
+      (lib.evalModules {
+        specialArgs = {
+          pkgs = mockPkgs;
+          inputs = lib.recursiveUpdate inputs {pi-config.fleetCapabilities.llmProxy = true;};
+        };
+        modules = [
+          darwinVmOptions
+          ./tlamini-fleet-worker.nix
+          darwinVmPath
+          {
+            fleet.tlamini.enable = true;
+            fleet.tlaminiDarwinVm.enable = true;
+            users.users.agent.uid = darwinVmHostSettings.agentUid;
+          }
+        ];
+      }).config;
+    fleetUsers = removeAttrs host.users.users ["agent"];
+    check = users: let
+      names = builtins.attrNames users;
+      description = name: users.${name}.description or null;
+      valid = name: builtins.isString (description name) && lib.trim (description name) != "";
+      groups = lib.groupBy description (builtins.filter valid names);
+    in
+      map (name: "missing or empty RealName: ${name}") (builtins.filter (name: !valid name) names)
+      ++ map (accounts: "duplicate RealName: ${lib.concatStringsSep ", " accounts}")
+      (builtins.filter (accounts: builtins.length accounts > 1) (builtins.attrValues groups));
+    bad = {
+      canary.description = "Shared fixture name";
+      relay.description = "Shared fixture name";
+    };
+  in
+    map (message: "Fleet account fixture failed an assertion: ${message}") (failedAssertions host)
+    ++ lib.concatMap (name: lib.optional (!(fleetUsers ? ${name})) "missing Fleet account: ${name}")
+    ["fleet-worker" "fleet-darwin-relay" "fleet-darwin-vmctl"]
+    ++ check fleetUsers
+    ++ lib.optional (check bad != ["duplicate RealName: canary, relay"])
+    "duplicate RealName negative control did not report both accounts"
+    ++ lib.optional (check {
+        missing = {};
+        blank.description = " ";
+      }
+      != ["missing or empty RealName: blank" "missing or empty RealName: missing"])
+    "missing/blank RealName negative control did not report both accounts";
+
+  darwinGuestScriptViolations = let
+    # Source-level regression guard, not a Bash parser. Recognize command
+    # positions (including pipelines, substitutions and compound commands),
+    # not mere mentions in identifiers or operands; skip full comment lines.
+    commandStart = "(^|.*[;&|(`]|(^|.*[;&|(`])[[:blank:]]*(if|elif|then|else|do)[[:blank:]]+)[[:blank:]]*((command|exec|!)[[:blank:]]+)*";
+    invokes = command: line: builtins.match (commandStart + command + "([[:blank:];&|)]|$).*") line != null;
+    identifier = "[[:alpha:]_][[:alnum:]_]*";
+    array = "[$][{](${identifier})[[]@[]]";
+    unguardedArray = line: let
+      # A bash 3.2 guard is safe only when it checks the array it expands.
+      guard = array + "[+]\"" + array + "[}]\"[}]";
+    in
+      lib.any (part:
+        if builtins.isString part
+        then builtins.match (".*\"" + array + "[}]\".*") part != null
+        else builtins.elemAt part 0 != builtins.elemAt part 1)
+      (builtins.split guard line);
+    checks = {
+      install = invokes "(/usr/bin/)?install";
+      diskutil = invokes "(/usr/sbin/)?diskutil[[:blank:]]+(mount|unmount|eject)";
+      "unguarded array expansion" = unguardedArray;
+    };
+    scan = rule: source:
+      lib.concatLists (lib.imap1 (number: line:
+          lib.optional (builtins.match "[[:blank:]]*#.*" line == null && checks.${rule} line) number)
+        (lib.splitString "\n" source));
+    cases = [
+      {
+        rule = "install";
+        source = ''
+          # install -d /example
+          install -d /example
+          true && /usr/bin/install -m 0755 ./src ./dst
+          mkdir -p /example
+          echo install
+        '';
+        expected = [2 3];
+      }
+      {
+        rule = "diskutil";
+        source = ''
+          # diskutil eject /dev/disk1
+          diskutil list -plist
+          if diskutil mount /dev/disk1; then true; fi
+          true; /usr/sbin/diskutil unmount /dev/disk1
+          if result=$(diskutil eject /dev/disk1); then true; fi
+          /sbin/umount /example
+        '';
+        expected = [3 4 5];
+      }
+      {
+        rule = "unguarded array expansion";
+        source = ''
+          # exec shim "''${extra_args[@]}"
+          exec shim "''${extra_args[@]}"
+          exec shim ''${extra_args[@]+"''${extra_args[@]}"}
+          exec shim ''${extra_args[@]+"''${other_args[@]}"}
+          exec shim ''${extra_args[@]+"''${extra_args[@]}"} "''${other_args[@]}"
+        '';
+        expected = [2 4 5];
+      }
+    ];
+    adapt = "fleet-darwin-adapt.sh";
+    boot = "fleet-darwin-boot.sh";
+    inspect = file: rule:
+      map (number: "machines/sandboxvm/darwin/${file}:${toString number}: forbidden ${rule}")
+      (scan rule (builtins.readFile (darwinVmSource + "/${file}")));
+  in
+    lib.concatMap ({
+      rule,
+      source,
+      expected,
+    }:
+      lib.optional (scan rule source != expected) "${rule} source scanner failed its negative/positive control")
+    cases
+    ++ inspect adapt "install"
+    ++ inspect boot "install"
+    ++ inspect boot "diskutil"
+    ++ inspect adapt "unguarded array expansion";
+  darwinRetrospectiveViolations = darwinRealNameViolations ++ darwinGuestScriptViolations;
+
   darwinVmDefault = evalDarwinVm {inputs = {};};
   darwinVmEnabled = (evalDarwinVm {enable = true;}).config;
   darwinVmCustom =
@@ -1996,15 +2183,36 @@
       }).config)
     invalidDarwinVm;
 
-  darwinVmBuildConfig = stateDir: tlamini: let
+  tlaminiDarwinToolsViolations = let
+    errors = settings: capabilities:
+      failedAssertions
+      (evalDarwinVm {
+        enable = true;
+        inputs = mkDarwinVmInputs (capabilities // {vm = darwinVmSecrets // settings;});
+      }).config;
+    allow = {allowWorkspaceTools = true;};
+    supported = {toolsCapability = true;};
+  in
+    lib.optional (errors allow supported != []) "tlamini Darwin VM rejects a valid workspace tools opt-in"
+    ++ lib.optional (errors {allowWorkspaceTools = false;} {toolsCapability = false;} != [])
+    "tlamini Darwin VM rejects explicitly disabling workspace tools without the capability"
+    ++ lib.optional (errors allow {} == []) "tlamini Darwin VM workspace tools opt-in does not reject a missing darwinTools capability"
+    ++ lib.optional (errors allow {toolsCapability = false;} == [])
+    "tlamini Darwin VM workspace tools opt-in does not reject darwinTools = false"
+    ++ lib.concatMap (value:
+      lib.optional (errors {allowWorkspaceTools = value;} supported == [])
+      "tlaminiDarwinVm.allowWorkspaceTools accepts a non-boolean (${builtins.typeOf value})") ["true" 1 null];
+
+  darwinVmBuildConfig = stateDir: tlamini: settings: runtimeTree: let
     inputs = mkDarwinVmInputs {
-      vm = darwinVmSecrets // {inherit stateDir;};
+      vm = darwinVmSecrets // {inherit stateDir;} // settings;
       inherit tlamini;
+      toolsCapability = true;
     };
   in
     (evalDarwinVm {
       enable = true;
-      inputs = inputs // {pi-config = inputs.pi-config // {lib.mkFleetDarwinRuntime = _: {tree = runtimeTreeFixture;};};};
+      inputs = inputs // {pi-config = inputs.pi-config // {lib.mkFleetDarwinRuntime = _: {tree = runtimeTree;};};};
       testPkgs =
         pkgs
         // {
@@ -2016,11 +2224,32 @@
             else pkgs.runCommandCC name;
         };
     }).config;
-  darwinVmBuild = stateDir: darwinVmBuildConfig stateDir darwinVmHostSettings;
-  darwinVmDuplicateKeyBuild = darwinVmBuildConfig "/var/lib/fleet-darwin" (darwinVmHostSettings
-    // {
-      adminAuthorizedKey = "${darwinVmKeys.agent} duplicate-admin-fixture";
+  darwinVmBuild = stateDir: darwinVmBuildConfig stateDir darwinVmHostSettings {} runtimeTreeFixture;
+  darwinVmBuildScript = build: lib.getExe (lib.findFirst (p: lib.getName p == "fleet-darwin-build-fleetrt") null build.environment.systemPackages);
+  runtimeTreeWithMarker = pkgs.runCommand "darwin-runtime-tree-with-marker-fixture" {} ''
+    mkdir -p "$out"
+    cp -R ${runtimeTreeFixture}/. "$out/"
+    chmod u+w "$out/share"
+    touch "$out/share/darwin-vm-allow-tools"
+  '';
+  darwinVmWorkspaceToolsManifest = let
+    state = "/var/lib/fleet-darwin";
+    variant = runtimeTree: settings: {
+      inherit runtimeTree;
+      buildScript = darwinVmBuildScript (darwinVmBuildConfig state darwinVmHostSettings settings runtimeTree);
+    };
+  in
+    pkgs.writeText "fleet-darwin-workspace-tools.json" (builtins.toJSON {
+      default = variant runtimeTreeFixture {};
+      enabled = variant runtimeTreeFixture {allowWorkspaceTools = true;};
+      disabled = variant runtimeTreeWithMarker {allowWorkspaceTools = false;};
     });
+  darwinVmDuplicateKeyBuild =
+    darwinVmBuildConfig "/var/lib/fleet-darwin" (darwinVmHostSettings
+      // {
+        adminAuthorizedKey = "${darwinVmKeys.agent} duplicate-admin-fixture";
+      }) {}
+    runtimeTreeFixture;
   darwinVmActivation = cfg: vmUser: stateDir: let
     build = darwinVmBuild stateDir;
   in {
@@ -2031,7 +2260,7 @@
     allow = cfg.environment.etc."ssh/sshd_config.d/052-fleet-darwin-vm.conf".text or "";
     matches = cfg.environment.etc."ssh/sshd_config.d/901-fleet-darwin-vm.conf".text or "";
     packages = map lib.getExe build.environment.systemPackages;
-    buildScript = "${lib.findFirst (p: lib.getName p == "fleet-darwin-build-fleetrt") null build.environment.systemPackages}/bin/fleet-darwin-build-fleetrt";
+    buildScript = darwinVmBuildScript build;
     guestKit = build.environment.etc."fleet-darwin/guest-kit".source;
     duplicateKeyKit = darwinVmDuplicateKeyBuild.environment.etc."fleet-darwin/guest-kit".source;
     inherit (darwinVmSecrets) workerPublicKey;
@@ -2434,6 +2663,13 @@
     ++ darwinHubKeyViolations
     ++ darwinRecyclerViolations
     ++ tlaminiDarwinVmViolations;
+  darwinToolsViolations =
+    lib.optional (!(builtins.elem "darwinWorkspaceTools" fleetHostOptionNames)) "Fleet host registry is missing darwinWorkspaceTools"
+    ++ lib.optional ((defaults.fleet.host.darwinWorkspaceTools or null) != false) "fleet.host.darwinWorkspaceTools must default to false"
+    ++ lib.optional (!(builtins.elem "darwinTools" capabilityNames)) "Fleet capability registry is missing darwinTools"
+    ++ lib.optional (((compat (declaring {})).darwinTools or null) != false) "pi-config-compat must report darwinTools = false without tools markers"
+    ++ amdWsDarwinToolsViolations
+    ++ tlaminiDarwinToolsViolations;
 in
   pkgs.runCommand "fleet-invariants" {nativeBuildInputs = [pkgs.jq pkgs.nodejs-slim pkgs.shellcheck pkgs.python3 pkgs.perl];} (
     assert lib.assertMsg (violations == [])
@@ -2447,6 +2683,11 @@ in
         fi
       done
       if (( missing )); then exit 1; fi
+
+      ${lib.optionalString (darwinRetrospectiveViolations != []) ''
+        printf 'Darwin guest/account invariant: %s\n' ${lib.escapeShellArgs darwinRetrospectiveViolations} >&2
+        exit 1
+      ''}
 
       for script in "$darwin_source"/*.sh; do
         bash -n "$script"
@@ -2464,8 +2705,11 @@ in
       ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 python3 ${./fixtures/pi-config-darwin/check-c-helpers.py}
       node ${checkDarwinVm} ${darwinVmManifest} vm-helpers.json
       python3 ${inspectFleetScripts} ${generatedFleetManifest} ${darwinVmManifest} vm-helpers.json ${pkgs.shellcheck}/bin/shellcheck
+      ${lib.optionalString (darwinToolsViolations != []) ''
+        printf 'Darwin workspace tools invariant: %s\n' ${lib.escapeShellArgs darwinToolsViolations} >&2
+      ''}
       python3 ${./fixtures/pi-config-darwin/check-darwin-scripts.py} "$darwin_source" ${darwinVmManifest} vm-helpers.json \
-        ${darwinTools} ${pkgs.openssh} ${pkgs.perl}/bin/perl ${pkgs.openssl}/bin/openssl
+        ${darwinTools} ${pkgs.openssh} ${pkgs.perl}/bin/perl ${pkgs.openssl}/bin/openssl ${darwinVmWorkspaceToolsManifest}
       python3 ${./fixtures/pi-config-darwin/check-proxy.py} ${proxyBehaviorManifest}
 
       for option in '-F /dev/null' 'ForwardAgent=no' 'ClearAllForwardings=yes' 'ConnectTimeout=2' 'head -c 65536'; do
@@ -2529,6 +2773,7 @@ in
       check_uid_map ${darwinRecyclerModes.triple.systemd.services.fleet-hub.serviceConfig.ExecStart} $'fleet-darwin=4103\nfleet-linux=4101\nfleet-windows=4102'
       check_uid_map ${darwinRecyclerModes.darwinOnly.systemd.services.fleet-hub.serviceConfig.ExecStart} 'fleet-darwin=4103'
       node ${checkPolkit} ${darwinPolkitRules}
+      ${lib.optionalString (darwinToolsViolations != []) "exit 1"}
       touch "$out"
     ''
   )

@@ -174,28 +174,36 @@ let
   system = pkgs.stdenv.hostPlatform.system;
   package = pkgs.emptyDirectory; # inert stand-in; never built or executed
   checkedInWorkspace = caseName == "checked-in-workspace";
-  enableDarwinVm = caseName == "darwin-sshd";
+  darwinSshFixture = caseName == "darwin-sshd";
+  shimCliFixture = caseName == "shim-cli";
+  windowsFixture = checkedInWorkspace || shimCliFixture;
   inputs = {
-    nix-secrets = import ./nix-secrets.nix caseName // lib.optionalAttrs checkedInWorkspace {
+    nix-secrets = import ./nix-secrets.nix caseName // lib.optionalAttrs windowsFixture {
       sandboxvmFleetWindows = {
         id = "fleet-windows";
         guestAddress = "192.0.2.20";
         sshHostPublicKey = builtins.readFile ./host.pub;
       };
-    } // lib.optionalAttrs enableDarwinVm {
+    } // lib.optionalAttrs (checkedInWorkspace || darwinSshFixture || shimCliFixture) {
       tlaminiDarwinVm = {
         vmctlAuthorizedKey = builtins.readFile ./vmctl.pub;
         relayAuthorizedKey = builtins.readFile ./relay.pub;
         workerPublicKey = builtins.readFile ./darwin-worker.pub;
-      };
+      } // lib.optionalAttrs (checkedInWorkspace || shimCliFixture) {
+        tlaminiHost = "darwin-host.fixture";
+        tlaminiHostPublicKey = builtins.readFile ./host.pub;
+      } // lib.optionalAttrs shimCliFixture { allowWorkspaceTools = true; };
     };
     pi-config = {
       __toString = _: source;
-      lib = lib.optionalAttrs checkedInWorkspace {
-        mkFleetWindowsRuntime = _: throw "the checked-in Fleet workspace test must not build a Windows runtime";
+      lib = lib.optionalAttrs windowsFixture {
+        mkFleetWindowsRuntime = _: throw "the Fleet worker test must not build a Windows runtime";
       };
       packages.${system} = { fleet-runtime = package; fleet-cli = package; fleet-git-service = package; };
-    } // lib.optionalAttrs enableDarwinVm { fleetCapabilities = { darwinWorker = true; llmProxy = true; }; };
+    } // lib.optionalAttrs (checkedInWorkspace || darwinSshFixture || shimCliFixture) {
+      fleetCapabilities = { darwinWorker = true; }
+        // lib.optionalAttrs darwinSshFixture { llmProxy = true; };
+    };
   };
   eval = modules: (lib.evalModules { inherit modules; specialArgs = { inherit inputs lib pkgs; }; }).config;
   opt = type: default: mkOption { inherit type default; };
@@ -221,6 +229,12 @@ let
   macOverrides = lib.optionalAttrs (toggles != null) {
     fleet.tlamini.enable = lib.mkForce (toggles.worker or false);
   };
+  # Only the checked-in host scenario inherits the host VM setting.
+  # Keep the bare-metal tests isolated and enable the VM explicitly for sshd.
+  macVmOverrides =
+    if checkedInWorkspace then {}
+    else if darwinSshFixture then { fleet.tlaminiDarwinVm.enable = lib.mkForce true; }
+    else { fleet.tlaminiDarwinVm.enable = lib.mkForce false; };
   # Evaluate the real Fleet module via mkIf/mkAfter and read its public outputs.
   # Isolate its activation fragments from the unrelated agent lifecycle.
   macOptions = {
@@ -240,10 +254,11 @@ let
         "tlamini.nix must import tlamini-fleet-darwin-vm.nix";
       [ workerModule darwinVmModule ];
     inherit (rawHost) fleet;
+    assertions = lib.optionals checkedInWorkspace rawHost.assertions;
   };
-  mac = eval [ macOptions macHost macOverrides {
+  mac = eval [ macOptions macHost macOverrides macVmOverrides {
     users.users.agent.uid = inputs.nix-secrets.tlamini.agentUid;
-  } (lib.mkIf enableDarwinVm { fleet.tlaminiDarwinVm.enable = lib.mkForce true; }) ];
+  } ];
   linux = args@{ config, ... }: let
     host = import ./machines/amd-ws.nix (args // { inherit pkgs lib inputs; });
     cfg = host.config or host;
@@ -262,9 +277,9 @@ let
     services = { inherit (cfg.services) fleetHub fleetRecycler fleetDarwinProxy; }
       // lib.optionalAttrs hasGitService { inherit (cfg.services) fleetGitService; };
     microvm.vms = lib.optionalAttrs (caseName != "missing-vm") { fleet-fixture = {}; };
-  } // lib.optionalAttrs checkedInWorkspace {
+  } // lib.optionalAttrs windowsFixture {
     # The sandbox module that defines this service is excluded above.
-    systemd.services.sandboxvm-fleet-windows = {};
+    systemd.services = { sandboxvm-fleet-windows = {}; sandboxvm-fleet-darwin = {}; };
   };
   linuxOptions = {
     options = {
@@ -414,7 +429,7 @@ in {
   hostDefaultsOff = requireDefaultOff (map (key: [ "fleet" "host" key ]) hostKeys) (eval [ hostOptions ]);
   workerDefaultOff = requireDefaultOff
     [ workerSwitch darwinVmSwitch ] (eval [ macOptions workerModule darwinVmModule ]);
-  checkedInDarwinVmOff = requireDefaultOff [ darwinVmSwitch ] mac;
+  darwinVmToggle = mac.fleet.tlaminiDarwinVm.enable;
   defaultOffNegativeControl = requireDefaultOff [ workerSwitch ] (eval [{
     options.fleet.tlamini.enable = (lib.mkEnableOption "fixture worker") // { default = true; };
   }]);
@@ -447,6 +462,10 @@ in {
     workers = ws.services.fleetHub.workersJson.text;
     routePolicy = let policy = ws.services.fleetHub.routePolicyJson; in
       if policy == null then null else { path = toString policy; inherit (policy) text; };
+  };
+  workerShimCommands = {
+    errors = failed ws;
+    workers = ws.services.fleetHub.workersJson.text;
   };
   darwinHubKey = let
     expected = builtins.readFile ./darwin-worker.pub;
@@ -737,6 +756,7 @@ pi_config_compat_case() {
   evaluate "$source" "$declaration" piConfigCompat | jq -e --argjson expected "$expected" '
     if .success and (.value | has("windowsTools") | not) then error("missing windowsTools capability")
     elif .success and (.value | has("darwinWorker") | not) then error("missing darwinWorker capability")
+    elif .success and (.value | has("darwinTools") | not) then error("missing darwinTools capability")
     else . == (if $expected == null then {success:false,value:false}
                else {success:true,value:$expected} end) end
   ' >/dev/null || fail "pi-config-compat: $label"
@@ -842,6 +862,36 @@ pi_config_compat() {
     '};' > "$policy/fleet/hub/profile-policy.ts"
   expected=$(jq -c '.darwinWorker = true' <<< "$full")
   pi_config_compat_case 'profile-policy.ts fallback for Windows tools and both workers' "$policy" "$both_runtime" "$expected"
+  # A tools marker in the Windows policy must not authorize the Darwin profile.
+  local shim=$policy/fleet/worker-shim/shim.ts darwin_tools
+  printf "%s\n" "const darwinTools = options.darwinVm === 'tools-allowed';" >> "$shim"
+  local allowed
+  for allowed in false true; do
+    cat > "$policy/fleet/hub/profile-policy.ts" <<TS
+export const profilePolicy = {
+  'windows-shareless-vm': Object.freeze({ allowWorkspaceTools: true }),
+  'darwin-shareless-vm': Object.freeze({
+    platform: 'darwin',
+    allowWorkspaceTools: $allowed,
+  }),
+};
+TS
+    if [[ $allowed == false ]]; then
+      pi_config_compat_case 'Darwin shim with the Darwin profile disabled and Windows tools enabled' "$policy" "$both_runtime" "$expected"
+    fi
+  done
+  darwin_tools=$(jq -c '.darwinTools = true' <<< "$expected")
+  pi_config_compat_case 'Darwin tools policy and shim fallback' "$policy" "$both_runtime" "$darwin_tools"
+  pi_config_compat_case 'Darwin tools declared false despite both markers' "$policy" \
+    '{"windowsRuntime":true,"darwinRuntime":true,"fleetCapabilities":{"darwinTools":false}}' "$expected"
+  cp -- "$darwin/policy-table/fleet/worker-shim/shim.ts" "$shim"
+  pi_config_compat_case 'Darwin policy without the Darwin shim marker' "$policy" "$both_runtime" "$expected"
+  pi_config_compat_case 'Darwin tools declared true without source markers' "$dir/empty" \
+    '{"fleetCapabilities":{"darwinTools":true}}' "$(jq -c '.darwinTools = true' <<< "$none")"
+  for value in '"yes"' 1 null; do
+    declaration=$(jq -cn --argjson value "$value" '{fleetCapabilities:{darwinTools:$value}}')
+    pi_config_compat_case "darwinTools rejects non-boolean declaration ($value)" "$dir/empty" "$declaration" null
+  done
   pass 'pi-config-compat: exact capabilities, per-key precedence and fallback, non-boolean rejection'
 }
 pi_config_compat_consumers() {
@@ -922,7 +972,8 @@ checked_in_toggles() {
   local invalid=0
   # The checked-in artifacts opt-in is asserted alongside its service wiring.
   if ! evaluate "$T/no-runtime" good workstationToggles | jq -e '
-    del(.artifacts) == {autoRecycle:true,autoRoute:true,copilot:true,darwinWorker:false,tlamini:true,windowsWorker:true,windowsWorkspaceTools:true,workspaceTools:true}
+    del(.artifacts) == {autoRecycle:true,autoRoute:true,copilot:true,darwinWorker:true,darwinWorkspaceTools:false,
+      tlamini:true,windowsWorker:true,windowsWorkspaceTools:true,workspaceTools:true}
   ' >/dev/null; then
     printf '%s\n' 'FAIL: expected checked-in amd-ws toggle values' >&2
     invalid=1
@@ -931,8 +982,8 @@ checked_in_toggles() {
     printf '%s\n' 'FAIL: expected checked-in tlamini worker opt-in' >&2
     invalid=1
   fi
-  if ! evaluate "$T/no-runtime" good checkedInDarwinVmOff | jq -e '. == true' >/dev/null; then
-    printf '%s\n' 'FAIL: expected checked-in tlamini Darwin VM opt-out' >&2
+  if ! evaluate "$T/no-runtime" checked-in-workspace darwinVmToggle | jq -e '. == true' >/dev/null; then
+    printf '%s\n' 'FAIL: expected checked-in tlamini Darwin VM opt-in' >&2
     invalid=1
   fi
   (( invalid == 0 )) || return 1
@@ -1954,7 +2005,7 @@ config_state() {
   jq -e --argjson w "$w" --argjson r "$r" --argjson c "$c" --argjson old "$old" '
     def enabled($n; $v): if $n == 1 then [$v] else [] end;
     .toggleValues == {host:{artifacts:false,autoRecycle:false,autoRoute:false,copilot:($c == 1),darwinWorker:false,
-      tlamini:($r == 1),windowsWorker:false,windowsWorkspaceTools:false,workspaceTools:false},worker:($w == 1)} and
+      darwinWorkspaceTools:false,tlamini:($r == 1),windowsWorker:false,windowsWorkspaceTools:false,workspaceTools:false},worker:($w == 1)} and
     (.errors | length) == (if $old then $r + $c else 0 end) and
     (.macErrors | length) == (if $old then $w else 0 end) and
     .recycleEnabled == false and .recyclerPresent == false and .restartHelperPresent == false and
@@ -2073,7 +2124,7 @@ workspace_off() {
 }
 workspace_checked_in() {
   local config
-  # Use the real pi-config source so the Windows tools prerequisite is checked.
+  # Use the real pi-config source so the worker and tools prerequisites are checked.
   config=$(evaluate "$current_pi" checked-in-workspace config) || fail 'cannot evaluate checked-in Fleet toggles'
   jq -e '.errors == [] and .macErrors == []' <<< "$config" >/dev/null \
     || fail 'checked-in Fleet toggles have failed assertions'
@@ -2081,10 +2132,11 @@ workspace_checked_in() {
     .workers | fromjson |
     (map(select(.workerId == "fleet-linux") | .toolProfile) == ["workspace"]) and
     (map(select(.workerId == "fleet-windows") | .toolProfile) == ["workspace"]) and
+    (map(select(.workerId == "fleet-darwin") | .toolProfile) == ["none"]) and
     (map(select(.workerId == "tlamini") | has("toolProfile")) == [false]) and
-    all(.[]; .workerId == "fleet-linux" or .workerId == "fleet-windows" or (has("toolProfile") | not))
-  ' <<< "$config" >/dev/null || fail 'checked-in workers JSON must assign workspace to fleet-linux and fleet-windows, and no profile to tlamini'
-  pass 'workspace as checked in: no failed assertions; Linux and Windows workspace, tlamini no tool profile'
+    all(.[]; .workerId == "fleet-linux" or .workerId == "fleet-windows" or .workerId == "fleet-darwin" or (has("toolProfile") | not))
+  ' <<< "$config" >/dev/null || fail 'checked-in workers JSON must assign workspace to fleet-linux and fleet-windows, none to fleet-darwin, and no profile to tlamini'
+  pass 'workspace as checked in: no failed assertions; Linux and Windows workspace, fleet-darwin none, tlamini no tool profile'
 }
 workspace_on() {
   local toggles
@@ -2419,6 +2471,80 @@ TS
   timeout 30 "$bun_bin" "$T/workspace-parser.ts" "$current_pi" "$T/workspace-workers.json" \
     || fail 'real pi-config rejected or did not preserve the generated workspace profile'
   pass 'real pi-config worker parser accepts workspace-enabled generated JSON'
+}
+worker_shim_cli() {
+  local pi_config=$current_pi dir=$T/worker-shim-cli runtime=$T/worker-shim-cli/runtime
+  local tools toggles state marker=$runtime/share/darwin-vm-allow-tools
+  mkdir -p -- "$runtime/bin" "$runtime/share" "$dir/empty"
+  for tools in false true; do
+    toggles=$(jq -cn --argjson tools "$tools" \
+      '{darwinWorker:true,darwinWorkspaceTools:$tools,windowsWorker:true,tlamini:true,autoRecycle:true}')
+    evaluate "$pi_config" shim-cli workerShimCommands "$toggles" | jq -erj '
+      if .errors == [] then .workers else error(.errors | join("; ")) end
+    ' > "$dir/workers-$tools.json" || fail "cannot evaluate amd-ws worker commands (Darwin tools=$tools)"
+  done
+
+  # Run only the emitted ForceCommand, not the guest adaptation script. Rebase
+  # its two host paths into the private workspace and record Bun's argv verbatim.
+  awk '
+    index($0, "cat >\"$LIBEXEC/pi-worker-shim-exec\" <<\047SHIM_EOF\047") == 1 { ++found; body = 1; next }
+    body && $0 == "SHIM_EOF" { ++closed; body = 0; next }
+    body { print }
+    END { if (found != 1 || closed != 1) exit 1 }
+  ' machines/sandboxvm/darwin/fleet-darwin-adapt.sh | \
+    sed -e "s|/Volumes/FLEETRT/|$runtime/|g" -e "s|^cd /var/empty$|cd $dir/empty|" > "$dir/shim" \
+    || fail 'cannot extract the guest pi-worker-shim-exec heredoc'
+  {
+    printf '#!%s\n' "$BASH"
+    cat <<'SH'
+printf '%s\0' "$@"
+SH
+  } > "$runtime/bin/bun"
+  chmod 0700 -- "$runtime/bin/bun"
+  : > "$runtime/share/fixture-target"
+  for state in absent symlink regular; do
+    case $state in
+      symlink) ln -s -- fixture-target "$marker" ;;
+      regular) rm -- "$marker"; : > "$marker" ;;
+    esac
+    timeout 10 env -i PATH="$dir/empty" "$BASH" "$dir/shim" > "$dir/guest-$state.argv" \
+      || fail "guest pi-worker-shim-exec failed (marker=$state)"
+  done
+
+  cat > "$dir/check.ts" <<'TS'
+import { deepStrictEqual, ok, strictEqual, throws } from 'node:assert';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const [, , source, dir] = process.argv;
+const { parseWorkerShimArgs } = await import(pathToFileURL(join(source, 'fleet/worker-shim/main.ts')).href);
+for (const [tools, darwinMode] of [[false, 'text-only'], [true, 'tools-allowed']] as const) {
+  const workers = JSON.parse(readFileSync(join(dir, `workers-${tools}.json`), 'utf8'));
+  deepStrictEqual(workers.map(({ workerId }) => workerId).sort(),
+    ['fleet-darwin', 'fleet-linux', 'fleet-windows', 'tlamini'], `worker IDs (Darwin tools=${tools})`);
+  for (const { workerId, ssh: { remoteCommand } } of workers) {
+    const label = `${workerId} (Darwin tools=${tools})`;
+    ok(Array.isArray(remoteCommand) && remoteCommand.every(arg => typeof arg === 'string'), `${label}: invalid argv`);
+    strictEqual(remoteCommand[0], 'pi-worker-shim', `${label}: command`);
+    strictEqual(parseWorkerShimArgs(remoteCommand.slice(1), {}).darwinVm,
+      workerId === 'fleet-darwin' ? darwinMode : undefined, `${label}: parsed Darwin mode`);
+  }
+}
+const main = join(dir, 'runtime/share/pi-config/fleet/worker-shim/main.ts');
+for (const [state, expected] of [['absent', 'text-only'], ['symlink', 'text-only'], ['regular', 'tools-allowed']]) {
+  const captured = readFileSync(join(dir, `guest-${state}.argv`), 'utf8').split('\0');
+  strictEqual(captured.pop(), '', `${state}: missing argv terminator`);
+  const mainIndex = captured.indexOf(main);
+  ok(mainIndex >= 0, `${state}: guest did not invoke the worker shim main.ts`);
+  strictEqual(parseWorkerShimArgs(captured.slice(mainIndex + 1), {}).darwinVm, expected, `${state}: parsed Darwin mode`);
+}
+// Phase 4.4 regression: the old spelling is rejected, not an alias or fallback.
+throws(() => parseWorkerShimArgs(['--stdio', '--darwin-vm', '--darwin-vm-allow-tools'], {}), Error);
+TS
+  (cd -- "$dir" && timeout 30 env -u BUN_OPTIONS "$bun_bin" --no-env-file --no-install \
+    --config="$pi_config/agent/scripts/bunfig.toml" "$dir/check.ts" "$pi_config" "$dir") \
+    || fail 'real pi-config worker shim parser disagreed with the generated CLI arguments'
+  pass 'worker shim CLI: eight workstation commands, three guest marker states, and historical typo rejected'
 }
 parse_runtime() {
   cat > "$T/parse.ts" <<'TS'
@@ -3065,6 +3191,12 @@ else
   missing 'current pi-config workspace catalog (set FLEET_PI_CONFIG)'
 fi
 if [[ -n $current_pi ]]; then check 'amd-ws auto-route outputs' auto_route_outputs; fi
+if [[ -n $bun_bin && -n $current_pi && -f $current_pi/fleet/worker-shim/main.ts &&
+      -f $current_pi/agent/scripts/bunfig.toml ]]; then
+  check 'worker shim CLI flags across repositories' worker_shim_cli
+else
+  missing 'worker shim CLI contract prerequisites (Bun and a current FLEET_PI_CONFIG checkout)'
+fi
 check 'amd-ws auto-route prerequisites' auto_route_gates
 if [[ -n $bun_bin && -n $current_pi ]]; then
   matrix_ready=true

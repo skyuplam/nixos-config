@@ -109,7 +109,9 @@ elif program == "lockf":
 elif program == "cp":
     assert len(args) == 3 and args[0] in {"--", "-R", "-cR"}
     if args[0] == "--":
-        source, dest = map(inside, args[1:])
+        source = pathlib.Path(args[1]).resolve()
+        dest = inside(args[2])
+        assert source.is_relative_to(work) or source.is_relative_to(pathlib.Path("/nix/store"))
         assert source.is_file() and not pathlib.Path(args[1]).is_symlink()
         shutil.copyfile(source, dest)
         sys.exit(0)

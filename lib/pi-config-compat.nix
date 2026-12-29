@@ -27,6 +27,17 @@
   fileMentions = file: text:
     hasFile file && lib.hasInfix text (builtins.readFile "${piConfig}/${file}");
 
+  # The body of the `darwin-shareless-vm` entry in the hub's profile table, up to
+  # its first `}`, so that another profile's `allowWorkspaceTools: true` never
+  # counts. Empty unless the file has exactly one such entry.
+  darwinProfile = let
+    file = "fleet/hub/profile-policy.ts";
+    parts = lib.splitString "'darwin-shareless-vm': Object.freeze({" (builtins.readFile "${piConfig}/${file}");
+  in
+    if hasFile file && builtins.length parts == 2
+    then builtins.head (lib.splitString "}" (lib.last parts))
+    else "";
+
   caps = {
     llmProxy = capability "llmProxy" (hasFile "fleet/llm-proxy/io.ts");
     recyclerSocket = capability "recyclerSocket" (fileMentions "fleet/recycler/main.ts" "FLEET_RECYCLER_RESTART_SOCKET");
@@ -69,6 +80,11 @@
       && piConfig ? lib
       && builtins.isAttrs piConfig.lib
       && piConfig.lib ? mkFleetDarwinRuntime
+    );
+    darwinTools = capability "darwinTools" (
+      lib.hasInfix "allowWorkspaceTools: true" darwinProfile
+      && !(lib.hasInfix "allowWorkspaceTools: false" darwinProfile)
+      && fileMentions "fleet/worker-shim/shim.ts" "darwinVm === 'tools-allowed'"
     );
   };
 in

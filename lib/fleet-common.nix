@@ -20,6 +20,7 @@ in {
     "windowsWorker"
     "windowsWorkspaceTools"
     "darwinWorker"
+    "darwinWorkspaceTools"
   ];
   capabilityNames = [
     "llmProxy"
@@ -31,6 +32,7 @@ in {
     "windowsWorker"
     "windowsTools"
     "darwinWorker"
+    "darwinTools"
   ];
 
   # A secret in the Nix store is world-readable. The context check also

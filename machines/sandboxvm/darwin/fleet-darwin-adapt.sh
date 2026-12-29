@@ -65,10 +65,10 @@ done
 
 # Every non-comment line must hold a key, so that a typo cannot skip the check.
 forbidden_re='(^|[[:space:]])(ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-P][A-Za-z0-9+/]{42})($|[[:space:]])'
-# Appended, so that the array is never empty: macOS bash 3.2 with `set -u`
-# rejects the expansion of an empty one.
+# The kit's list is appended, so that it is always checked. The `+` form: macOS
+# bash 3.2 with `set -u` rejects an empty array.
 forbid_files+=("$kit_dir/forbidden-keys.pub")
-for forbid_file in "${forbid_files[@]}"; do
+for forbid_file in ${forbid_files[@]+"${forbid_files[@]}"}; do
   [[ -f $forbid_file && ! -L $forbid_file ]] || fail "a forbidden key file is not a regular file"
   forbidden_count=0
   while IFS= read -r line || [[ -n $line ]]; do
@@ -88,9 +88,15 @@ echo "Type FLEET-DARWIN-BASE to confirm adapting this guest:"
 read -r confirm || confirm=
 [[ $confirm == FLEET-DARWIN-BASE ]] || fail "aborted"
 
-install -d -m 0755 -o root -g wheel "$LIBEXEC"
-install -m 0755 -o root -g wheel "$kit_dir/vsock-sshd-bridge" "$LIBEXEC/vsock-sshd-bridge"
-install -m 0755 -o root -g wheel "$kit_dir/fleet-darwin-boot.sh" "$LIBEXEC/fleet-darwin-boot.sh"
+# Not `install`: on a fresh macOS it is a shim for the absent developer tools.
+mkdir -p "$LIBEXEC"
+chown root:wheel "$LIBEXEC"
+chmod 0755 "$LIBEXEC"
+for name in vsock-sshd-bridge fleet-darwin-boot.sh; do
+  cp -- "$kit_dir/$name" "$LIBEXEC/$name"
+  chown root:wheel "$LIBEXEC/$name"
+  chmod 0755 "$LIBEXEC/$name"
+done
 
 cat >"$LIBEXEC/pi-worker-shim-exec" <<'SHIM_EOF'
 #!/bin/bash
@@ -101,9 +107,17 @@ if [[ $# -ne 0 ]]; then
   exit 1
 fi
 cd /var/empty
+# The host puts this marker on the read-only runtime disk to allow tools.
+marker=/Volumes/FLEETRT/share/darwin-vm-allow-tools
+extra_args=()
+if [[ -f $marker && ! -L $marker ]]; then
+  extra_args+=(--allow-darwin-vm-tools)
+fi
+# The `+` form: macOS bash 3.2 with `set -u` rejects an empty array.
 exec /Volumes/FLEETRT/bin/bun --no-env-file --no-install \
   --config=/Volumes/FLEETRT/share/pi-config/fleet/cli/bunfig.toml \
-  /Volumes/FLEETRT/share/pi-config/fleet/worker-shim/main.ts --stdio --darwin-vm
+  /Volumes/FLEETRT/share/pi-config/fleet/worker-shim/main.ts --stdio --darwin-vm \
+  ${extra_args[@]+"${extra_args[@]}"}
 SHIM_EOF
 chown root:wheel "$LIBEXEC/pi-worker-shim-exec"
 chmod 0755 "$LIBEXEC/pi-worker-shim-exec"

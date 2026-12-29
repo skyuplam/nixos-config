@@ -30,6 +30,7 @@ Add `tlaminiDarwinVm` to `nix-secrets`. Both hosts read it. All keys are
 | `relayAuthorizedKey` | required | both |
 | `workerPublicKey` | required | both |
 | `guestUser` | `fleet-worker` | both |
+| `allowWorkspaceTools` | `false` (boolean) | both |
 | `readyTimeoutSec` | `210` (10 to 220) | `amd-ws` |
 | `vmUser` | `fleet-vm` | `tlamini` |
 | `vmctlUid`, `relayUid` | `504`, `505` | `tlamini` |
@@ -112,6 +113,44 @@ it back before it starts SSH. If that fails, SSH does not start.
 
 A failed proxy is restarted by `sandboxvm-fleet-darwin-recovery.timer` about
 every five minutes. A proxy that you stop stays stopped.
+
+## Allow workspace tools
+
+The worker has no tools by default. With workspace tools, its tasks may use Pi's
+file and shell tools inside the guest. The bare-metal `tlamini` canary never gets
+them.
+
+Both hosts must opt in: `tlamini` through `tlaminiDarwinVm.allowWorkspaceTools`,
+and `amd-ws` through `fleet.host.darwinWorkspaceTools`. Both need a `pi-config`
+input with `darwinTools` support. Set up and enable the worker first.
+
+1. Drain active Fleet workers.
+2. Set `tlaminiDarwinVm.allowWorkspaceTools = true;` in `nix-secrets`, and update
+   that input for both hosts.
+3. Deploy `tlamini` as in [`tlamini.md`](../../tlamini.md), section 3 (or run
+   `darwin-rebuild switch --flake <path-to-this-repo>#tlamini` on it). Then
+   rebuild the runtime disk on `tlamini`:
+
+   ```sh
+   sudo fleet-darwin-build-fleetrt
+   ```
+
+   The build puts the marker `share/darwin-vm-allow-tools` on the disk. The
+   guest's `pi-worker-shim-exec` passes `--allow-darwin-vm-tools` only when that
+   marker is a regular file.
+
+4. Once only, if the base was sealed before workspace tools existed (Task 4.4b),
+   update its `pi-worker-shim-exec`. The old one ignores the marker. Stop
+   `sandboxvm-fleet-darwin.service` on `amd-ws`, start the source VM that you
+   sealed, and repeat steps 5 to 7 of the setup with the new guest kit (copy,
+   adapt, shut down, seal). Then start the service again.
+5. On `amd-ws`, set `fleet.host.darwinWorkspaceTools` to `true` in
+   `machines/amd-ws.nix` and rebuild.
+
+To roll back, drain, set `fleet.host.darwinWorkspaceTools = false;` on `amd-ws`
+and rebuild. That one line is enough. To also remove the guest's permission, set
+`allowWorkspaceTools` to `false`, deploy `tlamini` and run
+`sudo fleet-darwin-build-fleetrt` again.
 
 ## Roll back
 
