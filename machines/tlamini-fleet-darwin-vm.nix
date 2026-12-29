@@ -562,7 +562,7 @@
     createHome = false;
     isHidden = true;
     shell = "/bin/sh";
-    description = "Fleet Darwin VM forced-command account";
+    description = "Fleet Darwin VM ${name} account";
     # An invalid key yields no entry; the assertion below reports it.
     openssh.authorizedKeys.keys =
       lib.optional (keyData != null)
