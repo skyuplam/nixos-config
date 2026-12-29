@@ -205,7 +205,8 @@ let
   failed = cfg: map (v: v.message) (builtins.filter (v: !v.assertion) cfg.assertions);
   # Closed workstation registry, separate from the bare-metal tlamini option.
   # Omitted keys cannot inherit host opt-ins.
-  hostKeys = [ "artifacts" "autoRecycle" "autoRoute" "copilot" "darwinWorker" "tlamini" "windowsWorker" "windowsWorkspaceTools" "workspaceTools" ];
+  inherit (import ./lib/fleet-common.nix { inherit lib; }) fleetHostOptionNames capabilityNames;
+  hostKeys = lib.sort builtins.lessThan fleetHostOptionNames;
   hostOptionsPath = ./modules/services/fleet-host-options.nix;
   hostOptions = if builtins.pathExists hostOptionsPath then hostOptionsPath
     else throw "missing modules/services/fleet-host-options.nix in the evaluation fixture";
@@ -571,6 +572,7 @@ in {
        inherit (job.serviceConfig) BindReadOnlyPaths ProtectHome;
        launcher = drvOf hub.serviceConfig.ExecStart;
      };
+  fleetRegistries = { inherit fleetHostOptionNames capabilityNames; };
   piConfigCompat = let
     compat = import ./lib/pi-config-compat.nix;
     declaration = builtins.fromJSON caseName;
@@ -750,11 +752,14 @@ pi_config_compat() {
     'gitService:fleet/git-service/main.ts:'
     'perWorkerRecyclerUids:fleet/hub/main.ts:FLEET_RECYCLER_UIDS'
   )
-  local none='{"llmProxy":false,"recyclerSocket":false,"toolCatalog":false,"autoRouteDailyLimit":false,"gitService":false,"perWorkerRecyclerUids":false,"windowsTools":false,"windowsWorker":false,"darwinWorker":false}'
-  local all='{"llmProxy":true,"recyclerSocket":true,"toolCatalog":true,"autoRouteDailyLimit":true,"gitService":true,"perWorkerRecyclerUids":true,"windowsTools":false,"windowsWorker":false,"darwinWorker":false}'
+  local registry none all
+  registry=$(evaluate "$T/no-runtime" good fleetRegistries) || fail 'cannot evaluate Fleet registries'
+  none=$(jq -ce '.capabilityNames | map({key:.,value:false}) | from_entries' <<< "$registry")
+  all=$none
   mkdir -p -- "$dir"/{empty,legacy,wrong-symbol}
   for isolated in "${cases[@]}"; do
     IFS=: read -r name path text <<< "$isolated"
+    all=$(jq -ce --arg name "$name" 'if has($name) then .[$name] = true else error("unknown legacy capability") end' <<< "$all")
     mkdir -p -- "$dir/legacy/${path%/*}" "$dir/$name/${path%/*}"
     printf '%s\n' "$text" > "$dir/legacy/$path"
     cp -- "$dir/legacy/$path" "$dir/$name/$path"
@@ -823,6 +828,20 @@ pi_config_compat() {
     declaration=$(jq -cn --argjson value "$value" '{darwinRuntime:true,fleetCapabilities:{darwinWorker:$value}}')
     pi_config_compat_case "darwinWorker rejects non-boolean declaration ($value)" "$darwin/full" "$declaration" null
   done
+  # No route.ts or legacy hub.ts: each result must come from profile-policy.ts.
+  local policy=$dir/profile-policy both_runtime='{"windowsRuntime":true,"darwinRuntime":true}'
+  mkdir -p -- "$policy"/{fleet/{hub,recycler,worker-shim},agent/lib/fleet-protocol}
+  cp -- "$windows/full/fleet/hub/main.ts" "$policy/fleet/hub/"
+  cp -- "$darwin/policy-table/fleet/worker-shim/shim.ts" "$policy/fleet/worker-shim/"
+  cp -- "$darwin/full/fleet/recycler/systemd.ts" "$policy/fleet/recycler/"
+  cp -- "$darwin/full/agent/lib/fleet-protocol/validate.ts" "$policy/agent/lib/fleet-protocol/"
+  pi_config_compat_case 'no profile policy or legacy markers' "$policy" "$both_runtime" "$uids"
+  printf '%s\n' 'export const profilePolicy = {' \
+    '  "windows-shareless-vm": { allowWorkspaceTools: true },' \
+    '  "darwin-shareless-vm": { allowWorkspaceTools: false },' \
+    '};' > "$policy/fleet/hub/profile-policy.ts"
+  expected=$(jq -c '.darwinWorker = true' <<< "$full")
+  pi_config_compat_case 'profile-policy.ts fallback for Windows tools and both workers' "$policy" "$both_runtime" "$expected"
   pass 'pi-config-compat: exact capabilities, per-key precedence and fallback, non-boolean rejection'
 }
 pi_config_compat_consumers() {
@@ -891,8 +910,11 @@ default_off() {
   pass 'standalone Fleet service, host, and worker options all default to false'
 }
 host_toggle_registry() {
-  evaluate "$T/no-runtime" good hostToggleRegistry | jq -e '
-    . == ["artifacts","autoRecycle","autoRoute","copilot","darwinWorker","tlamini","windowsWorker","windowsWorkspaceTools","workspaceTools"]
+  local registry expected
+  registry=$(evaluate "$T/no-runtime" good fleetRegistries) || fail 'cannot evaluate Fleet registries'
+  expected=$(jq -ce '.fleetHostOptionNames | sort' <<< "$registry")
+  evaluate "$T/no-runtime" good hostToggleRegistry | jq -e --argjson expected "$expected" '
+    . == $expected
   ' >/dev/null || fail 'fleet.host registry must match the override matrix one-for-one'
   pass 'fleet.host registry matches every workstation override key one-for-one'
 }

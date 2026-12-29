@@ -1,4 +1,4 @@
-# Option types shared by the Fleet service modules.
+# Option types and name registries shared by the Fleet modules.
 {lib}: let
   # Absolute path without `..` segments, whitespace, `:` or `%` (systemd
   # specifiers), so it is safe inside LoadCredential= and Environment=.
@@ -7,6 +7,31 @@
     (p: !(lib.any (s: s == "." || s == "..") (lib.splitString "/" p)));
 in {
   inherit absPathType;
+
+  # Canonical registries. `modules/services/fleet-host-options.nix` and
+  # `lib/pi-config-compat.nix` assert that their attribute names match.
+  fleetHostOptionNames = [
+    "copilot"
+    "tlamini"
+    "autoRecycle"
+    "workspaceTools"
+    "autoRoute"
+    "artifacts"
+    "windowsWorker"
+    "windowsWorkspaceTools"
+    "darwinWorker"
+  ];
+  capabilityNames = [
+    "llmProxy"
+    "recyclerSocket"
+    "toolCatalog"
+    "autoRouteDailyLimit"
+    "gitService"
+    "perWorkerRecyclerUids"
+    "windowsWorker"
+    "windowsTools"
+    "darwinWorker"
+  ];
 
   # A secret in the Nix store is world-readable. The context check also
   # rejects strings built from derivations or store sources.

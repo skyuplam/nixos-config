@@ -148,6 +148,8 @@
           }
 
           if $fast; then
+            # Evaluate the checks that `fast` does not build, such as the VM tests.
+            step nix flake check --no-build --no-write-lock-file
             step nix build --no-link --keep-going ".#checks.$system.fast"
           else
             step nix flake check --keep-going
@@ -269,6 +271,14 @@
           nixpkgsSource = nixpkgs.outPath;
           piConfig = inputs.pi-config;
         };
+      }
+      # Real-systemd tests of several recyclers. Older pi-config revisions
+      # have no Windows or Darwin worker.
+      // nixpkgs.lib.optionalAttrs piCompat.windowsWorker {
+        fleet-recycler-dual = tests.dual;
+      }
+      // nixpkgs.lib.optionalAttrs piCompat.darwinWorker {
+        fleet-recycler-triple = tests.triple;
       };
   };
 }

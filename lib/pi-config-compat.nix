@@ -5,6 +5,8 @@
   lib,
   piConfig,
 }: let
+  inherit (import ./fleet-common.nix {inherit lib;}) capabilityNames;
+
   declared =
     if builtins.isAttrs piConfig && piConfig ? fleetCapabilities
     then
@@ -24,42 +26,51 @@
   hasFile = file: builtins.pathExists "${piConfig}/${file}";
   fileMentions = file: text:
     hasFile file && lib.hasInfix text (builtins.readFile "${piConfig}/${file}");
-in {
-  llmProxy = capability "llmProxy" (hasFile "fleet/llm-proxy/io.ts");
-  recyclerSocket = capability "recyclerSocket" (fileMentions "fleet/recycler/main.ts" "FLEET_RECYCLER_RESTART_SOCKET");
-  toolCatalog = capability "toolCatalog" (hasFile "agent/lib/fleet-protocol/tool-catalog.ts");
-  autoRouteDailyLimit = capability "autoRouteDailyLimit" (fileMentions "fleet/hub/route.ts" "maxTasksPer24h");
-  gitService = capability "gitService" (hasFile "fleet/git-service/main.ts");
-  perWorkerRecyclerUids = capability "perWorkerRecyclerUids" (fileMentions "fleet/hub/main.ts" "FLEET_RECYCLER_UIDS");
-  windowsWorker = capability "windowsWorker" (
-    fileMentions "fleet/hub/main.ts" "FLEET_RECYCLER_UNITS"
-    && fileMentions "fleet/hub/main.ts" "FLEET_RECYCLER_UIDS"
-    && fileMentions "fleet/hub/route.ts" "windows-shareless-vm"
-    && builtins.isAttrs piConfig
-    && piConfig ? lib
-    && builtins.isAttrs piConfig.lib
-    && piConfig.lib ? mkFleetWindowsRuntime
-  );
-  # Hub and shim markers are paired per source layout, without and with the
-  # hub's profile policy table: `platform === 'win32'` alone proves nothing.
-  windowsTools = capability "windowsTools" (
-    (
-      fileMentions "fleet/hub/hub.ts" "profile !== 'windows-shareless-vm'"
-      && fileMentions "fleet/worker-shim/shim.ts" "platform !== 'win32'"
-    )
-    || (
-      fileMentions "fleet/hub/hub.ts" "windows-shareless-vm"
-      && fileMentions "fleet/hub/hub.ts" "allowsWorkspaceTools: true"
-      && fileMentions "fleet/worker-shim/shim.ts" "platform === 'win32'"
-    )
-  );
-  darwinWorker = capability "darwinWorker" (
-    fileMentions "fleet/hub/route.ts" "darwin-shareless-vm"
-    && fileMentions "fleet/recycler/systemd.ts" "sandboxvm-fleet-darwin.service"
-    && fileMentions "agent/lib/fleet-protocol/validate.ts" "mountPolicy"
-    && builtins.isAttrs piConfig
-    && piConfig ? lib
-    && builtins.isAttrs piConfig.lib
-    && piConfig.lib ? mkFleetDarwinRuntime
-  );
-}
+
+  caps = {
+    llmProxy = capability "llmProxy" (hasFile "fleet/llm-proxy/io.ts");
+    recyclerSocket = capability "recyclerSocket" (fileMentions "fleet/recycler/main.ts" "FLEET_RECYCLER_RESTART_SOCKET");
+    toolCatalog = capability "toolCatalog" (hasFile "agent/lib/fleet-protocol/tool-catalog.ts");
+    autoRouteDailyLimit = capability "autoRouteDailyLimit" (fileMentions "fleet/hub/route.ts" "maxTasksPer24h");
+    gitService = capability "gitService" (hasFile "fleet/git-service/main.ts");
+    perWorkerRecyclerUids = capability "perWorkerRecyclerUids" (fileMentions "fleet/hub/main.ts" "FLEET_RECYCLER_UIDS");
+    windowsWorker = capability "windowsWorker" (
+      fileMentions "fleet/hub/main.ts" "FLEET_RECYCLER_UNITS"
+      && fileMentions "fleet/hub/main.ts" "FLEET_RECYCLER_UIDS"
+      && (fileMentions "fleet/hub/route.ts" "windows-shareless-vm" || fileMentions "fleet/hub/profile-policy.ts" "windows-shareless-vm")
+      && builtins.isAttrs piConfig
+      && piConfig ? lib
+      && builtins.isAttrs piConfig.lib
+      && piConfig.lib ? mkFleetWindowsRuntime
+    );
+    # Hub and shim markers are paired per source layout, without and with the
+    # hub's profile policy table: `platform === 'win32'` alone proves nothing.
+    windowsTools = capability "windowsTools" (
+      (
+        fileMentions "fleet/hub/hub.ts" "profile !== 'windows-shareless-vm'"
+        && fileMentions "fleet/worker-shim/shim.ts" "platform !== 'win32'"
+      )
+      || (
+        fileMentions "fleet/hub/hub.ts" "windows-shareless-vm"
+        && fileMentions "fleet/hub/hub.ts" "allowsWorkspaceTools: true"
+        && fileMentions "fleet/worker-shim/shim.ts" "platform === 'win32'"
+      )
+      || (
+        fileMentions "fleet/hub/profile-policy.ts" "windows-shareless-vm"
+        && fileMentions "fleet/hub/profile-policy.ts" "allowWorkspaceTools: true"
+        && fileMentions "fleet/worker-shim/shim.ts" "platform === 'win32'"
+      )
+    );
+    darwinWorker = capability "darwinWorker" (
+      (fileMentions "fleet/hub/route.ts" "darwin-shareless-vm" || fileMentions "fleet/hub/profile-policy.ts" "darwin-shareless-vm")
+      && fileMentions "fleet/recycler/systemd.ts" "sandboxvm-fleet-darwin.service"
+      && fileMentions "agent/lib/fleet-protocol/validate.ts" "mountPolicy"
+      && builtins.isAttrs piConfig
+      && piConfig ? lib
+      && builtins.isAttrs piConfig.lib
+      && piConfig.lib ? mkFleetDarwinRuntime
+    );
+  };
+in
+  assert builtins.sort builtins.lessThan (builtins.attrNames caps)
+  == builtins.sort builtins.lessThan capabilityNames; caps

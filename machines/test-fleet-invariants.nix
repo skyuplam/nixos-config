@@ -8,6 +8,7 @@
   bounded = v: builtins.isInt v && v >= 1 && v <= 32;
 
   inherit (lib) types;
+  inherit (import ../lib/fleet-common.nix {inherit lib;}) capabilityNames fleetHostOptionNames;
   option = type: default: lib.mkOption {inherit type default;};
   attrsOption = option (types.attrsOf types.anything) {};
   listOption = type: option (types.listOf type) [];
@@ -87,24 +88,13 @@
 
   # lib/pi-config-compat.nix
   compat = piConfig: import ../lib/pi-config-compat.nix {inherit lib piConfig;};
-  capabilities = [
-    "autoRouteDailyLimit"
-    "darwinWorker"
-    "gitService"
-    "llmProxy"
-    "recyclerSocket"
-    "toolCatalog"
-    "perWorkerRecyclerUids"
-    "windowsTools"
-    "windowsWorker"
-  ];
 
   # Static source fixtures each omit exactly one marker; probing is pure.
   windowsPiConfig = {
     source ? ./fixtures/pi-config-windows/full,
     runtime ? true,
   }: {
-    outPath = source;
+    outPath = toString source;
     lib = lib.optionalAttrs runtime {
       mkFleetWindowsRuntime = _: throw "capability probing must not call mkFleetWindowsRuntime";
     };
@@ -179,14 +169,14 @@
     cases;
   darwinCapabilityViolations = let
     supported = {
-      outPath = ./fixtures/pi-config-darwin/full;
+      outPath = toString ./fixtures/pi-config-darwin/full;
       lib.mkFleetDarwinRuntime = _: throw "capability probing must not call mkFleetDarwinRuntime";
     };
     unsupported = {
       "no runtime builder" = removeAttrs supported ["lib"];
-      "no isolation profile marker" = supported // {outPath = ./fixtures/pi-config-darwin/no-profile;};
-      "no recycler service marker" = supported // {outPath = ./fixtures/pi-config-darwin/no-unit;};
-      "no mount policy marker" = supported // {outPath = ./fixtures/pi-config-darwin/no-mount-policy;};
+      "no isolation profile marker" = supported // {outPath = toString ./fixtures/pi-config-darwin/no-profile;};
+      "no recycler service marker" = supported // {outPath = toString ./fixtures/pi-config-darwin/no-unit;};
+      "no mount policy marker" = supported // {outPath = toString ./fixtures/pi-config-darwin/no-mount-policy;};
       "explicit opt-out" = supported // {fleetCapabilities.darwinWorker = false;};
     };
   in
@@ -199,7 +189,7 @@
   # A declared boolean is authoritative: the source tree is never read.
   declaredViolations =
     lib.concatMap (value: let
-      declared = lib.genAttrs capabilities (_: value);
+      declared = lib.genAttrs capabilityNames (_: value);
       piConfig = {
         outPath = throw "pi-config-compat probed the source tree for a declared capability";
         fleetCapabilities = declared;
@@ -222,7 +212,7 @@
         lib.optional (!(result ? ${name}) || !rejects result.${name})
         "pi-config-compat does not reject a non-boolean ${name} declaration")
       ["true" 1 null])
-    capabilities
+    capabilityNames
     ++ lib.optional (!rejects (compat (declaring true)).llmProxy)
     "pi-config-compat accepts fleetCapabilities that is not an attribute set";
 
@@ -242,9 +232,13 @@
           ../modules/services/fleet-host-options.nix
           ./tlamini-fleet-worker.nix
           {
-            options.systemd.sockets = lib.mkOption {
-              type = lib.types.lazyAttrsOf lib.types.raw;
-              default = {};
+            options.systemd = {
+              package = commonStubs.options.systemd.package;
+              services = attrsOption;
+              sockets = lib.mkOption {
+                type = lib.types.lazyAttrsOf lib.types.raw;
+                default = {};
+              };
             };
             config._module.check = false;
           }
@@ -262,7 +256,6 @@
   ];
   # Every Fleet feature is opt-in.
   defaults = evalFleet {};
-  hostSwitches = builtins.attrNames defaults.fleet.host;
   serviceSwitches = [
     ["services" "fleetHub" "enable"]
     ["services" "fleetHub" "enableArtifacts"]
@@ -271,9 +264,11 @@
     ["services" "fleetGitService" "enable"]
     ["fleet" "tlamini" "enable"]
   ];
-  switches = serviceSwitches ++ map (name: ["fleet" "host" name]) hostSwitches;
+  switches = serviceSwitches ++ map (name: ["fleet" "host" name]) fleetHostOptionNames;
   defaultViolations =
-    lib.optional (defaults.fleet.host.windowsWorker != false) "fleet.host.windowsWorker does not default to false"
+    lib.optional (builtins.attrNames defaults.fleet.host != lib.sort builtins.lessThan fleetHostOptionNames)
+    "fleet.host option names differ from the Fleet registry"
+    ++ lib.optional (defaults.fleet.host.windowsWorker != false) "fleet.host.windowsWorker does not default to false"
     ++ lib.optional ((defaults.fleet.host.windowsWorkspaceTools or null) != false)
     "fleet.host.windowsWorkspaceTools is missing or does not default to false"
     ++ map (path: "${lib.concatStringsSep "." path} does not default to false")
@@ -287,9 +282,13 @@
       fleetHub = {
         enable = true;
         enableArtifacts = true;
+        package = mockFleetRuntime;
       };
       fleetRecycler.enable = true;
-      fleetGitService.enable = true;
+      fleetGitService = {
+        enable = true;
+        package = mockFleetRuntime;
+      };
     };
   };
   acceptSockets =
@@ -1279,11 +1278,12 @@
   # to observe Fleet outputs are stubbed.
   evalAmdWs = {
     hostOverrides ? {},
+    checkedInHostOptions ? [],
     capabilitiesOverride ? {},
     provisioned ? true,
     windowsOverrides ? {},
     darwinVm ? null,
-    windowsService ? (hostOverrides.windowsWorker or true),
+    windowsService ? (hostOverrides.windowsWorker or (builtins.elem "windowsWorker" checkedInHostOptions)),
   }:
     (lib.evalModules {
       specialArgs = {
@@ -1353,15 +1353,11 @@
             {
               _module.check = false;
               microvm.vms.fleet-linux-fixture = {};
+              # Only explicit snapshot cases inherit any checked-in toggle.
               fleet.host =
-                {
-                  artifacts = false;
-                  autoRoute = false;
-                  copilot = false;
-                  tlamini = false;
-                  workspaceTools = false;
-                }
-                // hostOverrides;
+                lib.genAttrs
+                (builtins.filter (name: !(builtins.elem name checkedInHostOptions)) fleetHostOptionNames)
+                (name: lib.mkForce (hostOverrides.${name} or false));
             }
             // lib.optionalAttrs windowsService {
               # This fixture excludes ./sandboxvm, which normally defines the unit.
@@ -1370,15 +1366,23 @@
         }
       ];
     }).config;
-  enabledWs = evalAmdWs {
+  # The Windows behavior matrix opts into Linux recycling as a prerequisite.
+  evalAmdWsWindows = args:
+    evalAmdWs (args
+      // {
+        hostOverrides = {autoRecycle = true;} // (args.hostOverrides or {});
+      });
+  enabledWs = evalAmdWsWindows {
     hostOverrides = {
       windowsWorker = true;
       windowsWorkspaceTools = false;
     };
   };
   amdWsWindowsViolations = let
-    defaultWs = evalAmdWs {};
-    disabledWs = evalAmdWs {
+    defaultWs = evalAmdWsWindows {
+      checkedInHostOptions = ["windowsWorker" "windowsWorkspaceTools"];
+    };
+    disabledWs = evalAmdWsWindows {
       hostOverrides = {
         windowsWorker = false;
         windowsWorkspaceTools = false;
@@ -1388,7 +1392,7 @@
       builtins.filter (worker: worker.workerId == id)
       (builtins.fromJSON (builtins.unsafeDiscardStringContext cfg.services.fleetHub.workersJson.text));
     windowsWorkers = cfg: workersById cfg "fleet-windows";
-    enabledWsTools = evalAmdWs {
+    enabledWsTools = evalAmdWsWindows {
       hostOverrides = {
         windowsWorker = true;
         windowsWorkspaceTools = true;
@@ -1398,7 +1402,7 @@
     };
     tlaminiWorkers = workersById enabledWsTools "tlamini";
     toolsPrerequisite = args: message: let
-      evaluate = on: evalAmdWs (args // {hostOverrides = args.hostOverrides // {windowsWorkspaceTools = on;};});
+      evaluate = on: evalAmdWsWindows (args // {hostOverrides = args.hostOverrides // {windowsWorkspaceTools = on;};});
     in
       lib.optional (failedAssertions (evaluate false) != [])
       "amd-ws failed an assertion with Windows workspace tools off (${message})"
@@ -1521,7 +1525,7 @@
       expected,
     }: let
       evaluate = on:
-        evalAmdWs (args
+        evalAmdWsWindows (args
           // {
             hostOverrides =
               (args.hostOverrides or {})
@@ -1553,6 +1557,7 @@
       inherit darwinVm;
       hostOverrides = {
         tlamini = true;
+        autoRecycle = true;
         windowsWorker = false;
         windowsWorkspaceTools = false;
       };
@@ -1576,7 +1581,11 @@
             else merged.darwinVm;
           capabilitiesOverride = removeAttrs merged.capabilitiesOverride (lib.optional (args ? omitCapability) args.omitCapability);
         });
-    checkedIn = evalAmdWs (base // {darwinVm = null;});
+    checkedIn = evalAmdWs (base
+      // {
+        darwinVm = null;
+        checkedInHostOptions = ["darwinWorker"];
+      });
     optedIn = fixture true {};
     workerName = "fleet-darwin";
     workersById = cfg: id:
@@ -1804,7 +1813,7 @@
     nix-secrets = {inherit tlamini;} // lib.optionalAttrs (vm != null) {tlaminiDarwinVm = vm;};
     pi-config =
       {
-        outPath = ./.;
+        outPath = toString ./.;
         packages.${pkgs.stdenv.hostPlatform.system}.fleet-runtime = mockFleetRuntime;
       }
       // lib.optionalAttrs (!old) {fleetCapabilities.darwinWorker = true;};
@@ -2021,6 +2030,7 @@
     post = cfg.system.activationScripts.postActivation.text;
     allow = cfg.environment.etc."ssh/sshd_config.d/052-fleet-darwin-vm.conf".text or "";
     matches = cfg.environment.etc."ssh/sshd_config.d/901-fleet-darwin-vm.conf".text or "";
+    packages = map lib.getExe build.environment.systemPackages;
     buildScript = "${lib.findFirst (p: lib.getName p == "fleet-darwin-build-fleetrt") null build.environment.systemPackages}/bin/fleet-darwin-build-fleetrt";
     guestKit = build.environment.etc."fleet-darwin/guest-kit".source;
     duplicateKeyKit = darwinVmDuplicateKeyBuild.environment.etc."fleet-darwin/guest-kit".source;
@@ -2200,6 +2210,197 @@
   # Read only the real generated files, as build dependencies instead of IFD.
   readinessScript = windowsConfig.systemd.services.${windowsUnit}.serviceConfig.ExecStartPost;
   hubLauncher = mode: recyclerModes.${mode}.systemd.services.fleet-hub.serviceConfig.ExecStart;
+  # Static properties are checked in Nix. The same pass identifies store
+  # artifacts for the content rules, which cannot read derivations at eval time.
+  checkFleetSystemdInvariants = label: name: unit: let
+    service = unit.serviceConfig or {};
+    startScript = shorthand "script";
+    shorthand = field:
+      lib.optional ((unit.${field} or "") != "")
+      (pkgs.writeShellScript "${name}-${field}" unit.${field});
+    start = commands "ExecStart" ++ startScript;
+    commands = setting:
+      lib.concatMap (command: let
+        args = execWords command;
+        executable = builtins.match "[-+!:@|]*(/.*)" (lib.head args);
+        path = builtins.appendContext (lib.head executable) (builtins.getContext (toString command));
+      in
+        lib.optional (args != [] && executable != null && lib.hasPrefix "${builtins.storeDir}/" path) path)
+      (lib.toList (service.${setting} or []));
+    template = lib.hasSuffix "@" name;
+    user = service.User or null;
+    unsetUser = user == null || user == "";
+    type =
+      service.Type or (
+        if (service.ExecStart or []) != [] || startScript != []
+        then "simple"
+        else null
+      );
+  in {
+    violations =
+      lib.optional (!template && lib.elem type ["simple" "notify"] && (service.PrivatePIDs or false) == true)
+      "${label}/${name}: PrivatePIDs on long-lived service"
+      ++ lib.concatMap (field:
+        lib.optional (template && (service.DynamicUser or false) == true && unsetUser && (service.${field} or false) != true)
+        "${label}/${name}: DynamicUser template needs ${field}")
+      ["PrivatePIDs" "PrivateTmp" "PrivateIPC"];
+    notifyScripts = lib.optionals (type == "notify" && (service.NotifyAccess or null) == "main" && !unsetUser && user != "root") start;
+    scripts =
+      start
+      ++ lib.concatMap commands ["ExecCondition" "ExecStartPre" "ExecStartPost" "ExecReload" "ExecStop" "ExecStopPost"]
+      ++ lib.concatMap shorthand ["preStart" "postStart" "reload" "preStop" "postStop"];
+  };
+  fleetServiceFixtures = {
+    inherit enabled windowsConfig darwinProxy enabledWs proxyBehavior;
+    inherit (recyclerModes) dual linuxOnly windowsOnly;
+    inherit (darwinRecyclerModes) triple darwinOnly;
+  };
+  fleetServices = lib.concatLists (lib.mapAttrsToList (label: cfg:
+      lib.mapAttrsToList (checkFleetSystemdInvariants label) cfg.systemd.services)
+    fleetServiceFixtures);
+  systemdProofViolations = let
+    check = name: serviceConfig: (checkFleetSystemdInvariants "fixture" name {inherit serviceConfig;}).violations;
+    longLived = [
+      {Type = "simple";}
+      {Type = "notify";}
+      {ExecStart = "/non-store/start";}
+    ];
+    isolatedTemplate = {
+      DynamicUser = true;
+      PrivatePIDs = true;
+      PrivateTmp = true;
+      PrivateIPC = true;
+    };
+  in
+    lib.concatMap (cfg:
+      lib.optional (check "foo" (cfg // {PrivatePIDs = true;}) != ["fixture/foo: PrivatePIDs on long-lived service"])
+      "systemd proof: accepted PrivatePIDs regression (${builtins.toJSON cfg})")
+    longLived
+    ++ lib.concatMap (field:
+      lib.optional (check "foo@" (removeAttrs isolatedTemplate [field]) != ["fixture/foo@: DynamicUser template needs ${field}"])
+      "systemd proof: accepted DynamicUser template missing ${field}")
+    ["PrivatePIDs" "PrivateTmp" "PrivateIPC"]
+    ++ lib.optional (check "foo@" {
+        DynamicUser = true;
+        User = "fixed-user";
+      }
+      != [])
+    "systemd proof: rejected a template with an explicit user"
+    ++ lib.optional (check "foo" {
+        Type = "oneshot";
+        PrivatePIDs = true;
+      }
+      != [])
+    "systemd proof: rejected PrivatePIDs on a oneshot";
+
+  unsafeNotifyFixture = pkgs.writeShellScript "fleet-invariant-unsafe-notify" ''
+    systemd-notify --ready
+  '';
+  unsafeSocatFixture = pkgs.writeShellScript "fleet-invariant-unsafe-socat" ''
+    socat -T 330 UNIX-LISTEN:/tmp/x EXEC:foo,nofork
+  '';
+  generatedFleetManifest = pkgs.writeText "generated-fleet-scripts.json" (builtins.toJSON {
+    scripts = lib.unique (lib.concatMap (entry: entry.scripts) fleetServices ++ [darwinProxySsh]);
+    notify = lib.unique (lib.concatMap (entry: entry.notifyScripts) fleetServices);
+    notifyProof =
+      (checkFleetSystemdInvariants "fixture" "foo" {
+        serviceConfig = {
+          Type = "notify";
+          NotifyAccess = "main";
+          User = "fixture-user";
+          ExecStart = unsafeNotifyFixture;
+        };
+      }).notifyScripts;
+    socatProof = unsafeSocatFixture;
+  });
+  inspectFleetScripts = pkgs.writeText "inspect-fleet-scripts.py" ''
+    import json
+    import re
+    import shlex
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    manifest, darwin, vm_helpers, shellcheck = sys.argv[1:]
+    manifest, darwin, vm_helpers = [json.loads(Path(p).read_text()) for p in (manifest, darwin, vm_helpers)]
+    store = re.escape(${builtins.toJSON builtins.storeDir})
+    # Match standalone store artifacts referenced by a generated script (e.g.
+    # the proxy monitor and relay), not executables inside dependency packages.
+    store_file = rf"{store}/[0-9a-z]{{32}}-[\w.+?=-]+"
+    references = re.compile(store_file + r"(?![\w.+?=/\-])")
+    tools = r"(?:[^\s\"'();|&]+/)?(systemd-notify|socat)"
+    invocation = re.compile(
+        r"(?:^|[;|&()]|\b(?:then|do|else)\s)\s*(?:(?:exec|command)\s+)?"
+        rf"[\"']?{tools}[\"']?(?=\s|$)"
+    )
+    proxy_command = re.compile(r"\bProxyCommand=([\"\x27])([^\n]*?)\1")
+
+    def read_shell(path):
+        path = Path(path)
+        if not path.is_file():
+            return None
+        with path.open("rb") as file:
+            head = file.readline(256)
+            if not re.match(rb"^#!/(?:\S*/)?(?:env\s+(?:-S\s+)?)?(?:bash|sh)(?:\s|$)", head):
+                return None
+            return (head + file.read()).decode()
+
+    def script_violations(text, *, notify=False):
+        violations = set()
+        for line in text.replace("\\\n", "").splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            commands = [line, *(match[2] for match in proxy_command.finditer(line))]
+            for command in commands:
+                for match in invocation.finditer(command):
+                    # Scope options to this simple command, including quoted
+                    # arguments; flags in a subsequent command do not count.
+                    lexer = shlex.shlex(command[match.end():], posix=True, punctuation_chars="();|&<>")
+                    lexer.whitespace_split = True
+                    options = []
+                    for token in lexer:
+                        if token and all(c in lexer.punctuation_chars for c in token):
+                            break
+                        options.append(token)
+                    if match[1] == "systemd-notify" and notify and "--ready" in options and "--exec" not in options:
+                        violations.add("systemd-notify --ready without --exec")
+                    if match[1] == "socat" and any(re.fullmatch(r"-T.*", arg) for arg in options) and any(
+                        re.search(r",nofork(?:[=,]|$)", arg) for arg in options
+                    ):
+                        violations.add("socat -T with ,nofork")
+        return violations
+
+    assert len(manifest["notifyProof"]) == 1, "notify proof script was not selected"
+    assert script_violations(read_shell(manifest["notifyProof"][0]), notify=True) == {"systemd-notify --ready without --exec"}
+    assert script_violations(read_shell(manifest["socatProof"])) == {"socat -T with ,nofork"}
+    assert script_violations("exec /bin/systemd-notify --ready \\\n --exec \\; -- /bin/monitor", notify=True) == set()
+    assert script_violations("systemd-notify --ready; echo --exec", notify=True) == {"systemd-notify --ready without --exec"}
+    assert script_violations("/bin/socat -T330 UNIX-LISTEN:/tmp/x \\\n 'EXEC:foo,nofork' &") == {"socat -T with ,nofork"}
+    assert script_violations("socat -T 330 A B; socat A EXEC:foo,nofork") == set()
+
+    pending = set(manifest["scripts"]) | set(manifest["notify"])
+    for vm, helpers in zip(darwin, vm_helpers, strict=True):
+        pending.update(vm["packages"])
+        pending.update(helpers)
+        pending.update(re.findall(r"^\s*ForceCommand (\S+)", vm["matches"], re.M))
+    seen, checked = set(), 0
+    while pending:
+        path = min(pending)
+        pending.remove(path)
+        if path in seen:
+            continue
+        seen.add(path)
+        text = read_shell(path)
+        if text is None:
+            continue
+        issues = script_violations(text, notify=path in manifest["notify"])
+        assert not issues, f"{Path(path).name}: {', '.join(sorted(issues))}"
+        subprocess.run([shellcheck, "--", path], check=True)
+        checked += 1
+        pending.update(references.findall(text))
+    assert checked, "no rendered Fleet shell scripts found"
+    print(f"ShellCheck passed: {checked} distinct rendered Fleet shell scripts", flush=True)
+  '';
   polkitRules = pkgs.writeText "dual-recycler-polkit.js" recyclerModes.dual.security.polkit.extraConfig;
   checkPolkit = pkgs.writeText "check-dual-recycler-polkit.js" ''
     const assert = require("node:assert/strict");
@@ -2226,6 +2427,8 @@
     ++ amdWsDarwinViolations
     ++ darwinProxyViolations
     ++ socketViolations
+    ++ lib.concatMap (entry: entry.violations) fleetServices
+    ++ systemdProofViolations
     ++ fleetWindowsViolations
     ++ recyclerViolations
     ++ darwinHubKeyViolations
@@ -2260,6 +2463,7 @@ in
         ${./fixtures/pi-config-darwin/bridge-unit.c} -o bridge-unit
       ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 python3 ${./fixtures/pi-config-darwin/check-c-helpers.py}
       node ${checkDarwinVm} ${darwinVmManifest} vm-helpers.json
+      python3 ${inspectFleetScripts} ${generatedFleetManifest} ${darwinVmManifest} vm-helpers.json ${pkgs.shellcheck}/bin/shellcheck
       python3 ${./fixtures/pi-config-darwin/check-darwin-scripts.py} "$darwin_source" ${darwinVmManifest} vm-helpers.json \
         ${darwinTools} ${pkgs.openssh} ${pkgs.perl}/bin/perl ${pkgs.openssl}/bin/openssl
       python3 ${./fixtures/pi-config-darwin/check-proxy.py} ${proxyBehaviorManifest}

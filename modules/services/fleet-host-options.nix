@@ -1,6 +1,7 @@
 # Fleet hub features that each host turns on for itself. All default to off.
-{lib, ...}: {
-  options.fleet.host = {
+{lib, ...}: let
+  inherit (import ../../lib/fleet-common.nix {inherit lib;}) fleetHostOptionNames;
+  hostOptions = {
     copilot = lib.mkEnableOption "the Copilot upstream for the Fleet LLM proxy";
     tlamini = lib.mkEnableOption "the `tlamini` canary worker on the Fleet hub";
     autoRecycle = lib.mkEnableOption "automatic recycling of `fleet-linux`";
@@ -11,4 +12,8 @@
     windowsWorkspaceTools = lib.mkEnableOption "workspace tools for `fleet-windows`";
     darwinWorker = lib.mkEnableOption "unattended macOS Tart VM Fleet worker on tlamini (via local proxy unit)";
   };
-}
+in
+  assert builtins.sort builtins.lessThan (builtins.attrNames hostOptions)
+  == builtins.sort builtins.lessThan fleetHostOptionNames; {
+    options.fleet.host = hostOptions;
+  }

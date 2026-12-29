@@ -17,6 +17,7 @@ Complete this preflight before you run any command from a tier.
 - Run an untrusted checkout only inside external OS isolation, such as a disposable VM without your credentials. Nix flags and test stubs are not a sandbox.
 - If you have no approval or no isolation, run nothing and report every tier as `unproven`.
 - Set `GIT_OPTIONAL_LOCKS=0`, so that Git does not rewrite `.git/index`.
+- Git flakes ignore untracked files. To check a new `.nix` file, run `git add -N <path>` first, or use `path:.` as the flake reference. `path:.` also copies ignored files into `/nix/store`, so make sure that the directory holds no secrets.
 - Never print, copy, or hardcode a secret. Do not read the files in `../nix-secrets`.
 - Nix copies flake inputs, including `../nix-secrets` and `../pexip/pi-config`, into the world-readable `/nix/store` when it evaluates them. Do not evaluate the flake on a machine that you share with untrusted users.
 - Pass `--option accept-flake-config false --option builders ""` to the `nix` commands that you type. Add `--offline` when the store already holds the inputs and tools.
@@ -62,9 +63,9 @@ GIT_OPTIONAL_LOCKS=0 FLEET_PI_CONFIG="${FLEET_PI_CONFIG:-$(realpath -e ../pexip/
   nix run .#check -- --fast
 ```
 
-`--fast` builds `.#checks.<system>.fast` instead of running `nix flake check`. The `fast` check holds `statix`, `deadnix`, `shellcheck`, and, on `x86_64-linux`, `fleet-invariants`. A `--fast` run does not evaluate the host configurations and leaves tier 4 `unproven`. On `aarch64-darwin`, the app skips the SandboxVM suites, and its Fleet suite run is not verified.
+`--fast` runs `nix flake check --no-build --no-write-lock-file` and then builds `.#checks.<system>.fast`. The first command evaluates the flake outputs, including every check derivation for the current system, and boots no KVM VM. The `fast` check holds `statix`, `deadnix`, `shellcheck`, and, on `x86_64-linux`, `fleet-invariants`. `fleet-invariants` also runs ShellCheck on the rendered Fleet launcher scripts. A `--fast` run leaves tier 4 `unproven`. On `aarch64-darwin`, the run does not evaluate the `x86_64-linux` checks, the app skips the SandboxVM suites, and its Fleet suite run is not verified.
 
-The `nix` commands inside the app do not pass `--option accept-flake-config false`, `--option builders ""`, or `--no-write-lock-file`. They can use your remote builders and update `flake.lock`. For an untrusted checkout or an evidence bundle, run the tiers below instead.
+The `nix` commands inside the app do not pass `--option accept-flake-config false` or `--option builders ""`, so they can use your remote builders. Only the `nix flake check` step of `--fast` passes `--no-write-lock-file`. The other commands can update `flake.lock`. For an untrusted checkout or an evidence bundle, run the tiers below instead.
 
 ### Tier 1: static checks and evaluation
 
@@ -110,8 +111,10 @@ Run this tier on the `amd-ws` host (hostname `tlamws`), which has KVM. Its backe
 ```bash
 GIT_OPTIONAL_LOCKS=0 nix build --no-link -L --no-write-lock-file \
   --option accept-flake-config false --option builders "" \
-  .#checks.x86_64-linux.{fleet-recycler,fleet-recycler-wipe,fleet-guest-limits,fleet-tool-catalog,fleet-git-service}
+  .#checks.x86_64-linux.{fleet-recycler,fleet-recycler-wipe,fleet-guest-limits,fleet-recycler-dual,fleet-recycler-triple,fleet-tool-catalog,fleet-git-service}
 ```
+
+`fleet-recycler-dual`, `fleet-recycler-triple`, `fleet-tool-catalog`, and `fleet-git-service` exist only when the locked `pi-config` has the matching capability. If Nix reports a missing attribute, remove that name from the command and report the check as `unproven`.
 
 See [Fleet VM checks](features/fleet-vm-checks.md).
 
