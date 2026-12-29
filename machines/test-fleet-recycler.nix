@@ -693,6 +693,7 @@
 in {
   dual = multiRecycler false;
   triple = multiRecycler true;
+  darwinKeygen = recyclerDarwinWorkerKeygen;
   recycler = pkgs.testers.runNixOSTest {
     name = "fleet-recycler";
     globalTimeout = 1100;

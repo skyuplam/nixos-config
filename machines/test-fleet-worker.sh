@@ -192,7 +192,7 @@ let
       } // lib.optionalAttrs (checkedInWorkspace || shimCliFixture) {
         tlaminiHost = "darwin-host.fixture";
         tlaminiHostPublicKey = builtins.readFile ./host.pub;
-      } // lib.optionalAttrs shimCliFixture { allowWorkspaceTools = true; };
+      } // lib.optionalAttrs (checkedInWorkspace || shimCliFixture) { allowWorkspaceTools = true; };
     };
     pi-config = {
       __toString = _: source;
@@ -202,6 +202,7 @@ let
       packages.${system} = { fleet-runtime = package; fleet-cli = package; fleet-git-service = package; };
     } // lib.optionalAttrs (checkedInWorkspace || darwinSshFixture || shimCliFixture) {
       fleetCapabilities = { darwinWorker = true; }
+        // lib.optionalAttrs checkedInWorkspace { darwinTools = true; }
         // lib.optionalAttrs darwinSshFixture { llmProxy = true; };
     };
   };
@@ -969,24 +970,20 @@ host_toggle_registry() {
   pass 'fleet.host registry matches every workstation override key one-for-one'
 }
 checked_in_toggles() {
-  local invalid=0
-  # The checked-in artifacts opt-in is asserted alongside its service wiring.
-  if ! evaluate "$T/no-runtime" good workstationToggles | jq -e '
-    del(.artifacts) == {autoRecycle:true,autoRoute:true,copilot:true,darwinWorker:true,darwinWorkspaceTools:false,
-      tlamini:true,windowsWorker:true,windowsWorkspaceTools:true,workspaceTools:true}
-  ' >/dev/null; then
-    printf '%s\n' 'FAIL: expected checked-in amd-ws toggle values' >&2
-    invalid=1
-  fi
-  if ! evaluate "$T/no-runtime" good workerToggle | jq -e '. == true' >/dev/null; then
-    printf '%s\n' 'FAIL: expected checked-in tlamini worker opt-in' >&2
-    invalid=1
-  fi
-  if ! evaluate "$T/no-runtime" checked-in-workspace darwinVmToggle | jq -e '. == true' >/dev/null; then
-    printf '%s\n' 'FAIL: expected checked-in tlamini Darwin VM opt-in' >&2
-    invalid=1
-  fi
-  (( invalid == 0 )) || return 1
+  local registry keys worker vm
+  registry=$(evaluate "$T/no-runtime" good fleetRegistries) || fail 'cannot evaluate Fleet registries'
+  keys=$(jq -ce '.fleetHostOptionNames' <<< "$registry") || fail 'missing Fleet host option names'
+  evaluate "$T/no-runtime" good workstationToggles | jq -e --argjson expected "$keys" '
+    type == "object" and (($expected - keys) == []) and
+    all(.[]; type == "boolean") and any(.[]; . == true) and
+    ((.autoRoute | not) or (.autoRecycle and .workspaceTools)) and
+    ((.windowsWorkspaceTools | not) or .windowsWorker) and
+    ((.darwinWorkspaceTools | not) or .darwinWorker)
+  ' >/dev/null || fail 'checked-in amd-ws Fleet opt-ins have invalid keys, values, or prerequisites'
+  worker=$(evaluate "$T/no-runtime" good workerToggle) || fail 'cannot evaluate checked-in tlamini worker opt-in'
+  vm=$(evaluate "$T/no-runtime" checked-in-workspace darwinVmToggle) || fail 'cannot evaluate checked-in tlamini Darwin VM opt-in'
+  jq -se 'length == 2 and all(.[]; type == "boolean") and any(.[]; . == true)' \
+    <<< "$worker"$'\n'"$vm" >/dev/null || fail 'checked-in tlamini must opt in to at least one Fleet worker mode'
   pass 'checked-in amd-ws and tlamini choose host-specific opt-ins'
 }
 
@@ -2125,18 +2122,24 @@ workspace_off() {
 workspace_checked_in() {
   local config
   # Use the real pi-config source so the worker and tools prerequisites are checked.
+  # The Linux worker omits toolProfile in its default (none) mode.
   config=$(evaluate "$current_pi" checked-in-workspace config) || fail 'cannot evaluate checked-in Fleet toggles'
   jq -e '.errors == [] and .macErrors == []' <<< "$config" >/dev/null \
     || fail 'checked-in Fleet toggles have failed assertions'
   jq -e '
+    def profile($on): if $on then "workspace" else "none" end;
+    def worker($id): map(select(.workerId == $id));
+    .toggleValues.host as $toggles |
     .workers | fromjson |
-    (map(select(.workerId == "fleet-linux") | .toolProfile) == ["workspace"]) and
-    (map(select(.workerId == "fleet-windows") | .toolProfile) == ["workspace"]) and
-    (map(select(.workerId == "fleet-darwin") | .toolProfile) == ["none"]) and
-    (map(select(.workerId == "tlamini") | has("toolProfile")) == [false]) and
+    (worker("fleet-linux") | map(if has("toolProfile") then .toolProfile else "none" end)) == [profile($toggles.workspaceTools)] and
+    (worker("fleet-windows") | map(.toolProfile)) ==
+      (if $toggles.windowsWorker then [profile($toggles.windowsWorkspaceTools)] else [] end) and
+    (worker("fleet-darwin") | map(.toolProfile)) ==
+      (if $toggles.darwinWorker then [profile($toggles.darwinWorkspaceTools)] else [] end) and
+    (worker("tlamini") | map(has("toolProfile"))) == (if $toggles.tlamini then [false] else [] end) and
     all(.[]; .workerId == "fleet-linux" or .workerId == "fleet-windows" or .workerId == "fleet-darwin" or (has("toolProfile") | not))
-  ' <<< "$config" >/dev/null || fail 'checked-in workers JSON must assign workspace to fleet-linux and fleet-windows, none to fleet-darwin, and no profile to tlamini'
-  pass 'workspace as checked in: no failed assertions; Linux and Windows workspace, fleet-darwin none, tlamini no tool profile'
+  ' <<< "$config" >/dev/null || fail 'checked-in workers JSON does not match the evaluated Fleet host toggles'
+  pass 'workspace as checked in: no failed assertions; workers and tool profiles follow Fleet host toggles'
 }
 workspace_on() {
   local toggles

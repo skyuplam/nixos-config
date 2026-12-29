@@ -250,6 +250,20 @@
             inherit pkgs;
             inherit (nixpkgs) lib;
           };
+          # Lint the VM test drivers' Python and build their helpers, so that
+          # errors surface without booting a VM.
+          fleet-recycler-scripts = let
+            scripts = nixpkgs.lib.mapAttrsToList (name: test: pkgs.writeText "fleet-recycler-${name}.py" test.config.testScriptString) {
+              inherit (tests) recycler wipe limits dual triple;
+            };
+          in
+            pkgs.runCommand "fleet-recycler-scripts" {} ''
+              test -x ${tests.darwinKeygen}
+              PYTHONPYCACHEPREFIX="$TMPDIR/pycache" ${pkgs.python3}/bin/python3 -m py_compile ${toString scripts}
+              # F821: the NixOS test driver injects globals such as the machines.
+              ${pkgs.ruff}/bin/ruff check --no-cache --select E9,F --ignore F821 ${toString scripts}
+              touch "$out"
+            '';
         })
       // {
         fleet-recycler = tests.recycler;

@@ -341,7 +341,7 @@ in {
     # first: machines/sandboxvm/darwin/README.md.
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
-    darwinWorkspaceTools = lib.mkDefault false;
+    darwinWorkspaceTools = lib.mkDefault true;
   };
 
   # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.

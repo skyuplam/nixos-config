@@ -63,7 +63,7 @@ GIT_OPTIONAL_LOCKS=0 FLEET_PI_CONFIG="${FLEET_PI_CONFIG:-$(realpath -e ../pexip/
   nix run .#check -- --fast
 ```
 
-`--fast` runs `nix flake check --no-build --no-write-lock-file` and then builds `.#checks.<system>.fast`. The first command evaluates the flake outputs, including every check derivation for the current system, and boots no KVM VM. The `fast` check holds `statix`, `deadnix`, `shellcheck`, and, on `x86_64-linux`, `fleet-invariants`. `fleet-invariants` also runs ShellCheck on the rendered Fleet launcher scripts. A `--fast` run leaves tier 4 `unproven`. On `aarch64-darwin`, the run does not evaluate the `x86_64-linux` checks, the app skips the SandboxVM suites, and its Fleet suite run is not verified.
+`--fast` runs `nix flake check --no-build --no-write-lock-file` and then builds `.#checks.<system>.fast`. The first command evaluates the flake outputs, including every check derivation for the current system, and boots no KVM VM. The `fast` check holds `statix`, `deadnix`, `shellcheck`, and, on `x86_64-linux`, `fleet-invariants` and `fleet-recycler-scripts`. `fleet-invariants` also runs ShellCheck on the rendered Fleet launcher scripts. A `--fast` run leaves tier 4 `unproven`. On `aarch64-darwin`, the run does not evaluate the `x86_64-linux` checks, the app skips the SandboxVM suites, and its Fleet suite run is not verified.
 
 The `nix` commands inside the app do not pass `--option accept-flake-config false` or `--option builders ""`, so they can use your remote builders. Only the `nix flake check` step of `--fast` passes `--no-write-lock-file`. The other commands can update `flake.lock`. For an untrusted checkout or an evidence bundle, run the tiers below instead.
 
@@ -71,12 +71,14 @@ The `nix` commands inside the app do not pass `--option accept-flake-config fals
 
 This tier needs no KVM. Its backend is `static-oracle`.
 
+On `x86_64-linux`, `fleet-recycler-scripts` builds the non-KVM Python VM test helpers, such as `fixture-darwin-keygen`, and runs `py_compile` and `ruff` on all five `testScriptString` drivers of `machines/test-fleet-recycler.nix`. It boots no VM, so it does not replace tier 4.
+
 ```bash
 GIT_OPTIONAL_LOCKS=0 nix flake check --no-build --no-write-lock-file \
   --option accept-flake-config false --option builders ""
 GIT_OPTIONAL_LOCKS=0 nix build --no-link -L --no-write-lock-file \
   --option accept-flake-config false --option builders "" \
-  .#checks.x86_64-linux.{statix,deadnix,shellcheck,fleet-invariants}
+  .#checks.x86_64-linux.{statix,deadnix,shellcheck,fleet-invariants,fleet-recycler-scripts}
 ```
 
 On `aarch64-darwin`, build `.#checks.aarch64-darwin.{statix,deadnix,shellcheck}` instead. See [static checks and invariants](features/static-and-invariants.md).
