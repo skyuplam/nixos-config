@@ -14,7 +14,8 @@
     darwinWorkspaceTools = lib.mkEnableOption "workspace tools for the shareless `fleet-darwin` Tart VM worker on `tlamini`";
     multiwireProxy = lib.mkEnableOption "multi-wire Copilot models (openai-responses and openai-completions) on the Fleet LLM proxy";
     linuxWorker2 = lib.mkEnableOption "second shareless Linux microVM Fleet worker (`fleet-linux-2`) with templated recycler and 6 proxy streams";
-    decisionRecords = lib.mkEnableOption "native Rust FIDO2 + ML-DSA-65 decision verification and restore-epoch guard on fleet-hub";
+    restoreEpochGuard = lib.mkEnableOption "external restore-epoch guard on fleet-hub (remains active when rolling back decisionRecords)";
+    decisionRecords = lib.mkEnableOption "native Rust FIDO2 + ML-DSA-65 decision verification on fleet-hub";
     persistentPins = lib.mkEnableOption "persistent goal bundle pins (FLEET_PIN_DIR) on fleet-hub";
     orchestrator = lib.mkEnableOption "the Fleet goal orchestrator daemon (`fleet-orchestrator`)";
     fvVerifier = lib.mkEnableOption "the isolated FV verifier VM helper and its fleet-hub client";

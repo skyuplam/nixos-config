@@ -278,6 +278,7 @@
     ["services" "fleetHub" "enable"]
     ["services" "fleetHub" "enableArtifacts"]
     ["services" "fleetHub" "enablePersistentPins"]
+    ["services" "fleetHub" "restoreEpochGuard" "enable"]
     ["services" "fleetHub" "decisionAuth" "enable"]
     ["services" "fleetHub" "fvVerifier" "enable"]
     ["services" "fleetOrchestrator" "enable"]
@@ -907,6 +908,8 @@
   decisionAuthEnv = {
     FLEET_DECISION_AUTH_BIN = "${mockDecisionAuthPackage}/bin/fleet-decision-auth";
     FLEET_DECISION_AUTH_CONFIG = decisionAuthConfigPath;
+  };
+  restoreEpochGuardEnv = {
     FLEET_RESTORE_EPOCH_FILE = restoreEpochPath;
     FLEET_HIGH_WATER_FILE = highWaterPath;
   };
@@ -927,25 +930,97 @@
     requireFields "${label} environment" {FLEET_PIN_DIR = pinPath;} (hubEnvironment cfg)
     ++ lib.optional (!lib.elem pinStateDirectory (hubStateDirectories cfg))
     "${label}: StateDirectory is missing ${pinStateDirectory}";
-  checkDecisionAuth = label: cfg: let
-    readOnlyPaths = cfg.systemd.services.fleet-hub.serviceConfig.ReadOnlyPaths or [];
-  in
-    requireFields "${label} environment" decisionAuthEnv (hubEnvironment cfg)
+  checkHubReadOnlyPath = label: cfg: file:
+    lib.optional (!lib.elem file (cfg.systemd.services.fleet-hub.serviceConfig.ReadOnlyPaths or []))
+    "${label}: ReadOnlyPaths is missing ${file}";
+  checkRestoreEpochGuard = label: cfg:
+    requireFields "${label} environment" restoreEpochGuardEnv (hubEnvironment cfg)
     ++ lib.optional (!lib.elem "fleet-hub-guard" (hubStateDirectories cfg))
     "${label}: StateDirectory is missing fleet-hub-guard"
-    ++ map (file: "${label}: ReadOnlyPaths is missing ${file}")
-    (builtins.filter (file: !lib.elem file readOnlyPaths) [decisionAuthConfigPath restoreEpochPath]);
+    ++ checkHubReadOnlyPath label cfg restoreEpochPath;
+  checkGuardOnly = label: cfg:
+    checkFailedAssertions label cfg []
+    ++ checkRestoreEpochGuard label cfg
+    ++ omitHubEnvironment label cfg (builtins.attrNames decisionAuthEnv);
+  checkDecisionAuth = label: cfg:
+    requireFields "${label} environment" decisionAuthEnv (hubEnvironment cfg)
+    ++ checkHubReadOnlyPath label cfg decisionAuthConfigPath
+    ++ checkRestoreEpochGuard label cfg;
 
-  evalDecisionAuth = overrides:
+  evalDecisionAuth = guardEnabled: overrides:
     evalRecycler {
-      fleetHub.decisionAuth =
-        {
-          enable = true;
-          package = mockDecisionAuthPackage;
-          configPath = decisionAuthConfigPath;
-        }
-        // overrides;
+      fleetHub = {
+        restoreEpochGuard.enable = guardEnabled;
+        decisionAuth =
+          {
+            enable = true;
+            package = mockDecisionAuthPackage;
+            configPath = decisionAuthConfigPath;
+          }
+          // overrides;
+      };
     };
+  evalGuardOnly = overrides:
+    evalRecycler {
+      fleetHub = {
+        decisionAuth.enable = false;
+        restoreEpochGuard = {enable = true;} // overrides;
+      };
+    };
+  restoreEpochGuardViolations = let
+    invalidPaths = [
+      {
+        label = "the same file";
+        overrides.highWaterFile = restoreEpochPath;
+        messages = [
+          "restoreEpochGuard.restoreEpochFile and restoreEpochGuard.highWaterFile must differ."
+          "restoreEpochGuard.restoreEpochFile and restoreEpochGuard.highWaterFile must be in different directories."
+        ];
+      }
+      {
+        label = "distinct files in the same directory";
+        overrides = {
+          restoreEpochFile = "/etc/fleet-hub/epoch";
+          highWaterFile = "/etc/fleet-hub/high-water";
+        };
+        messages = ["restoreEpochGuard.restoreEpochFile and restoreEpochGuard.highWaterFile must be in different directories."];
+      }
+      {
+        label = "restore epoch in the hub state directory";
+        overrides.restoreEpochFile = "/var/lib/fleet-hub/restore-epoch";
+        messages = ["restoreEpochGuard.restoreEpochFile must be outside /var/lib/fleet-hub."];
+      }
+      {
+        label = "high-water mark in the hub state directory";
+        overrides.highWaterFile = "/var/lib/fleet-hub/high-water";
+        messages = ["restoreEpochGuard.highWaterFile must be outside /var/lib/fleet-hub."];
+      }
+      {
+        # Use a different parent from the default high-water file so only the
+        # writable-tree restriction can reject this path.
+        label = "restore epoch in the guard state directory";
+        overrides.restoreEpochFile = "/var/lib/fleet-hub-guard/copy/restore-epoch";
+        messages = ["restoreEpochGuard.restoreEpochFile must be outside /var/lib/fleet-hub-guard and /run/fleet-hub."];
+      }
+      {
+        label = "restore epoch in the hub runtime directory";
+        overrides.restoreEpochFile = "/run/fleet-hub/restore-epoch";
+        messages = ["restoreEpochGuard.restoreEpochFile must be outside /var/lib/fleet-hub-guard and /run/fleet-hub."];
+      }
+    ];
+  in
+    checkGuardOnly "hub restore epoch guard without decision auth" (evalGuardOnly {})
+    ++ checkFailedAssertions "hub decision auth without restore epoch guard" (evalDecisionAuth false {}) [
+      "services.fleetHub: decisionAuth.enable requires restoreEpochGuard.enable."
+    ]
+    ++ lib.concatMap ({
+      label,
+      overrides,
+      messages,
+    }:
+      checkFailedAssertions "hub restore epoch guard with ${label}" (evalGuardOnly overrides)
+      (map (message: "services.fleetHub: ${message}") messages))
+    invalidPaths;
 
   stage3BHubViolations = let
     pins = enableArtifacts: enablePersistentPins:
@@ -963,7 +1038,7 @@
       path = mount.where or null;
     in
       path != null && lib.hasPrefix "${lib.removeSuffix "/" path}/" "${pinPath}/";
-    authOn = evalDecisionAuth {};
+    authOn = evalDecisionAuth true {};
     invalidAuth = [
       {
         overrides.package = null;
@@ -972,20 +1047,6 @@
       {
         overrides.configPath = null;
         message = "decisionAuth.enable requires decisionAuth.configPath.";
-      }
-      {
-        # Keep the two paths equal outside either writable directory so this
-        # case isolates equality from the Stage 4 path assertions.
-        overrides.highWaterFile = restoreEpochPath;
-        message = "decisionAuth.restoreEpochFile and decisionAuth.highWaterFile must differ.";
-      }
-      {
-        overrides.restoreEpochFile = "/var/lib/fleet-hub/restore-epoch";
-        message = "decisionAuth.restoreEpochFile must be outside /var/lib/fleet-hub.";
-      }
-      {
-        overrides.highWaterFile = "/var/lib/fleet-hub/high-water";
-        message = "decisionAuth.highWaterFile must be outside /var/lib/fleet-hub.";
       }
       {
         overrides.configPath = "/var/lib/fleet-hub/decision-auth.json";
@@ -1014,7 +1075,7 @@
       message,
     }:
       checkFailedAssertions "hub decision auth invalid ${lib.concatStringsSep ", " (builtins.attrNames overrides)}"
-      (evalDecisionAuth overrides) ["services.fleetHub: ${message}"])
+      (evalDecisionAuth true overrides) ["services.fleetHub: ${message}"])
     invalidAuth;
 
   orchestratorProbeRuntime = pkgs.writeShellScriptBin "fleet-hub" ''
@@ -1067,10 +1128,10 @@
           orchestratorUsers = [user];
         };
       }) ["services.fleetHub: orchestratorUsers must not include a recycler user, fleet-operator, fleet-hub or root."];
-    rejectWritableDir = field: dir:
-      checkFailedAssertions "hub decisionAuth.${field} under ${dir}"
-      (evalDecisionAuth {${field} = "${dir}/fixture-${field}";}) [
-        "services.fleetHub: decisionAuth.${field} must be outside /var/lib/fleet-hub-guard and /run/fleet-hub."
+    rejectWritableDir = dir:
+      checkFailedAssertions "hub decisionAuth.configPath under ${dir}"
+      (evalDecisionAuth true {configPath = "${dir}/fixture-configPath";}) [
+        "services.fleetHub: decisionAuth.configPath must be outside /var/lib/fleet-hub-guard and /run/fleet-hub."
       ];
   in
     checkFailedAssertions "hub with an orchestrator UID source" (hubOrchestratorFixture ["fleet-orchestrator"]) []
@@ -1090,8 +1151,7 @@
     ++ checkFailedAssertions "hub FV verifier enabled without artifacts" (hubWithFv false true) [
       "services.fleetHub: fvVerifier.enable requires enableArtifacts = true."
     ]
-    ++ lib.concatMap (field: lib.concatMap (rejectWritableDir field) ["/var/lib/fleet-hub-guard" "/run/fleet-hub"])
-    ["restoreEpochFile" "configPath"];
+    ++ lib.concatMap rejectWritableDir ["/var/lib/fleet-hub-guard" "/run/fleet-hub"];
 
   linux = {
     enable = true;
@@ -1994,6 +2054,7 @@
   amdWsStage3BViolations = let
     defaultSwitches = {
       persistentPins = false;
+      restoreEpochGuard = false;
       decisionRecords = false;
     };
     fixture = {
@@ -2022,12 +2083,19 @@
     };
     pinsOn = fixture {hostOpinion.persistentPins = true;};
     authArgs = {
-      hostOpinion.decisionRecords = true;
+      hostOpinion = {
+        decisionRecords = true;
+        restoreEpochGuard = true;
+      };
       artifacts = false;
     };
     authUnsupported = fixture (authArgs // {capabilitiesOverride.decisionRecords = false;});
     authOn = fixture authArgs;
-    authKeys = builtins.attrNames decisionAuthEnv;
+    # Change only decisionRecords to model the documented rollback.
+    authRolledBack = fixture (authArgs // {hostOpinion = authArgs.hostOpinion // {decisionRecords = false;};});
+    authWithoutGuard = fixture (authArgs // {hostOpinion = authArgs.hostOpinion // {restoreEpochGuard = false;};});
+    couplingMessage = "amd-ws: fleet.host.decisionRecords requires fleet.host.restoreEpochGuard = true.";
+    authKeys = builtins.attrNames (decisionAuthEnv // restoreEpochGuardEnv);
   in
     checkFailedAssertions "amd-ws Stage 3B defaults" defaults []
     ++ requireFields "amd-ws Stage 3B defaults" defaultSwitches defaults.fleet.host
@@ -2039,11 +2107,16 @@
     ++ checkPersistentPins "amd-ws persistent pins opt-in" pinsOn
     ++ omitHubEnvironment "amd-ws persistent pins opt-in" pinsOn authKeys
     ++ checkFailedAssertions "amd-ws decision records without input support" authUnsupported [
+      "amd-ws: enableFleetRestoreEpochGuard needs a pi-config input with decisionRecords support."
       "amd-ws: enableFleetDecisionRecords needs a pi-config input with decisionRecords support."
     ]
     ++ checkFailedAssertions "amd-ws decision records opt-in" authOn []
     ++ checkDecisionAuth "amd-ws decision records opt-in" authOn
-    ++ omitHubEnvironment "amd-ws decision records opt-in" authOn ["FLEET_PIN_DIR"];
+    ++ omitHubEnvironment "amd-ws decision records opt-in" authOn ["FLEET_PIN_DIR"]
+    ++ checkGuardOnly "amd-ws decision records rollback with restore epoch guard retained" authRolledBack
+    # The hub may also reject this combination; require the host assertion itself.
+    ++ lib.optional (!lib.elem couplingMessage (failedAssertions authWithoutGuard))
+    "amd-ws decision records without restore epoch guard: missing failed assertion ${couplingMessage}";
 
   # The Windows behavior matrix opts into Linux recycling as a prerequisite.
   evalAmdWsWindows = args:
@@ -3627,6 +3700,7 @@
     ++ defaultViolations
     ++ hubResourceViolations
     ++ stage3BHubViolations
+    ++ restoreEpochGuardViolations
     ++ amdWsStage3BViolations
     ++ stage4ServiceViolations
     ++ stage4HubViolations

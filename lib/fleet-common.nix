@@ -23,6 +23,7 @@ in {
     "darwinWorkspaceTools"
     "multiwireProxy"
     "linuxWorker2"
+    "restoreEpochGuard"
     "decisionRecords"
     "persistentPins"
     "orchestrator"

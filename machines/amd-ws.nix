@@ -22,6 +22,7 @@
   enableFleetDarwinTools = config.fleet.host.darwinWorkspaceTools;
   enableFleetMultiwireProxy = config.fleet.host.multiwireProxy;
   enableFleetLinuxWorker2 = config.fleet.host.linuxWorker2;
+  enableFleetRestoreEpochGuard = config.fleet.host.restoreEpochGuard;
   enableFleetDecisionRecords = config.fleet.host.decisionRecords;
   enableFleetPersistentPins = config.fleet.host.persistentPins;
   enableFleetOrchestrator = config.fleet.host.orchestrator;
@@ -461,13 +462,30 @@ in {
     # Roll back: drain, set `false`, rebuild.
     linuxWorker2 = lib.mkDefault false;
 
-    # Decision verification (FIDO2 + ML-DSA-65) and the restore-epoch guard on
-    # the hub. Needs a pi-config input with `decisionRecords` support and the
-    # `fleet-decision-auth` package, `fleetDecisionAuthConfig` in nix-secrets
-    # (the path of the root-owned verifier config) and the root-owned
-    # `/etc/fleet-hub/restore-epoch` file on this host.
+    # Restore-epoch guard on the hub: after a database restore it refuses every
+    # effect until root raises the epoch. Needs a pi-config input with
+    # `decisionRecords` support.
+    # Bootstrap, once, offline, with the hub drained and stopped (never reset or
+    # lower these files afterwards):
+    #   - `/etc/fleet-hub/restore-epoch`: root-owned 0644, in a root-owned
+    #     directory, initial content `1`.
+    #   - `/var/lib/fleet-hub-guard/high-water`: owner `fleet-hub`, 0600, in a
+    #     `fleet-hub` 0700 directory, initial content
+    #     `{"restore_epoch":1,"last_effect_seq":0}`.
+    # Enable: set `true` and rebuild as its own generation FIRST, before
+    # `decisionRecords`.
+    # Roll back: roll back `decisionRecords` only and leave this `true`. NEVER
+    # disable it on an enrolled database: the hub refuses to serve one unguarded.
+    restoreEpochGuard = lib.mkDefault false;
+
+    # Decision verification (FIDO2 + ML-DSA-65) on the hub. Needs
+    # `restoreEpochGuard = true`, a pi-config input with `decisionRecords`
+    # support and the `fleet-decision-auth` package, and
+    # `fleetDecisionAuthConfig` in nix-secrets (the path of the root-owned
+    # verifier config).
     # Enable: drain, set `true`, rebuild.
-    # Roll back: drain, set `false`, rebuild.
+    # Roll back: drain, set only this `false`, rebuild; keep
+    # `restoreEpochGuard = true`.
     decisionRecords = lib.mkDefault false;
 
     # Goal bundle pins kept outside the artifact tmpfs. Needs `artifacts` and a
@@ -669,7 +687,17 @@ in {
         message = "amd-ws: enableFleetPersistentPins needs enableFleetArtifacts.";
       }
     ]
+    ++ lib.optionals enableFleetRestoreEpochGuard [
+      {
+        assertion = piCompat.decisionRecords;
+        message = "amd-ws: enableFleetRestoreEpochGuard needs a pi-config input with decisionRecords support.";
+      }
+    ]
     ++ lib.optionals enableFleetDecisionRecords [
+      {
+        assertion = enableFleetRestoreEpochGuard;
+        message = "amd-ws: fleet.host.decisionRecords requires fleet.host.restoreEpochGuard = true.";
+      }
       {
         assertion = piCompat.decisionRecords;
         message = "amd-ws: enableFleetDecisionRecords needs a pi-config input with decisionRecords support.";
@@ -1002,6 +1030,7 @@ in {
 
     enableArtifacts = enableFleetArtifacts;
     enablePersistentPins = enableFleetPersistentPins;
+    restoreEpochGuard = lib.mkIf enableFleetRestoreEpochGuard {enable = true;};
     decisionAuth = lib.mkIf enableFleetDecisionRecords {
       enable = true;
       package = fleetDecisionAuthPkg;

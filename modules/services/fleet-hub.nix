@@ -496,22 +496,10 @@ in {
 
     enablePersistentPins = lib.mkEnableOption "persistent goal bundle pin directory (FLEET_PIN_DIR) outside the artifact tmpfs";
 
-    decisionAuth = mkOption {
+    restoreEpochGuard = mkOption {
       type = types.submodule {
         options = {
-          enable = lib.mkEnableOption "native Rust FIDO2 + ML-DSA-65 decision verification and external restore-epoch guard";
-
-          package = mkOption {
-            type = types.nullOr types.package;
-            default = null;
-            description = "pi-config `fleet-decision-auth` package (`bin/fleet-decision-auth`).";
-          };
-
-          configPath = mkOption {
-            type = types.nullOr absPathType;
-            default = null;
-            description = "Absolute path to root-owned decision verifier config JSON (`FLEET_DECISION_AUTH_CONFIG`).";
-          };
+          enable = lib.mkEnableOption "external restore-epoch and high-water mark guard on fleet-hub";
 
           restoreEpochFile = mkOption {
             type = absPathType;
@@ -527,7 +515,29 @@ in {
         };
       };
       default = {};
-      description = "Decision record verification and restore-epoch guard for `fleet-hub`.";
+      description = "Restore-epoch guard for `fleet-hub`, independent of decision record verification.";
+    };
+
+    decisionAuth = mkOption {
+      type = types.submodule {
+        options = {
+          enable = lib.mkEnableOption "native Rust FIDO2 + ML-DSA-65 decision verification";
+
+          package = mkOption {
+            type = types.nullOr types.package;
+            default = null;
+            description = "pi-config `fleet-decision-auth` package (`bin/fleet-decision-auth`).";
+          };
+
+          configPath = mkOption {
+            type = types.nullOr absPathType;
+            default = null;
+            description = "Absolute path to root-owned decision verifier config JSON (`FLEET_DECISION_AUTH_CONFIG`).";
+          };
+        };
+      };
+      default = {};
+      description = "Decision record verification for `fleet-hub`. Requires `restoreEpochGuard.enable`.";
     };
 
     enableDarwinProxy = lib.mkEnableOption "grant fleet-hub group access to /run/fleet-darwin-vm (sandboxvm-fleet-darwin.service)";
@@ -669,6 +679,10 @@ in {
         message = "services.fleetHub: enablePersistentPins requires enableArtifacts = true.";
       }
       {
+        assertion = !cfg.decisionAuth.enable || cfg.restoreEpochGuard.enable;
+        message = "services.fleetHub: decisionAuth.enable requires restoreEpochGuard.enable.";
+      }
+      {
         assertion = !cfg.decisionAuth.enable || cfg.decisionAuth.package != null;
         message = "services.fleetHub: decisionAuth.enable requires decisionAuth.package.";
       }
@@ -677,24 +691,29 @@ in {
         message = "services.fleetHub: decisionAuth.enable requires decisionAuth.configPath.";
       }
       {
-        assertion = !cfg.decisionAuth.enable || cfg.decisionAuth.restoreEpochFile != cfg.decisionAuth.highWaterFile;
-        message = "services.fleetHub: decisionAuth.restoreEpochFile and decisionAuth.highWaterFile must differ.";
+        assertion = !cfg.restoreEpochGuard.enable || cfg.restoreEpochGuard.restoreEpochFile != cfg.restoreEpochGuard.highWaterFile;
+        message = "services.fleetHub: restoreEpochGuard.restoreEpochFile and restoreEpochGuard.highWaterFile must differ.";
       }
       {
-        assertion = !cfg.decisionAuth.enable || outsideHubStateDir cfg.decisionAuth.restoreEpochFile;
-        message = "services.fleetHub: decisionAuth.restoreEpochFile must be outside ${hubStateDir}.";
+        # The hub replaces the high-water file, so it can write that directory.
+        assertion = !cfg.restoreEpochGuard.enable || dirOf cfg.restoreEpochGuard.restoreEpochFile != dirOf cfg.restoreEpochGuard.highWaterFile;
+        message = "services.fleetHub: restoreEpochGuard.restoreEpochFile and restoreEpochGuard.highWaterFile must be in different directories.";
       }
       {
-        assertion = !cfg.decisionAuth.enable || outsideHubStateDir cfg.decisionAuth.highWaterFile;
-        message = "services.fleetHub: decisionAuth.highWaterFile must be outside ${hubStateDir}.";
+        assertion = !cfg.restoreEpochGuard.enable || outsideHubStateDir cfg.restoreEpochGuard.restoreEpochFile;
+        message = "services.fleetHub: restoreEpochGuard.restoreEpochFile must be outside ${hubStateDir}.";
+      }
+      {
+        assertion = !cfg.restoreEpochGuard.enable || outsideHubStateDir cfg.restoreEpochGuard.highWaterFile;
+        message = "services.fleetHub: restoreEpochGuard.highWaterFile must be outside ${hubStateDir}.";
       }
       {
         assertion = !cfg.decisionAuth.enable || cfg.decisionAuth.configPath == null || outsideHubStateDir cfg.decisionAuth.configPath;
         message = "services.fleetHub: decisionAuth.configPath must be outside ${hubStateDir}.";
       }
       {
-        assertion = !cfg.decisionAuth.enable || outsideHubWritableDirs cfg.decisionAuth.restoreEpochFile;
-        message = "services.fleetHub: decisionAuth.restoreEpochFile must be outside /var/lib/fleet-hub-guard and /run/fleet-hub.";
+        assertion = !cfg.restoreEpochGuard.enable || outsideHubWritableDirs cfg.restoreEpochGuard.restoreEpochFile;
+        message = "services.fleetHub: restoreEpochGuard.restoreEpochFile must be outside /var/lib/fleet-hub-guard and /run/fleet-hub.";
       }
       {
         assertion = !cfg.decisionAuth.enable || cfg.decisionAuth.configPath == null || outsideHubWritableDirs cfg.decisionAuth.configPath;
@@ -916,11 +935,13 @@ in {
         // lib.optionalAttrs cfg.enablePersistentPins {
           FLEET_PIN_DIR = "${hubStateDir}/pins";
         }
+        // lib.optionalAttrs cfg.restoreEpochGuard.enable {
+          FLEET_RESTORE_EPOCH_FILE = cfg.restoreEpochGuard.restoreEpochFile;
+          FLEET_HIGH_WATER_FILE = cfg.restoreEpochGuard.highWaterFile;
+        }
         // lib.optionalAttrs cfg.decisionAuth.enable {
           FLEET_DECISION_AUTH_BIN = "${cfg.decisionAuth.package}/bin/fleet-decision-auth";
           FLEET_DECISION_AUTH_CONFIG = cfg.decisionAuth.configPath;
-          FLEET_RESTORE_EPOCH_FILE = cfg.decisionAuth.restoreEpochFile;
-          FLEET_HIGH_WATER_FILE = cfg.decisionAuth.highWaterFile;
         }
         // lib.optionalAttrs cfg.fvVerifier.enable {
           FLEET_FV_VERIFIER_SOCKET = cfg.fvVerifier.socketPath;
@@ -962,12 +983,13 @@ in {
             ["fleet-hub" "fleet-hub/receipts"]
             ++ lib.optional cfg.enableArtifacts "fleet-hub/artifacts"
             ++ lib.optional cfg.enablePersistentPins "fleet-hub/pins"
-            ++ lib.optional (cfg.decisionAuth.enable && lib.hasPrefix "/var/lib/fleet-hub-guard/" cfg.decisionAuth.highWaterFile) "fleet-hub-guard";
+            ++ lib.optional (cfg.restoreEpochGuard.enable && lib.hasPrefix "/var/lib/fleet-hub-guard/" cfg.restoreEpochGuard.highWaterFile) "fleet-hub-guard";
           StateDirectoryMode = "0700";
           ReadWritePaths = lib.optional cfg.enableArtifacts hubArtifactDir;
           ReadOnlyPaths =
             lib.optional (cfg.inputBundleRoot != null) cfg.inputBundleRoot
-            ++ lib.optionals cfg.decisionAuth.enable [cfg.decisionAuth.configPath cfg.decisionAuth.restoreEpochFile];
+            ++ lib.optional cfg.restoreEpochGuard.enable cfg.restoreEpochGuard.restoreEpochFile
+            ++ lib.optional cfg.decisionAuth.enable cfg.decisionAuth.configPath;
           # Resource bounds for the hub and its `ssh` subprocesses.
           MemoryMax = cfg.hubMemoryMax;
           CPUQuota = cfg.hubCpuQuota;
