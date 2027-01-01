@@ -48,6 +48,7 @@
   needsPerWorkerRecyclerUids = lib.length cfg.recyclers > 1 || lib.any (r: r.user != "fleet-recycler") cfg.recyclers;
 
   credentialNameType = types.strMatching "[A-Za-z0-9_-]{1,64}";
+  userNameType = types.strMatching "[a-z_][a-z0-9_-]{0,31}";
 
   # The hub caps client UIDs at 64 and operator UIDs at 16. The dedicated
   # operator's UID is appended at start, so it takes one slot of each.
@@ -62,7 +63,10 @@
   hubSocket = "/run/fleet-hub/control.sock";
   hubStateDir = "/var/lib/fleet-hub";
   hubArtifactDir = "${hubStateDir}/artifacts";
-  outsideHubStateDir = path: path != hubStateDir && !(lib.hasPrefix "${hubStateDir}/" path);
+  outsideDir = dir: path: path != dir && !(lib.hasPrefix "${dir}/" path);
+  outsideHubStateDir = outsideDir hubStateDir;
+  # Directories the hub can write besides its state directory.
+  outsideHubWritableDirs = path: outsideDir "/var/lib/fleet-hub-guard" path && outsideDir "/run/fleet-hub" path;
 
   # Operator grants as data for jq; never interpolated into the shell script.
   operatorRepoGrantsFile = pkgs.writeText "fleet-operator-repo-grants.json" (builtins.toJSON cfg.operatorRepoGrants);
@@ -184,6 +188,20 @@
           -f ${routePolicyMerge} > /run/fleet-hub/route-policy.json
       )
       export FLEET_HUB_ROUTE_POLICY="/run/fleet-hub/route-policy.json"
+    ''}${lib.optionalString (cfg.orchestratorUsers != []) ''
+      orchestrator_uids=""
+      ${lib.concatMapStrings (user: ''
+          uid="$(${pkgs.coreutils}/bin/id -u -- ${lib.escapeShellArg user})"
+          case "$uid" in
+            "" | *[!0-9]* | 0*)
+              echo ${lib.escapeShellArg "fleet-hub: cannot resolve a non-root UID for orchestrator user ${user}"} >&2
+              exit 1
+              ;;
+          esac
+          orchestrator_uids="''${orchestrator_uids:+$orchestrator_uids,}$uid"
+        '')
+        cfg.orchestratorUsers}
+      export FLEET_ORCHESTRATOR_UIDS="$orchestrator_uids"
     ''}
     exec ${cfg.package}/bin/fleet-hub
   '';
@@ -414,6 +432,34 @@ in {
       '';
     };
 
+    orchestratorUsers = mkOption {
+      type = types.listOf userNameType;
+      default = [];
+      description = "System user names whose UIDs are exported in FLEET_ORCHESTRATOR_UIDS at hub startup. Must not overlap recycler or operator users.";
+    };
+
+    fvVerifier = mkOption {
+      type = types.submodule {
+        options = {
+          enable = lib.mkEnableOption "FV verifier Unix socket client wiring on fleet-hub";
+
+          socketPath = mkOption {
+            type = absPathType;
+            default = "/run/fleet-fv-verifier/helper.sock";
+            description = "Helper socket of `fleet-fv-verifier.service` (`FLEET_FV_VERIFIER_SOCKET`).";
+          };
+
+          sourceId = mkOption {
+            type = types.strMatching "[A-Za-z0-9._:-]{1,64}";
+            default = "fleet-fv-verifier";
+            description = "ID of the FV verifier source (`FLEET_FV_VERIFIER_SOURCE_ID`).";
+          };
+        };
+      };
+      default = {};
+      description = "FV verifier helper used by `fleet-hub`.";
+    };
+
     enableArtifacts = mkOption {
       type = types.bool;
       default = false;
@@ -622,6 +668,22 @@ in {
         message = "services.fleetHub: decisionAuth.configPath must be outside ${hubStateDir}.";
       }
       {
+        assertion = !cfg.decisionAuth.enable || outsideHubWritableDirs cfg.decisionAuth.restoreEpochFile;
+        message = "services.fleetHub: decisionAuth.restoreEpochFile must be outside /var/lib/fleet-hub-guard and /run/fleet-hub.";
+      }
+      {
+        assertion = !cfg.decisionAuth.enable || cfg.decisionAuth.configPath == null || outsideHubWritableDirs cfg.decisionAuth.configPath;
+        message = "services.fleetHub: decisionAuth.configPath must be outside /var/lib/fleet-hub-guard and /run/fleet-hub.";
+      }
+      {
+        assertion = !lib.any (user: lib.elem user (["fleet-operator" "fleet-hub" "root"] ++ map (r: r.user) cfg.recyclers)) cfg.orchestratorUsers;
+        message = "services.fleetHub: orchestratorUsers must not include a recycler user, fleet-operator, fleet-hub or root.";
+      }
+      {
+        assertion = !cfg.fvVerifier.enable || cfg.enableArtifacts;
+        message = "services.fleetHub: fvVerifier.enable requires enableArtifacts = true.";
+      }
+      {
         assertion = !cfg.enableArtifacts || (config.services.fleetGitService.enable or false);
         message = "services.fleetHub: enableArtifacts = true requires services.fleetGitService.enable = true.";
       }
@@ -797,9 +859,10 @@ in {
       wantedBy = ["multi-user.target"];
       after =
         ["fleet-llm-proxy.service" "network-online.target" "sops-install-secrets.service"]
-        ++ lib.optional cfg.enableArtifacts "fleet-git-service.socket";
+        ++ lib.optional cfg.enableArtifacts "fleet-git-service.socket"
+        ++ lib.optional cfg.fvVerifier.enable "fleet-fv-verifier.service";
       requires = ["fleet-llm-proxy.service"] ++ lib.optional cfg.enableArtifacts "fleet-git-service.socket";
-      wants = ["network-online.target"];
+      wants = ["network-online.target"] ++ lib.optional cfg.fvVerifier.enable "fleet-fv-verifier.service";
 
       # The hub spawns `ssh` to reach workers.
       path = [pkgs.openssh];
@@ -834,6 +897,10 @@ in {
           FLEET_RESTORE_EPOCH_FILE = cfg.decisionAuth.restoreEpochFile;
           FLEET_HIGH_WATER_FILE = cfg.decisionAuth.highWaterFile;
         }
+        // lib.optionalAttrs cfg.fvVerifier.enable {
+          FLEET_FV_VERIFIER_SOCKET = cfg.fvVerifier.socketPath;
+          FLEET_FV_VERIFIER_SOURCE_ID = cfg.fvVerifier.sourceId;
+        }
         // lib.optionalAttrs (cfg.inputBundleRoot != null) {
           FLEET_INPUT_BUNDLE_ROOT = cfg.inputBundleRoot;
         }
@@ -852,7 +919,7 @@ in {
         hardening
         // {
           ExecStart =
-            if hasRecyclers || cfg.dedicatedOperatorUser
+            if hasRecyclers || cfg.dedicatedOperatorUser || cfg.orchestratorUsers != []
             then hubLauncher
             else "${cfg.package}/bin/fleet-hub";
           User = "fleet-hub";
@@ -861,7 +928,9 @@ in {
             ["fleet-hub-llm"]
             ++ lib.optional cfg.enableArtifacts "fleet-hub-git"
             # ./fleet-darwin-proxy.nix declares the group.
-            ++ lib.optional cfg.enableDarwinProxy "fleet-hub-darwin";
+            ++ lib.optional cfg.enableDarwinProxy "fleet-hub-darwin"
+            # ./fleet-fv-verifier.nix declares the group.
+            ++ lib.optional cfg.fvVerifier.enable "fleet-fv-verifier";
           # PID 1 creates/chowns the artifacts dir (the tmpfs mount root) to
           # fleet-hub:fleet-hub 0700 before the unprivileged hub starts.
           StateDirectory =

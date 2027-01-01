@@ -246,6 +246,8 @@
           ../modules/services/fleet-recycler.nix
           ../modules/services/fleet-git-service.nix
           ../modules/services/fleet-host-options.nix
+          ../modules/services/fleet-orchestrator.nix
+          ../modules/services/fleet-fv-verifier.nix
           ./tlamini-fleet-worker.nix
           {
             options.systemd = {
@@ -277,6 +279,9 @@
     ["services" "fleetHub" "enableArtifacts"]
     ["services" "fleetHub" "enablePersistentPins"]
     ["services" "fleetHub" "decisionAuth" "enable"]
+    ["services" "fleetHub" "fvVerifier" "enable"]
+    ["services" "fleetOrchestrator" "enable"]
+    ["services" "fleetFvVerifier" "enable"]
     ["services" "fleetRecycler" "enable"]
     ["services" "fleetRecycler" "windows" "enable"]
     ["services" "fleetGitService" "enable"]
@@ -731,6 +736,143 @@
       ];
     }).config;
 
+  evalStage4Services = testPkgs: services:
+    (lib.evalModules {
+      specialArgs.pkgs = testPkgs;
+      modules = [
+        ../modules/services/fleet-orchestrator.nix
+        ../modules/services/fleet-fv-verifier.nix
+        commonStubs
+        {inherit services;}
+      ];
+    }).config;
+  mockOrchestrator = pkgs.writeShellScriptBin "fleet-orchestrator" "exit 1";
+  fvServerConfig = "/run/fleet-fv-verifier/server-config.json";
+  mockFvSupervisor = pkgs.writeShellScriptBin "fleet-fv-supervisor" ''
+    set -eu
+    [[ $# == 3 && $1 == vm-helper-serve && $2 == --config && $3 == "$FV_TEST_CONFIG" ]]
+    cat -- "$3"
+  '';
+  # Inject UID lookup, not the launcher. The generated scripts still resolve
+  # users by name; no system account, socket or running unit is required.
+  stage4ProbePkgs =
+    pkgs
+    // {
+      coreutils = pkgs.writeShellScriptBin "id" ''
+        [[ $# == 3 && $1 == -u && $2 == -- ]] || exit 1
+        case "$3" in
+          fleet-orchestrator) printf '%s\n' 4201 ;;
+          fleet-hub) printf '%s\n' 4202 ;;
+          *) exit 1 ;;
+        esac
+      '';
+    };
+  orchestratorSettings = {
+    enable = true;
+    package = mockOrchestrator;
+    allowedClientUids = [1000];
+  };
+  fvSettings = {
+    enable = true;
+    package = mockFvSupervisor;
+    vmProgram = "/run/current-system/sw/bin/qemu-system-x86_64";
+    vmArgs = ["-drive" "file={input_dir}/fixture image,readonly=on" "-drive" "file={output_block}"];
+  };
+  evalOrchestrator = overrides: evalStage4Services pkgs {fleetOrchestrator = orchestratorSettings // overrides;};
+  evalFvVerifier = overrides: evalStage4Services stage4ProbePkgs {fleetFvVerifier = fvSettings // overrides;};
+  fvLauncher = (evalFvVerifier {}).systemd.services.fleet-fv-verifier.serviceConfig.ExecStart;
+  stage4ServiceViolations = let
+    off = evalStage4Services pkgs {};
+    checkAccount = name: cfg:
+      requireFields "${name} system account" {
+        isSystemUser = true;
+        group = name;
+      } (cfg.users.users.${name} or {})
+      ++ lib.optional (!(builtins.hasAttr name cfg.users.groups)) "${name}: missing system group";
+    checkDisabled = name:
+      lib.optional (builtins.hasAttr name off.systemd.services || builtins.hasAttr name off.users.users || builtins.hasAttr name off.users.groups)
+      "${name}: disabled module creates a service or account";
+    checkInvalid = module: evaluate: fields:
+      lib.concatMap (field: let
+        test = fields.${field};
+      in
+        checkFailedAssertions "${module} invalid ${field}" (evaluate {${field} = test.value;}) [
+          "services.${module}: ${test.message}"
+        ]) (builtins.attrNames fields);
+    orchestrator = evalOrchestrator {};
+    fv = evalFvVerifier {};
+    fvService = fv.systemd.services.fleet-fv-verifier.serviceConfig or {};
+  in
+    checkFailedAssertions "Stage 4 standalone services disabled" off []
+    ++ lib.concatMap checkDisabled ["fleet-orchestrator" "fleet-fv-verifier"]
+    ++ checkFailedAssertions "fleet-orchestrator enabled" orchestrator []
+    ++ checkAccount "fleet-orchestrator" orchestrator
+    ++ requireFields "fleet-orchestrator service" {
+      ExecStart = "${mockOrchestrator}/bin/fleet-orchestrator serve --db /var/lib/fleet-orchestrator/orchestrator.sqlite --control-socket /run/fleet-orchestrator/control.sock --allowed-uids 1000 --socket-mode 0660";
+      User = "fleet-orchestrator";
+      Group = "fleet-orchestrator";
+      SupplementaryGroups = ["fleet-hub"];
+      StateDirectory = "fleet-orchestrator";
+      StateDirectoryMode = "0700";
+      RuntimeDirectory = "fleet-orchestrator";
+      RuntimeDirectoryMode = "0750";
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      RestrictAddressFamilies = ["AF_UNIX"];
+      MemoryDenyWriteExecute = true;
+    } (orchestrator.systemd.services.fleet-orchestrator.serviceConfig or {})
+    ++ checkInvalid "fleetOrchestrator" evalOrchestrator {
+      allowedClientUids = {
+        value = [];
+        message = "allowedClientUids must not be empty.";
+      };
+      package = {
+        value = null;
+        message = "package must be set.";
+      };
+      dbPath = {
+        value = "/var/lib/fleet-orchestrator-other/db.sqlite";
+        message = "dbPath must be inside /var/lib/fleet-orchestrator/.";
+      };
+      socketPath = {
+        value = "/run/fleet-orchestrator-other/control.sock";
+        message = "socketPath must be inside /run/fleet-orchestrator/.";
+      };
+    }
+    ++ checkFailedAssertions "fleet-fv-verifier enabled" fv []
+    ++ checkAccount "fleet-fv-verifier" fv
+    ++ requireFields "fleet-fv-verifier service" {
+      User = "fleet-fv-verifier";
+      Group = "fleet-fv-verifier";
+      PrivateNetwork = true;
+      DevicePolicy = "closed";
+      DeviceAllow = ["/dev/kvm rw"];
+      RuntimeDirectory = "fleet-fv-verifier";
+      RuntimeDirectoryMode = "0750";
+    }
+    fvService
+    ++ lib.concatMap (dir:
+      lib.optional (!(lib.elem "fleet-fv-verifier/${dir}" (fvService.StateDirectory or [])))
+      "fleet-fv-verifier: StateDirectory does not include fleet-fv-verifier/${dir}") ["state" "work" "inputs"]
+    ++ checkInvalid "fleetFvVerifier" evalFvVerifier {
+      package = {
+        value = null;
+        message = "package must be set.";
+      };
+      vmProgram = {
+        value = null;
+        message = "vmProgram must be set.";
+      };
+      socketPath = {
+        value = "/run/fleet-fv-verifier-other/helper.sock";
+        message = "socketPath must be inside /run/fleet-fv-verifier/.";
+      };
+      inputParentAnchor = {
+        value = "/var/lib/fleet-fv-verifier-other/inputs";
+        message = "inputParentAnchor must be inside /var/lib/fleet-fv-verifier/.";
+      };
+    };
+
   mockDecisionAuthPackage = pkgs.writeShellScriptBin "fleet-decision-auth" "exit 1";
   decisionAuthConfigPath = "/etc/fleet-hub/decision-auth.json";
   restoreEpochPath = "/etc/fleet-hub/restore-epoch";
@@ -767,6 +909,17 @@
     ++ map (file: "${label}: ReadOnlyPaths is missing ${file}")
     (builtins.filter (file: !lib.elem file readOnlyPaths) [decisionAuthConfigPath restoreEpochPath]);
 
+  evalDecisionAuth = overrides:
+    evalRecycler {
+      fleetHub.decisionAuth =
+        {
+          enable = true;
+          package = mockDecisionAuthPackage;
+          configPath = decisionAuthConfigPath;
+        }
+        // overrides;
+    };
+
   stage3BHubViolations = let
     pins = enableArtifacts: enablePersistentPins:
       evalRecycler {
@@ -783,17 +936,7 @@
       path = mount.where or null;
     in
       path != null && lib.hasPrefix "${lib.removeSuffix "/" path}/" "${pinPath}/";
-    auth = overrides:
-      evalRecycler {
-        fleetHub.decisionAuth =
-          {
-            enable = true;
-            package = mockDecisionAuthPackage;
-            configPath = decisionAuthConfigPath;
-          }
-          // overrides;
-      };
-    authOn = auth {};
+    authOn = evalDecisionAuth {};
     invalidAuth = [
       {
         overrides.package = null;
@@ -804,7 +947,9 @@
         message = "decisionAuth.enable requires decisionAuth.configPath.";
       }
       {
-        overrides.restoreEpochFile = highWaterPath;
+        # Keep the two paths equal outside either writable directory so this
+        # case isolates equality from the Stage 4 path assertions.
+        overrides.highWaterFile = restoreEpochPath;
         message = "decisionAuth.restoreEpochFile and decisionAuth.highWaterFile must differ.";
       }
       {
@@ -842,8 +987,84 @@
       message,
     }:
       checkFailedAssertions "hub decision auth invalid ${lib.concatStringsSep ", " (builtins.attrNames overrides)}"
-      (auth overrides) ["services.fleetHub: ${message}"])
+      (evalDecisionAuth overrides) ["services.fleetHub: ${message}"])
     invalidAuth;
+
+  orchestratorProbeRuntime = pkgs.writeShellScriptBin "fleet-hub" ''
+    printf '%s\n' "''${FLEET_ORCHESTRATOR_UIDS-unset}"
+  '';
+  hubOrchestratorFixture = users:
+    evalRecyclerWith stage4ProbePkgs orchestratorProbeRuntime {fleetHub.orchestratorUsers = users;};
+  stage4HubExec = cfg: cfg.systemd.services.fleet-hub.serviceConfig.ExecStart;
+  hubOrchestratorLauncher = stage4HubExec (hubOrchestratorFixture ["fleet-orchestrator"]);
+  stage4HubViolations = let
+    fvOptions = {
+      enable = true;
+      socketPath = "/run/fleet-fv-verifier/fixture.sock";
+      sourceId = "fixture-verifier";
+    };
+    hubWithFv = artifacts: enabled:
+      evalRecycler {
+        fleetHub = {
+          enableArtifacts = artifacts;
+          fvVerifier = fvOptions // {enable = enabled;};
+        };
+        fleetGitService = {
+          enable = artifacts;
+          package = mockFleetRuntime;
+        };
+      };
+    fvOn = hubWithFv true true;
+    fvOff = hubWithFv true false;
+    hubGroups = cfg: cfg.systemd.services.fleet-hub.serviceConfig.SupplementaryGroups or [];
+    fvEnv = {
+      FLEET_FV_VERIFIER_SOCKET = "/run/fleet-fv-verifier/fixture.sock";
+      FLEET_FV_VERIFIER_SOURCE_ID = "fixture-verifier";
+    };
+    asRecycler = {
+      workerId = "fixture-worker";
+      unit = "sandboxvm-fixture-worker.service";
+      recyclerUnit = "fleet-recycler@fixture-worker.service";
+      user = "fixture-recycler";
+    };
+    allowedWithRecycler = evalRecycler {
+      fleetHub = {
+        recyclers = [asRecycler];
+        orchestratorUsers = ["fleet-orchestrator"];
+      };
+    };
+    rejectOverlap = user:
+      checkFailedAssertions "hub orchestrator/recycler authorization overlap: ${user}" (evalRecycler {
+        fleetHub = {
+          recyclers = [asRecycler];
+          orchestratorUsers = [user];
+        };
+      }) ["services.fleetHub: orchestratorUsers must not include a recycler user, fleet-operator, fleet-hub or root."];
+    rejectWritableDir = field: dir:
+      checkFailedAssertions "hub decisionAuth.${field} under ${dir}"
+      (evalDecisionAuth {${field} = "${dir}/fixture-${field}";}) [
+        "services.fleetHub: decisionAuth.${field} must be outside /var/lib/fleet-hub-guard and /run/fleet-hub."
+      ];
+  in
+    checkFailedAssertions "hub with an orchestrator UID source" (hubOrchestratorFixture ["fleet-orchestrator"]) []
+    ++ checkFailedAssertions "hub with no orchestrator UID sources" (hubOrchestratorFixture []) []
+    ++ lib.optional (hubOrchestratorLauncher == "${orchestratorProbeRuntime}/bin/fleet-hub")
+    "hub with an orchestrator UID source must start through its launcher"
+    ++ checkFailedAssertions "hub with distinct recycler and orchestrator users" allowedWithRecycler []
+    ++ lib.concatMap rejectOverlap ["fleet-hub" "root" "fleet-operator" "fixture-recycler"]
+    ++ checkFailedAssertions "hub FV verifier enabled with artifacts" fvOn []
+    ++ requireFields "hub FV verifier" fvEnv (hubEnvironment fvOn)
+    ++ lib.optional (!(lib.elem "fleet-fv-verifier" (hubGroups fvOn)))
+    "hub FV verifier enabled: missing supplementary group fleet-fv-verifier"
+    ++ checkFailedAssertions "hub FV verifier disabled with artifacts" fvOff []
+    ++ omitHubEnvironment "hub FV verifier disabled" fvOff (builtins.attrNames fvEnv)
+    ++ lib.optional (lib.elem "fleet-fv-verifier" (hubGroups fvOff))
+    "hub FV verifier disabled: unexpectedly has supplementary group fleet-fv-verifier"
+    ++ checkFailedAssertions "hub FV verifier enabled without artifacts" (hubWithFv false true) [
+      "services.fleetHub: fvVerifier.enable requires enableArtifacts = true."
+    ]
+    ++ lib.concatMap (field: lib.concatMap (rejectWritableDir field) ["/var/lib/fleet-hub-guard" "/run/fleet-hub"])
+    ["restoreEpochFile" "configPath"];
 
   linux = {
     enable = true;
@@ -1530,6 +1751,7 @@
     windowsOverrides ? {},
     darwinVm ? null,
     sandboxVmInputs ? null,
+    extraMicrovms ? {},
     windowsService ? (hostOverrides.windowsWorker or (builtins.elem "windowsWorker" checkedInHostOptions)),
   }:
     (lib.evalModules {
@@ -1596,6 +1818,8 @@
               ../modules/services/fleet-host-options.nix
               ../modules/services/fleet-hub.nix
               ../modules/services/fleet-recycler.nix
+              ../modules/services/fleet-orchestrator.nix
+              ../modules/services/fleet-fv-verifier.nix
             ]
             ++ [darwinProxyPath];
         in
@@ -1625,7 +1849,9 @@
                 (builtins.filter (name: !(builtins.elem name checkedInHostOptions)) fleetHostOptionNames)
                 (name: lib.mkForce (hostOverrides.${name} or false));
             }
-            // lib.optionalAttrs (sandboxVmInputs == null) {microvm.vms.fleet-linux-fixture = {};}
+            // lib.optionalAttrs (sandboxVmInputs == null) {
+              microvm.vms = {fleet-linux-fixture = {};} // extraMicrovms;
+            }
             // lib.optionalAttrs windowsService {
               # This fixture excludes ./sandboxvm, which normally defines the unit.
               systemd.services.sandboxvm-fleet-windows = {};
@@ -2002,6 +2228,131 @@
   fleetWorkers = cfg:
     builtins.fromJSON (builtins.unsafeDiscardStringContext cfg.services.fleetHub.workersJson.text);
   workersById = cfg: id: builtins.filter (worker: worker.workerId == id) (fleetWorkers cfg);
+  stage4RustVm = {
+    name = "fleet-rust-verifier-fixture";
+    guestAddress = "192.0.2.24";
+    inherit (windowsVm) sshHostPublicKey;
+  };
+  evalAmdWsStage4 = {
+    hostOpinion ? {},
+    hostOverrides ? {},
+    capabilitiesOverride ? {},
+    rustVm ? stage4RustVm,
+  }:
+    evalAmdWs {
+      # Do not force these three switches to false: exercise real host defaults.
+      checkedInHostOptions = ["orchestrator" "fvVerifier" "rustVerifierVm"];
+      inherit hostOpinion hostOverrides;
+      capabilitiesOverride =
+        {
+          orchestrator = true;
+          fvVerifier = true;
+          recyclerTemplate = true;
+        }
+        // capabilitiesOverride;
+      piPackages = {
+        fleet-orchestrator = mockOrchestrator;
+        fleet-fv-supervisor = mockFvSupervisor;
+      };
+      secretOverrides = {
+        fleetFvVmProgram = fvSettings.vmProgram;
+        fleetFvVmArgs = fvSettings.vmArgs;
+        sandboxvmFleetRustVerifier = rustVm;
+      };
+      extraMicrovms.${rustVm.name} = {};
+    };
+  stage4RustArgs = {
+    hostOpinion.rustVerifierVm = true;
+    hostOverrides.autoRecycle = true;
+  };
+  stage4RustOn = evalAmdWsStage4 stage4RustArgs;
+  expectedRustKnownHosts =
+    pkgs.writeText "expected-rust-verifier-known-hosts"
+    "${stage4RustVm.guestAddress} ${stage4RustVm.sshHostPublicKey}\n";
+  amdWsStage4Violations = let
+    off = evalAmdWsStage4 {};
+    orchestratorArgs.hostOpinion.orchestrator = true;
+    orchestratorOn = evalAmdWsStage4 orchestratorArgs;
+    fvArgs = {
+      hostOpinion.fvVerifier = true;
+      hostOverrides.artifacts = true;
+    };
+    fvOn = evalAmdWsStage4 fvArgs;
+    groups = cfg: cfg.users.users.terrencelam.extraGroups or [];
+    rustId = "fleet-rust-verifier";
+    rustWorkers = workersById stage4RustOn rustId;
+    rust = builtins.head (rustWorkers ++ [{}]);
+    colliding = evalAmdWsStage4 (stage4RustArgs // {rustVm = stage4RustVm // {name = "fleet-linux-fixture";};});
+    # Other modules can also reject these inputs. Require the specific host
+    # assertion so a downstream rejection cannot mask a missing host check.
+    requireHostRejection = label: cfg: message:
+      lib.optional (!(lib.elem "amd-ws: ${message}" (failedAssertions cfg)))
+      "amd-ws ${label}: missing assertion: ${message}";
+  in
+    checkFailedAssertions "amd-ws Stage 4 defaults" off []
+    ++ requireFields "amd-ws Stage 4 defaults" {
+      orchestrator = false;
+      fvVerifier = false;
+      rustVerifierVm = false;
+    }
+    off.fleet.host
+    ++ lib.concatMap (name:
+      lib.optional (builtins.hasAttr name off.systemd.services) "amd-ws Stage 4 defaults: unexpectedly starts ${name}.service")
+    ["fleet-orchestrator" "fleet-fv-verifier"]
+    ++ omitHubEnvironment "amd-ws Stage 4 defaults" off ["FLEET_FV_VERIFIER_SOCKET" "FLEET_FV_VERIFIER_SOURCE_ID"]
+    ++ lib.optional (workersById off rustId != [] || off.services.fleetRecycler.instances ? rust-verifier)
+    "amd-ws Stage 4 defaults: unexpectedly registers a Rust verifier worker or recycler"
+    ++ lib.optional (lib.elem "fleet-orchestrator" (groups off))
+    "amd-ws Stage 4 defaults: terrencelam unexpectedly has the orchestrator group"
+    ++ checkFailedAssertions "amd-ws orchestrator without input support"
+    (evalAmdWsStage4 (orchestratorArgs // {capabilitiesOverride.orchestrator = false;})) [
+      "amd-ws: enableFleetOrchestrator needs a pi-config input with orchestrator support."
+    ]
+    ++ checkFailedAssertions "amd-ws orchestrator enabled" orchestratorOn []
+    ++ lib.optional (!(orchestratorOn.systemd.services ? fleet-orchestrator)) "amd-ws orchestrator enabled: service missing"
+    ++ requireFields "amd-ws orchestrator options" {
+      package = mockOrchestrator;
+      allowedClientUids = [1000];
+    }
+    orchestratorOn.services.fleetOrchestrator
+    ++ requireFields "amd-ws orchestrator hub wiring" {orchestratorUsers = ["fleet-orchestrator"];}
+    orchestratorOn.services.fleetHub
+    ++ lib.optional (!(lib.elem "fleet-orchestrator" (groups orchestratorOn)))
+    "amd-ws orchestrator enabled: terrencelam is missing the orchestrator group"
+    ++ checkFailedAssertions "amd-ws FV verifier without input support"
+    (evalAmdWsStage4 (fvArgs // {capabilitiesOverride.fvVerifier = false;})) [
+      "amd-ws: enableFleetFvVerifier needs a pi-config input with fvVerifier support."
+    ]
+    ++ requireHostRejection "FV verifier without artifacts"
+    (evalAmdWsStage4 (fvArgs // {hostOverrides.artifacts = false;}))
+    "enableFleetFvVerifier needs enableFleetArtifacts."
+    ++ checkFailedAssertions "amd-ws FV verifier enabled" fvOn []
+    ++ lib.optional (!(fvOn.systemd.services ? fleet-fv-verifier)) "amd-ws FV verifier enabled: service missing"
+    ++ requireFields "amd-ws FV verifier VM wiring" {inherit (fvSettings) package vmProgram vmArgs;} fvOn.services.fleetFvVerifier
+    ++ requireFields "amd-ws FV verifier hub wiring" {enable = true;} fvOn.services.fleetHub.fvVerifier
+    ++ requireFields "amd-ws FV verifier hub environment" {
+      FLEET_FV_VERIFIER_SOCKET = "/run/fleet-fv-verifier/helper.sock";
+      FLEET_FV_VERIFIER_SOURCE_ID = "fleet-fv-verifier";
+    } (hubEnvironment fvOn)
+    ++ checkFailedAssertions "amd-ws Rust verifier without recycler template support"
+    (evalAmdWsStage4 (stage4RustArgs // {capabilitiesOverride.recyclerTemplate = false;})) [
+      "amd-ws: enableFleetRustVerifierVm needs a pi-config input with recyclerTemplate support (fleet-recycler@<name>.service)."
+    ]
+    ++ requireHostRejection "Rust verifier sharing the Linux VM name" colliding
+    "sandboxvmFleetRustVerifier.name must differ from sandboxvmFleet.name."
+    ++ checkFailedAssertions "amd-ws Rust verifier enabled" stage4RustOn []
+    ++ lib.optional (lib.length rustWorkers != 1) "amd-ws Rust verifier enabled: expected exactly one ${rustId} worker"
+    ++ requireFields "amd-ws Rust verifier worker" {isolationProfile = "rust-verifier-vm";} rust
+    ++ requireFields "amd-ws Rust verifier worker SSH" {
+      user = "agent";
+      hostAlias = stage4RustVm.guestAddress;
+      identityFile = "/run/credentials/fleet-hub.service/fleet_rust_verifier_ssh";
+    } (rust.ssh or {})
+    ++ requireFields "amd-ws Rust verifier recycler" {
+      workerId = rustId;
+      vmName = stage4RustVm.name;
+    }
+    (stage4RustOn.services.fleetRecycler.instances.rust-verifier or {});
   amdWsLinuxWorker2Violations = let
     firstVm = {
       name = "fleet-linux-fixture";
@@ -3249,6 +3600,9 @@
     ++ defaultViolations
     ++ stage3BHubViolations
     ++ amdWsStage3BViolations
+    ++ stage4ServiceViolations
+    ++ stage4HubViolations
+    ++ amdWsStage4Violations
     ++ amdWsProxyPolicyViolations
     ++ amdWsMultiwireProxyViolations
     ++ amdWsLinuxWorker2Violations
@@ -3329,6 +3683,37 @@ in
       check_exports ${hubLauncher "linuxOnly"} FLEET_RECYCLER_UID FLEET_RECYCLER_UIDS
       check_exports ${hubLauncher "dual"} FLEET_RECYCLER_UIDS FLEET_RECYCLER_UID
       check_exports ${hubLauncher "windowsOnly"} FLEET_RECYCLER_UIDS FLEET_RECYCLER_UID
+      stage4_hub_uids=$(env -u FLEET_ORCHESTRATOR_UIDS ${hubOrchestratorLauncher})
+      [[ $stage4_hub_uids == 4201 ]] || { echo "hub did not export the orchestrator fixture UID" >&2; exit 1; }
+      stage4_hub_uids=$(env -u FLEET_ORCHESTRATOR_UIDS ${stage4HubExec (hubOrchestratorFixture [])})
+      [[ $stage4_hub_uids == unset ]] || { echo "hub exported an orchestrator UID with no users configured" >&2; exit 1; }
+
+      # Relocate only the fixed output file into the private build directory;
+      # run the emitted launcher with real jq and the inert supervisor above.
+      bash -n ${fvLauncher}
+      shellcheck ${fvLauncher}
+      fv_test_dir=$(mktemp -d)
+      grep -Fq -- '${fvServerConfig}' ${fvLauncher} \
+        || { echo "FV verifier launcher lacks the runtime config path" >&2; exit 1; }
+      sed 's|${fvServerConfig}|./server-config.json|g' ${fvLauncher} > "$fv_test_dir/launcher"
+      (
+        cd "$fv_test_dir"
+        FV_TEST_CONFIG=./server-config.json bash -x ./launcher > observed.json 2> trace
+      ) || { echo "FV verifier launcher failed to start the fixture supervisor" >&2; exit 1; }
+      grep -Fq -- '${pkgs.jq}/bin/jq ' "$fv_test_dir/trace" \
+        || { echo "FV verifier launcher did not invoke jq" >&2; exit 1; }
+      grep -Fq -- 'exec ${mockFvSupervisor}/bin/fleet-fv-supervisor vm-helper-serve --config ' "$fv_test_dir/trace" \
+        || { echo "FV verifier launcher did not exec vm-helper-serve --config" >&2; exit 1; }
+      jq -e --argjson vmArgs ${lib.escapeShellArg (builtins.toJSON fvSettings.vmArgs)} '
+        .allowedUids == [4202]
+        and .socketPath == "/run/fleet-fv-verifier/helper.sock"
+        and .helper.vmProgram == "/run/current-system/sw/bin/qemu-system-x86_64"
+        and .helper.vmArgs == $vmArgs
+      ' "$fv_test_dir/observed.json" > /dev/null
+
+      rust_known_hosts=$(jq -er '.[] | select(.workerId == "fleet-rust-verifier") | .ssh.knownHostsFile | select(type == "string" and length > 0)' \
+        ${stage4RustOn.services.fleetHub.workersJson})
+      cmp ${expectedRustKnownHosts} "$rust_known_hosts"
       node ${checkPolkit} ${polkitRules}
       node ${checkPolkit} ${templatedPolkitRules} fleet-recycler-linux-2
       known_hosts=$(jq -er '.[] | select(.workerId == "fleet-windows") | .ssh.knownHostsFile' ${enabledWs.services.fleetHub.workersJson})

@@ -25,6 +25,9 @@ in {
     "linuxWorker2"
     "decisionRecords"
     "persistentPins"
+    "orchestrator"
+    "fvVerifier"
+    "rustVerifierVm"
   ];
   capabilityNames = [
     "llmProxy"

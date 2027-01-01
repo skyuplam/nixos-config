@@ -24,6 +24,9 @@
   enableFleetLinuxWorker2 = config.fleet.host.linuxWorker2;
   enableFleetDecisionRecords = config.fleet.host.decisionRecords;
   enableFleetPersistentPins = config.fleet.host.persistentPins;
+  enableFleetOrchestrator = config.fleet.host.orchestrator;
+  enableFleetFvVerifier = config.fleet.host.fvVerifier;
+  enableFleetRustVerifierVm = config.fleet.host.rustVerifierVm;
 
   # `repoId` to host directory, from the private input so that no local path is
   # checked in here.
@@ -33,6 +36,10 @@
   # value outside it stops the shared hub at startup.
   hostAliasRegex = "[A-Za-z0-9][A-Za-z0-9._-]{0,127}";
   isValidHostAlias = host: builtins.isString host && builtins.match hostAliasRegex host != null;
+  # Single line only: the value is written into a known_hosts file.
+  isValidGuestHostKey = key:
+    builtins.isString key
+    && builtins.match "(ssh-ed25519|ssh-mldsa44-ed25519) [A-Za-z0-9+/=]+( [^\r\n]*)?" key != null;
   # Never interpolate an invalid value: a non-string would abort evaluation
   # before the assertions below can report it.
   mkKnownHosts = name: host: key:
@@ -51,11 +58,18 @@
     else null;
   fleetLinux2HostValid = isValidHostAlias fleetLinux2Host;
   fleetLinux2HostKey = fleetLinux2.sshHostPublicKey or null;
-  # Single line only: the value is written into a known_hosts file.
-  fleetLinux2HostKeyValid =
-    builtins.isString fleetLinux2HostKey
-    && builtins.match "(ssh-ed25519|ssh-mldsa44-ed25519) [A-Za-z0-9+/=]+( [^\r\n]*)?" fleetLinux2HostKey != null;
+  fleetLinux2HostKeyValid = isValidGuestHostKey fleetLinux2HostKey;
   fleetLinux2KnownHosts = mkKnownHosts "fleet-linux-2-known-hosts" fleetLinux2Host fleetLinux2HostKey;
+
+  fleetRustVerifier = inputs.nix-secrets.sandboxvmFleetRustVerifier or null;
+  fleetRustVerifierHost =
+    if fleetRustVerifier != null
+    then fleetRustVerifier.guestAddress or null
+    else null;
+  fleetRustVerifierHostValid = isValidHostAlias fleetRustVerifierHost;
+  fleetRustVerifierHostKey = fleetRustVerifier.sshHostPublicKey or null;
+  fleetRustVerifierHostKeyValid = isValidGuestHostKey fleetRustVerifierHostKey;
+  fleetRustVerifierKnownHosts = mkKnownHosts "fleet-rust-verifier-known-hosts" fleetRustVerifierHost fleetRustVerifierHostKey;
 
   fleetWindows = inputs.nix-secrets.sandboxvmFleetWindows or null;
   fleetWindowsHost =
@@ -135,6 +149,11 @@
   # Only read while `decisionRecords` is on; the assertions reject a missing one.
   fleetDecisionAuthPkg = inputs.pi-config.packages.${pkgs.stdenv.hostPlatform.system}.fleet-decision-auth or null;
   fleetDecisionAuthConfig = inputs.nix-secrets.fleetDecisionAuthConfig or null;
+
+  # Only read while `orchestrator` or `fvVerifier` is on; the assertions reject a
+  # missing package.
+  fleetOrchestratorPkg = inputs.pi-config.packages.${pkgs.stdenv.hostPlatform.system}.fleet-orchestrator or null;
+  fleetFvSupervisorPkg = inputs.pi-config.packages.${pkgs.stdenv.hostPlatform.system}.fleet-fv-supervisor or null;
 
   ed25519KeyData = import ../lib/ed25519.nix;
   # `llmProxy` also stands for the hub's platform binding and the reviewed
@@ -248,6 +267,24 @@
       }
       // lib.optionalAttrs enableFleetWorkspaceTools {toolProfile = "workspace";}
       // lib.optionalAttrs enableFleetAutoRoute {platform = "linux";})
+    ++ lib.optional (enableFleetRustVerifierVm && fleetRustVerifier != null) ({
+        workerId = "fleet-rust-verifier";
+        agentRole = "worker";
+        isolationProfile = "rust-verifier-vm";
+        ssh = {
+          hostAlias =
+            if fleetRustVerifierHostValid
+            then fleetRustVerifierHost
+            else "";
+          user = "agent";
+          knownHostsFile = "${fleetRustVerifierKnownHosts}";
+          identityFile = "/run/credentials/fleet-hub.service/fleet_rust_verifier_ssh";
+          connectTimeoutSec = 10;
+          remoteCommand = ["pi-worker-shim" "--stdio"];
+        };
+      }
+      // lib.optionalAttrs enableFleetWorkspaceTools {toolProfile = "workspace";}
+      // lib.optionalAttrs enableFleetAutoRoute {platform = "linux";})
     ++ lib.optional enableFleetTlamini {
       workerId = "tlamini";
       agentRole = "worker";
@@ -318,9 +355,11 @@ in {
     ./linux-shared.nix
     ./disko-config-ws.nix
     ../modules/services/fleet-darwin-proxy.nix
+    ../modules/services/fleet-fv-verifier.nix
     ../modules/services/fleet-git-service.nix
     ../modules/services/fleet-host-options.nix
     ../modules/services/fleet-hub.nix
+    ../modules/services/fleet-orchestrator.nix
     ../modules/services/fleet-recycler.nix
     ./tlamini-host.nix
     ./sandboxvm
@@ -436,6 +475,29 @@ in {
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
     persistentPins = lib.mkDefault false;
+
+    # Goal orchestrator daemon for `terrencelam`. Needs a pi-config input with
+    # `orchestrator` support and the `fleet-orchestrator` package.
+    # Enable: drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild.
+    orchestrator = lib.mkDefault false;
+
+    # Isolated FV verifier VM helper, used by the hub. Needs `artifacts`, a
+    # pi-config input with `fvVerifier` support and the `fleet-fv-supervisor`
+    # package, and `fleetFvVmProgram` and `fleetFvVmArgs` in nix-secrets.
+    # Enable: drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild.
+    fvVerifier = lib.mkDefault false;
+
+    # `fleet-rust-verifier` microVM worker (`rust-verifier-vm`), with its own
+    # `fleet-recycler@rust-verifier.service`. It follows `workspaceTools` and
+    # `autoRoute`. Needs `autoRecycle`, a pi-config input with
+    # `recyclerTemplate` support, `sandboxvmFleetRustVerifier` and the
+    # `fleet-nixos-rust-verifier-key` sops secret in nix-secrets, and that VM in
+    # `microvm.vms`.
+    # Enable: drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild.
+    rustVerifierVm = lib.mkDefault false;
   };
 
   # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.
@@ -512,13 +574,16 @@ in {
     qemu.swtpm.enable = true;
   };
 
-  users.users.terrencelam.extraGroups = [
-    # To enable local user access to libvirt, for example by using virt-manager or gnome-boxes, add yourself to the libvirtd group
-    "libvirtd"
-    # /dev/kvm for sandboxvm-win-install (QEMU without sudo)
-    "kvm"
-    "fleet-hub" # Access fleet-hub
-  ];
+  users.users.terrencelam.extraGroups =
+    [
+      # To enable local user access to libvirt, for example by using virt-manager or gnome-boxes, add yourself to the libvirtd group
+      "libvirtd"
+      # /dev/kvm for sandboxvm-win-install (QEMU without sudo)
+      "kvm"
+      "fleet-hub" # Access fleet-hub
+    ]
+    # Access the orchestrator's control socket
+    ++ lib.optional enableFleetOrchestrator "fleet-orchestrator";
 
   sops.secrets.fleet-nixos-worker-key = {
     owner = "root";
@@ -536,6 +601,13 @@ in {
   };
 
   sops.secrets.fleet-nixos-worker-2-key = lib.mkIf enableFleetLinuxWorker2 {
+    owner = "root";
+    group = "root";
+    mode = "0400";
+    restartUnits = [];
+  };
+
+  sops.secrets.fleet-nixos-rust-verifier-key = lib.mkIf enableFleetRustVerifierVm {
     owner = "root";
     group = "root";
     mode = "0400";
@@ -663,6 +735,65 @@ in {
         # The same name would replace the first worker's VM.
         assertion = fleetLinux2 != null && fleetLinux2.name != inputs.nix-secrets.sandboxvmFleet.name;
         message = "amd-ws: sandboxvmFleet2.name must differ from sandboxvmFleet.name.";
+      }
+    ]
+    ++ lib.optionals enableFleetRustVerifierVm [
+      {
+        assertion = piCompat.recyclerTemplate;
+        message = "amd-ws: enableFleetRustVerifierVm needs a pi-config input with recyclerTemplate support (fleet-recycler@<name>.service).";
+      }
+      {
+        assertion = enableFleetAutoRecycle;
+        message = "amd-ws: enableFleetRustVerifierVm needs enableFleetAutoRecycle.";
+      }
+      {
+        assertion = fleetRustVerifier != null;
+        message = "amd-ws: enableFleetRustVerifierVm needs inputs.nix-secrets.sandboxvmFleetRustVerifier.";
+      }
+      {
+        assertion = fleetRustVerifierHostValid;
+        message = "sandboxvmFleetRustVerifier.guestAddress must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}, the hub's host alias grammar.";
+      }
+      {
+        assertion = fleetRustVerifierHostKeyValid;
+        message = "sandboxvmFleetRustVerifier.sshHostPublicKey must be a single-line ssh-ed25519 or ssh-mldsa44-ed25519 public key.";
+      }
+      {
+        assertion = fleetRustVerifier != null && builtins.hasAttr fleetRustVerifier.name config.microvm.vms;
+        message = "amd-ws: enableFleetRustVerifierVm needs the sandboxvmFleetRustVerifier VM in microvm.vms.";
+      }
+      {
+        # The same name would replace the first worker's VM.
+        assertion = fleetRustVerifier != null && fleetRustVerifier.name != inputs.nix-secrets.sandboxvmFleet.name;
+        message = "amd-ws: sandboxvmFleetRustVerifier.name must differ from sandboxvmFleet.name.";
+      }
+      {
+        assertion = !enableFleetLinuxWorker2 || (fleetRustVerifier != null && fleetRustVerifier.name != (fleetLinux2.name or null));
+        message = "amd-ws: sandboxvmFleetRustVerifier.name must differ from sandboxvmFleet2.name.";
+      }
+    ]
+    ++ lib.optionals enableFleetOrchestrator [
+      {
+        assertion = piCompat.orchestrator;
+        message = "amd-ws: enableFleetOrchestrator needs a pi-config input with orchestrator support.";
+      }
+      {
+        assertion = fleetOrchestratorPkg != null;
+        message = "amd-ws: enableFleetOrchestrator needs a pi-config input with the fleet-orchestrator package.";
+      }
+    ]
+    ++ lib.optionals enableFleetFvVerifier [
+      {
+        assertion = piCompat.fvVerifier;
+        message = "amd-ws: enableFleetFvVerifier needs a pi-config input with fvVerifier support.";
+      }
+      {
+        assertion = enableFleetArtifacts;
+        message = "amd-ws: enableFleetFvVerifier needs enableFleetArtifacts.";
+      }
+      {
+        assertion = fleetFvSupervisorPkg != null;
+        message = "amd-ws: enableFleetFvVerifier needs a pi-config input with the fleet-fv-supervisor package.";
       }
     ]
     ++ lib.optionals enableFleetWorkspaceTools [
@@ -877,6 +1008,9 @@ in {
       configPath = lib.mkDefault fleetDecisionAuthConfig;
     };
 
+    orchestratorUsers = lib.optional enableFleetOrchestrator "fleet-orchestrator";
+    fvVerifier = lib.mkIf enableFleetFvVerifier {enable = true;};
+
     operatorRepoGrants = lib.optionals (enableFleetArtifacts && fleetRepos != {}) [
       {
         projectScope = "proj:operator-repo";
@@ -894,6 +1028,9 @@ in {
       }
       // lib.optionalAttrs enableFleetLinuxWorker2 {
         fleet_linux_2_ssh = config.sops.secrets.fleet-nixos-worker-2-key.path;
+      }
+      // lib.optionalAttrs enableFleetRustVerifierVm {
+        fleet_rust_verifier_ssh = config.sops.secrets.fleet-nixos-rust-verifier-key.path;
       }
       // lib.optionalAttrs enableFleetTlamini {
         fleet_tlamini_ssh = config.sops.secrets.fleet-tlamini-worker-key.path;
@@ -929,6 +1066,19 @@ in {
     relayKeyFile = config.sops.secrets.fleet-darwin-relay-key.path;
   };
 
+  services.fleetOrchestrator = lib.mkIf enableFleetOrchestrator {
+    enable = true;
+    package = fleetOrchestratorPkg;
+    allowedClientUids = [fleetClientUid];
+  };
+
+  services.fleetFvVerifier = lib.mkIf enableFleetFvVerifier {
+    enable = true;
+    package = fleetFvSupervisorPkg;
+    vmProgram = lib.mkDefault (inputs.nix-secrets.fleetFvVmProgram or null);
+    vmArgs = lib.mkDefault (inputs.nix-secrets.fleetFvVmArgs or []);
+  };
+
   services.fleetGitService = {
     enable = enableFleetArtifacts;
     repos = lib.mkIf enableFleetArtifacts fleetRepos;
@@ -945,12 +1095,19 @@ in {
     workerId = "fleet-linux";
     vmName = inputs.nix-secrets.sandboxvmFleet.name;
     notifyUser = "terrencelam";
-    instances = lib.optionalAttrs (enableFleetLinuxWorker2 && fleetLinux2 != null) {
-      "linux-2" = {
-        workerId = "fleet-linux-2";
-        vmName = fleetLinux2.name;
+    instances =
+      lib.optionalAttrs (enableFleetLinuxWorker2 && fleetLinux2 != null) {
+        "linux-2" = {
+          workerId = "fleet-linux-2";
+          vmName = fleetLinux2.name;
+        };
+      }
+      // lib.optionalAttrs (enableFleetRustVerifierVm && fleetRustVerifier != null) {
+        "rust-verifier" = {
+          workerId = "fleet-rust-verifier";
+          vmName = fleetRustVerifier.name;
+        };
       };
-    };
     windows = {
       enable = enableFleetWindows;
       workerId = "fleet-windows";

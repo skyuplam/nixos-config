@@ -16,6 +16,9 @@
     linuxWorker2 = lib.mkEnableOption "second shareless Linux microVM Fleet worker (`fleet-linux-2`) with templated recycler and 6 proxy streams";
     decisionRecords = lib.mkEnableOption "native Rust FIDO2 + ML-DSA-65 decision verification and restore-epoch guard on fleet-hub";
     persistentPins = lib.mkEnableOption "persistent goal bundle pins (FLEET_PIN_DIR) on fleet-hub";
+    orchestrator = lib.mkEnableOption "the Fleet goal orchestrator daemon (`fleet-orchestrator`)";
+    fvVerifier = lib.mkEnableOption "the isolated FV verifier VM helper and its fleet-hub client";
+    rustVerifierVm = lib.mkEnableOption "the `fleet-rust-verifier` microVM worker (`rust-verifier-vm`) with its templated recycler";
   };
 in
   assert builtins.sort builtins.lessThan (builtins.attrNames hostOptions)
