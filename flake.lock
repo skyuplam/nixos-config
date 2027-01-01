@@ -22,11 +22,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798120042,
-        "narHash": "sha256-OF24AGNBAzo46raRPbYagAlIXutoG8zq9kwn0zvukt0=",
+        "lastModified": 1798434492,
+        "narHash": "sha256-A9vMSKKByiVxMSOTF5G2j41/QRfhVa3Vaa6WtvkOmMc=",
         "owner": "LnL7",
         "repo": "nix-darwin",
-        "rev": "01dde221faa09bec1d8a34520c7dfba645eacb13",
+        "rev": "2f904fcb274fc2a2e3b297779c995e099ec3375e",
         "type": "github"
       },
       "original": {
@@ -42,11 +42,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797949780,
-        "narHash": "sha256-XwF3dhY89Ztg4EbR8qpMmMKSh+DkQxdv7xvbB/QtM/w=",
+        "lastModified": 1798698284,
+        "narHash": "sha256-QAeC6HlmUwsCD/99BMtaN+iAP7cKx+dgJThEjwyKbn0=",
         "owner": "nix-community",
         "repo": "disko",
-        "rev": "2e99380b326b8007a24c3ab27551a9de8c652e1c",
+        "rev": "8eca3aab851775a085ffac33064f23d25af1ae5d",
         "type": "github"
       },
       "original": {
@@ -136,11 +136,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798081427,
-        "narHash": "sha256-jG8yArUAT/y+3AZhlIkb5jQvKiLwk5zS7Osvq5U5FvY=",
+        "lastModified": 1798734104,
+        "narHash": "sha256-EBfOTNraBMMW7TN1BMB571D4r5aC3E7eRLOfl+CaSck=",
         "owner": "nix-community",
         "repo": "home-manager",
-        "rev": "46141248e1f027240150fe3c140c25ec66523efa",
+        "rev": "74d075d0d6b249101f52b7c9c2ad9f3967442931",
         "type": "github"
       },
       "original": {
@@ -262,11 +262,11 @@
     },
     "nixpkgs-stable": {
       "locked": {
-        "lastModified": 1797992934,
-        "narHash": "sha256-87L3IbZXHiTMm++tTFFuX8MmiGxnsxYRj16TOZ4z6iw=",
+        "lastModified": 1798703951,
+        "narHash": "sha256-nQAwnpTmcUIDa69zhFZA75nCjxIBDa08l4Eq1ZQAhQ0=",
         "owner": "nixos",
         "repo": "nixpkgs",
-        "rev": "a70507a5bf7d2cf17e49402ec3da4471a4d2867d",
+        "rev": "32495c760d5d963a175b0048d9447612acc3574f",
         "type": "github"
       },
       "original": {
@@ -278,11 +278,11 @@
     },
     "nixpkgs_2": {
       "locked": {
-        "lastModified": 1797460341,
-        "narHash": "sha256-NxW4dvb9hbBje56jymYsBWiG0ychvcbDJknuLDnO7zE=",
+        "lastModified": 1798585937,
+        "narHash": "sha256-cFFBlN1oB3vUYCTO5xXnLITRXejvLt/Nu7qx63hJFRs=",
         "owner": "nixos",
         "repo": "nixpkgs",
-        "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
+        "rev": "0a961f2ba865a8881a7689536f72d7a37a9b0c9b",
         "type": "github"
       },
       "original": {
@@ -315,11 +315,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798072407,
-        "narHash": "sha256-DGA/a9jHyTB1qAedgil4eMT6clkTAQgRlUFwGGxNM2g=",
+        "lastModified": 1798734331,
+        "narHash": "sha256-azfD94ogk1TnbAeNRdUcbDVq3iLOK4TD75sFJ7VtxkI=",
         "owner": "noctalia-dev",
         "repo": "noctalia",
-        "rev": "4990542c2812b4edc6da6148cc95446eeb444096",
+        "rev": "84c5a98393b6c14b178bd1632b5f9dc776a73f9d",
         "type": "github"
       },
       "original": {
@@ -336,11 +336,11 @@
         "nixpkgs-darwin-x64": "nixpkgs-darwin-x64"
       },
       "locked": {
-        "lastModified": 1797890021,
-        "narHash": "sha256-mpYCgSricM4sIPjjlb88CszuQAwZXpFoWERLAKnA3MI=",
+        "lastModified": 1798223198,
+        "narHash": "sha256-ivbJVyL22LtbPofPM7DuOa0G54Vq6iHL6gAtwnRBVfk=",
         "owner": "earendil-works",
         "repo": "pi",
-        "rev": "968e93846beaa5c881d32ed95dd8b7be072e323f",
+        "rev": "145f6b3a1f9239e82e587ad60a17290227ae1b55",
         "type": "github"
       },
       "original": {
@@ -355,11 +355,11 @@
         "nixpkgs": "nixpkgs_3"
       },
       "locked": {
-        "lastModified": 1798585183,
-        "narHash": "sha256-zAm2XrNjvcAb7cj93WalKIkk1M+NTVOdNx+GsGNTVPo=",
+        "lastModified": 1798790619,
+        "narHash": "sha256-/KBi5ajnBgit4Cx8qgD/7IRrUXjIGmJoQxqSEMDQEMM=",
         "ref": "main",
-        "rev": "6b6c4a309e1692dedf241d2c2b0dc24314436bf5",
-        "revCount": 257,
+        "rev": "43cd6ba2c772b1c55ce11e3c2d196aad28c3a1dc",
+        "revCount": 340,
         "type": "git",
         "url": "file:./../pexip/pi-config?shadow=1"
       },
