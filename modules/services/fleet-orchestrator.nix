@@ -47,9 +47,9 @@ in {
     };
 
     socketMode = mkOption {
-      type = types.strMatching "[0-7]{3,4}";
+      type = types.strMatching "0?[0-7][0-7]0";
       default = "0660";
-      description = "Octal permission mode for the control socket.";
+      description = "Octal permission mode for the control socket; no access for others.";
     };
 
     memoryMax = mkOption {
@@ -124,17 +124,35 @@ in {
         RestrictSUIDSGID = true;
         PrivateTmp = true;
         PrivateDevices = true;
+        PrivateNetwork = true;
         ProtectSystem = "strict";
         ProtectHome = true;
         ProtectKernelTunables = true;
         ProtectKernelModules = true;
+        ProtectKernelLogs = true;
         ProtectControlGroups = true;
+        ProtectClock = true;
+        ProtectHostname = true;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
         RestrictAddressFamilies = ["AF_UNIX"];
         RestrictNamespaces = true;
         LockPersonality = true;
         MemoryDenyWriteExecute = true;
         RestrictRealtime = true;
         SystemCallArchitectures = "native";
+        SystemCallFilter = [
+          "@system-service"
+          "~@privileged"
+          "~@resources"
+          "~@mount"
+          "~@raw-io"
+          "~@reboot"
+          "~@swap"
+          "~@clock"
+          "~@module"
+          "~@debug"
+        ];
         UMask = "0077";
 
         MemoryMax = cfg.memoryMax;

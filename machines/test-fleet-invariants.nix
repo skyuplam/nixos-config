@@ -698,7 +698,8 @@
   # Evaluate the public hub, Git and recycler options and generated service
   # configuration without realizing the runtime package or loading host secrets.
   evalRecycler = evalRecyclerWith pkgs mockFleetRuntime;
-  evalRecyclerWith = testPkgs: runtime: settings:
+  evalRecyclerWith = testPkgs: runtime: services: evalRecyclerConfigWith testPkgs runtime {inherit services;};
+  evalRecyclerConfigWith = testPkgs: runtime: settings:
     (lib.evalModules {
       specialArgs = {
         pkgs = testPkgs;
@@ -718,22 +719,19 @@
             system.stateVersion = option types.str "26.11";
           };
         }
-        {
-          users.users.notifyuser = {};
-          services =
-            lib.recursiveUpdate {
-              fleetHub = {
-                enable = true;
-                vertexCredentialsFile = "/run/secrets/test-vertex.json";
-                vertexProject = "test-proj";
-                allowedModelsJson = mockModelsJson;
-                workersJson = mockWorkersJson;
-                allowedClientUids = [1000];
-                package = runtime;
-              };
-            }
-            settings;
-        }
+        (lib.recursiveUpdate {
+            users.users.notifyuser = {};
+            services.fleetHub = {
+              enable = true;
+              vertexCredentialsFile = "/run/secrets/test-vertex.json";
+              vertexProject = "test-proj";
+              allowedModelsJson = mockModelsJson;
+              workersJson = mockWorkersJson;
+              allowedClientUids = [1000];
+              package = runtime;
+            };
+          }
+          settings)
       ];
     }).config;
 
@@ -828,8 +826,23 @@
           "services.${module}: ${test.message}"
         ]) (builtins.attrNames fields);
     orchestrator = evalOrchestrator {};
+    orchestratorService = orchestrator.systemd.services.fleet-orchestrator.serviceConfig or {};
+    worldAccessibleOrchestrator = evalOrchestrator {socketMode = "0666";};
     fv = evalFvVerifier {};
     fvService = fv.systemd.services.fleet-fv-verifier.serviceConfig or {};
+    checkFvHardening = enableKvm: privateDevices: let
+      cfg = evalFvVerifier {inherit enableKvm;};
+      label = "fleet-fv-verifier service (enableKvm=${lib.boolToString enableKvm})";
+    in
+      checkFailedAssertions label cfg []
+      ++ requireFields label {
+        PrivateDevices = privateDevices;
+        ProtectKernelLogs = true;
+        ProtectClock = true;
+        ProtectHostname = true;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
+      } (cfg.systemd.services.fleet-fv-verifier.serviceConfig or {});
   in
     checkFailedAssertions "Stage 4 standalone services disabled" off []
     ++ lib.concatMap checkDisabled ["fleet-orchestrator" "fleet-fv-verifier"]
@@ -845,10 +858,22 @@
       RuntimeDirectory = "fleet-orchestrator";
       RuntimeDirectoryMode = "0750";
       NoNewPrivileges = true;
+      PrivateNetwork = true;
       ProtectSystem = "strict";
+      ProtectKernelLogs = true;
+      ProtectClock = true;
+      ProtectHostname = true;
+      ProtectProc = "invisible";
+      ProcSubset = "pid";
       RestrictAddressFamilies = ["AF_UNIX"];
       MemoryDenyWriteExecute = true;
-    } (orchestrator.systemd.services.fleet-orchestrator.serviceConfig or {})
+    }
+    orchestratorService
+    ++ lib.optional (!lib.any (filter: builtins.isString filter && lib.trim filter != "") (lib.toList (orchestratorService.SystemCallFilter or [])))
+    "fleet-orchestrator service: SystemCallFilter is missing or empty"
+    # Force only the option; a failed service assertion does not count as a type rejection.
+    ++ lib.optional (!rejects worldAccessibleOrchestrator.services.fleetOrchestrator.socketMode)
+    "services.fleetOrchestrator.socketMode accepts world-accessible value 0666"
     ++ checkInvalid "fleetOrchestrator" evalOrchestrator {
       allowedClientUids = {
         value = [];
@@ -879,6 +904,8 @@
       RuntimeDirectoryMode = "0750";
     }
     fvService
+    ++ checkFvHardening true false
+    ++ checkFvHardening false true
     ++ lib.concatMap (dir:
       lib.optional (!(lib.elem "fleet-fv-verifier/${dir}" (fvService.StateDirectory or [])))
       "fleet-fv-verifier: StateDirectory does not include fleet-fv-verifier/${dir}") ["state" "work" "inputs"]
@@ -899,7 +926,23 @@
         value = "/var/lib/fleet-fv-verifier-other/inputs";
         message = "inputParentAnchor must be inside /var/lib/fleet-fv-verifier/.";
       };
-    };
+    }
+    ++ lib.concatMap ({
+      missing,
+      vmArgs,
+    }:
+      checkFailedAssertions "fleet-fv-verifier vmArgs missing ${missing}" (evalFvVerifier {inherit vmArgs;}) [
+        "services.fleetFvVerifier: vmArgs must contain the {input_dir} and {output_block} placeholders."
+      ]) [
+      {
+        missing = "{input_dir}";
+        vmArgs = ["-drive" "file={output_block}"];
+      }
+      {
+        missing = "{output_block}";
+        vmArgs = ["-drive" "file={input_dir}/fixture image,readonly=on"];
+      }
+    ];
 
   mockDecisionAuthPackage = pkgs.writeShellScriptBin "fleet-decision-auth" "exit 1";
   decisionAuthConfigPath = "/etc/fleet-hub/decision-auth.json";
@@ -1023,16 +1066,17 @@
     invalidPaths;
 
   stage3BHubViolations = let
-    pins = enableArtifacts: enablePersistentPins:
+    pins = enableArtifacts: enablePersistentPins: overrides:
       evalRecycler {
-        fleetHub = {inherit enableArtifacts enablePersistentPins;};
+        fleetHub = {inherit enableArtifacts enablePersistentPins;} // overrides;
         fleetGitService = {
           enable = enableArtifacts;
           package = mockFleetRuntime;
         };
       };
-    pinsOn = pins true true;
-    pinsOff = pins true false;
+    pinsOn = pins true true {};
+    pinsOff = pins true false {};
+    pinsCustom = pins true true {maxPinBytes = 104857600;};
     tmpfsMounts = builtins.filter (mount: (mount.type or null) == "tmpfs") pinsOn.systemd.mounts;
     coversPins = mount: let
       path = mount.where or null;
@@ -1056,16 +1100,20 @@
   in
     checkFailedAssertions "hub persistent pins enabled" pinsOn []
     ++ checkPersistentPins "hub persistent pins enabled" pinsOn
+    ++ requireFields "services.fleetHub default options" {maxPinBytes = 536870912;} pinsOn.services.fleetHub
+    ++ requireFields "hub persistent pins default environment" {FLEET_MAX_PIN_BYTES = "536870912";} (hubEnvironment pinsOn)
+    ++ checkFailedAssertions "hub persistent pins with custom maxPinBytes" pinsCustom []
+    ++ requireFields "hub persistent pins custom environment" {FLEET_MAX_PIN_BYTES = "104857600";} (hubEnvironment pinsCustom)
     ++ requireFields "hub artifact staging environment" {FLEET_ARTIFACT_DIR = artifactPath;} (hubEnvironment pinsOn)
     ++ lib.optional (!lib.any (mount: (mount.where or null) == artifactPath) tmpfsMounts)
     "hub persistent pins enabled: artifact tmpfs is not mounted at ${artifactPath}"
     ++ lib.optional (lib.any coversPins tmpfsMounts)
     "hub persistent pins enabled: ${pinPath} is covered by a tmpfs mount"
-    ++ checkFailedAssertions "hub persistent pins enabled without artifacts" (pins false true) [
+    ++ checkFailedAssertions "hub persistent pins enabled without artifacts" (pins false true {}) [
       "services.fleetHub: enablePersistentPins requires enableArtifacts = true."
     ]
     ++ checkFailedAssertions "hub persistent pins disabled with artifacts" pinsOff []
-    ++ omitHubEnvironment "hub persistent pins disabled with artifacts" pinsOff ["FLEET_PIN_DIR"]
+    ++ omitHubEnvironment "hub persistent pins disabled with artifacts" pinsOff ["FLEET_PIN_DIR" "FLEET_MAX_PIN_BYTES"]
     ++ lib.optional (lib.elem pinStateDirectory (hubStateDirectories pinsOff))
     "hub persistent pins disabled with artifacts: StateDirectory unexpectedly includes ${pinStateDirectory}"
     ++ checkFailedAssertions "hub decision auth enabled" authOn []
@@ -1086,24 +1134,32 @@
   stage4HubExec = cfg: cfg.systemd.services.fleet-hub.serviceConfig.ExecStart;
   hubOrchestratorLauncher = stage4HubExec (hubOrchestratorFixture ["fleet-orchestrator"]);
   stage4HubViolations = let
-    fvOptions = {
-      enable = true;
-      socketPath = "/run/fleet-fv-verifier/fixture.sock";
-      sourceId = "fixture-verifier";
+    hubWithFv = {
+      enableArtifacts ? true,
+      enableVerifier ? true,
+      declareVerifierGroup ? true,
+      socketPath ? "/run/fleet-fv-verifier/fixture.sock",
+    }:
+      evalRecyclerConfigWith pkgs mockFleetRuntime ({
+          services.fleetHub = {
+            inherit enableArtifacts;
+            fvVerifier = {
+              enable = enableVerifier;
+              inherit socketPath;
+              sourceId = "fixture-verifier";
+            };
+          };
+          services.fleetGitService = {
+            enable = enableArtifacts;
+            package = mockFleetRuntime;
+          };
+        }
+        // lib.optionalAttrs declareVerifierGroup {users.groups.fleet-fv-verifier = {};});
+    fvOn = hubWithFv {};
+    fvOff = hubWithFv {
+      enableVerifier = false;
+      declareVerifierGroup = false;
     };
-    hubWithFv = artifacts: enabled:
-      evalRecycler {
-        fleetHub = {
-          enableArtifacts = artifacts;
-          fvVerifier = fvOptions // {enable = enabled;};
-        };
-        fleetGitService = {
-          enable = artifacts;
-          package = mockFleetRuntime;
-        };
-      };
-    fvOn = hubWithFv true true;
-    fvOff = hubWithFv true false;
     hubGroups = cfg: cfg.systemd.services.fleet-hub.serviceConfig.SupplementaryGroups or [];
     fvEnv = {
       FLEET_FV_VERIFIER_SOCKET = "/run/fleet-fv-verifier/fixture.sock";
@@ -1148,9 +1204,16 @@
     ++ omitHubEnvironment "hub FV verifier disabled" fvOff (builtins.attrNames fvEnv)
     ++ lib.optional (lib.elem "fleet-fv-verifier" (hubGroups fvOff))
     "hub FV verifier disabled: unexpectedly has supplementary group fleet-fv-verifier"
-    ++ checkFailedAssertions "hub FV verifier enabled without artifacts" (hubWithFv false true) [
+    ++ checkFailedAssertions "hub FV verifier enabled without artifacts" (hubWithFv {enableArtifacts = false;}) [
       "services.fleetHub: fvVerifier.enable requires enableArtifacts = true."
     ]
+    ++ checkFailedAssertions "hub FV verifier enabled without its group" (hubWithFv {declareVerifierGroup = false;}) [
+      "services.fleetHub: fvVerifier.enable requires the fleet-fv-verifier group (enable services.fleetFvVerifier or declare users.groups.fleet-fv-verifier)."
+    ]
+    ++ lib.concatMap (socketPath:
+      checkFailedAssertions "hub FV verifier socket outside runtime directory: ${socketPath}" (hubWithFv {inherit socketPath;}) [
+        "services.fleetHub: fvVerifier.socketPath must be inside /run/fleet-fv-verifier/."
+      ]) ["/tmp/helper.sock" "/run/fleet-fv-verifier-other/helper.sock"]
     ++ lib.concatMap rejectWritableDir ["/var/lib/fleet-hub-guard" "/run/fleet-hub"];
 
   linux = {

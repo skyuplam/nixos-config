@@ -496,6 +496,16 @@ in {
 
     enablePersistentPins = lib.mkEnableOption "persistent goal bundle pin directory (FLEET_PIN_DIR) outside the artifact tmpfs";
 
+    maxPinBytes = mkOption {
+      type = types.ints.positive;
+      default = 536870912;
+      description = ''
+        Cap in bytes on the pin files in `FLEET_PIN_DIR`
+        (`FLEET_MAX_PIN_BYTES`, default 512 MiB). Only used with
+        `enablePersistentPins`.
+      '';
+    };
+
     restoreEpochGuard = mkOption {
       type = types.submodule {
         options = {
@@ -728,6 +738,15 @@ in {
         message = "services.fleetHub: fvVerifier.enable requires enableArtifacts = true.";
       }
       {
+        assertion = !cfg.fvVerifier.enable || lib.hasPrefix "/run/fleet-fv-verifier/" cfg.fvVerifier.socketPath;
+        message = "services.fleetHub: fvVerifier.socketPath must be inside /run/fleet-fv-verifier/.";
+      }
+      {
+        # The unit joins this group; without it systemd fails only at start.
+        assertion = !cfg.fvVerifier.enable || (config.users.groups ? fleet-fv-verifier);
+        message = "services.fleetHub: fvVerifier.enable requires the fleet-fv-verifier group (enable services.fleetFvVerifier or declare users.groups.fleet-fv-verifier).";
+      }
+      {
         assertion = !cfg.enableArtifacts || (config.services.fleetGitService.enable or false);
         message = "services.fleetHub: enableArtifacts = true requires services.fleetGitService.enable = true.";
       }
@@ -934,6 +953,7 @@ in {
         }
         // lib.optionalAttrs cfg.enablePersistentPins {
           FLEET_PIN_DIR = "${hubStateDir}/pins";
+          FLEET_MAX_PIN_BYTES = toString cfg.maxPinBytes;
         }
         // lib.optionalAttrs cfg.restoreEpochGuard.enable {
           FLEET_RESTORE_EPOCH_FILE = cfg.restoreEpochGuard.restoreEpochFile;

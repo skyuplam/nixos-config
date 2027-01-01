@@ -129,6 +129,12 @@ in {
         message = "services.fleetFvVerifier: vmProgram must be set.";
       }
       {
+        assertion =
+          lib.any (arg: lib.hasInfix "{input_dir}" arg) cfg.vmArgs
+          && lib.any (arg: lib.hasInfix "{output_block}" arg) cfg.vmArgs;
+        message = "services.fleetFvVerifier: vmArgs must contain the {input_dir} and {output_block} placeholders.";
+      }
+      {
         assertion = lib.hasPrefix "${runtimeDir}/" cfg.socketPath;
         message = "services.fleetFvVerifier: socketPath must be inside ${runtimeDir}/.";
       }
@@ -164,16 +170,28 @@ in {
         RestrictSUIDSGID = true;
         PrivateTmp = true;
         PrivateNetwork = true;
+        # `/dev/kvm` must stay visible to the VM.
+        PrivateDevices = !cfg.enableKvm;
         ProtectSystem = "strict";
         ProtectHome = true;
         ProtectKernelTunables = true;
         ProtectKernelModules = true;
+        ProtectKernelLogs = true;
         ProtectControlGroups = true;
+        ProtectClock = true;
+        ProtectHostname = true;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
         RestrictAddressFamilies = ["AF_UNIX"];
         RestrictNamespaces = true;
         LockPersonality = true;
         RestrictRealtime = true;
         SystemCallArchitectures = "native";
+        # No `MemoryDenyWriteExecute` and no `SystemCallFilter` with
+        # `~@privileged`/`~@raw-io`, because this unit launches QEMU/KVM: guest
+        # memory mappings and generated code may need writable and executable
+        # pages, and the filter may block calls the VM makes around KVM ioctls
+        # and guest memory. Test in a real KVM VM before tightening further.
         UMask = "0077";
         DevicePolicy = "closed";
         DeviceAllow = lib.optional cfg.enableKvm "/dev/kvm rw";
