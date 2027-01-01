@@ -23,6 +23,8 @@ in {
     "darwinWorkspaceTools"
     "multiwireProxy"
     "linuxWorker2"
+    "decisionRecords"
+    "persistentPins"
   ];
   capabilityNames = [
     "llmProxy"

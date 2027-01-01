@@ -62,6 +62,7 @@
   hubSocket = "/run/fleet-hub/control.sock";
   hubStateDir = "/var/lib/fleet-hub";
   hubArtifactDir = "${hubStateDir}/artifacts";
+  outsideHubStateDir = path: path != hubStateDir && !(lib.hasPrefix "${hubStateDir}/" path);
 
   # Operator grants as data for jq; never interpolated into the shell script.
   operatorRepoGrantsFile = pkgs.writeText "fleet-operator-repo-grants.json" (builtins.toJSON cfg.operatorRepoGrants);
@@ -447,6 +448,42 @@ in {
       '';
     };
 
+    enablePersistentPins = lib.mkEnableOption "persistent goal bundle pin directory (FLEET_PIN_DIR) outside the artifact tmpfs";
+
+    decisionAuth = mkOption {
+      type = types.submodule {
+        options = {
+          enable = lib.mkEnableOption "native Rust FIDO2 + ML-DSA-65 decision verification and external restore-epoch guard";
+
+          package = mkOption {
+            type = types.nullOr types.package;
+            default = null;
+            description = "pi-config `fleet-decision-auth` package (`bin/fleet-decision-auth`).";
+          };
+
+          configPath = mkOption {
+            type = types.nullOr absPathType;
+            default = null;
+            description = "Absolute path to root-owned decision verifier config JSON (`FLEET_DECISION_AUTH_CONFIG`).";
+          };
+
+          restoreEpochFile = mkOption {
+            type = absPathType;
+            default = "/etc/fleet-hub/restore-epoch";
+            description = "Absolute path to root-only writable restore-epoch file (`FLEET_RESTORE_EPOCH_FILE`), kept outside `/var/lib/fleet-hub`.";
+          };
+
+          highWaterFile = mkOption {
+            type = absPathType;
+            default = "/var/lib/fleet-hub-guard/high-water";
+            description = "Absolute path to hub-writable high-water file (`FLEET_HIGH_WATER_FILE`), kept outside `/var/lib/fleet-hub`.";
+          };
+        };
+      };
+      default = {};
+      description = "Decision record verification and restore-epoch guard for `fleet-hub`.";
+    };
+
     enableDarwinProxy = lib.mkEnableOption "grant fleet-hub group access to /run/fleet-darwin-vm (sandboxvm-fleet-darwin.service)";
 
     darwinExpectedWorkerPublicKey = mkOption {
@@ -555,6 +592,34 @@ in {
       {
         assertion = cfg.inputBundleRoot == null || cfg.enableArtifacts;
         message = "services.fleetHub: inputBundleRoot requires enableArtifacts = true.";
+      }
+      {
+        assertion = !cfg.enablePersistentPins || cfg.enableArtifacts;
+        message = "services.fleetHub: enablePersistentPins requires enableArtifacts = true.";
+      }
+      {
+        assertion = !cfg.decisionAuth.enable || cfg.decisionAuth.package != null;
+        message = "services.fleetHub: decisionAuth.enable requires decisionAuth.package.";
+      }
+      {
+        assertion = !cfg.decisionAuth.enable || cfg.decisionAuth.configPath != null;
+        message = "services.fleetHub: decisionAuth.enable requires decisionAuth.configPath.";
+      }
+      {
+        assertion = !cfg.decisionAuth.enable || cfg.decisionAuth.restoreEpochFile != cfg.decisionAuth.highWaterFile;
+        message = "services.fleetHub: decisionAuth.restoreEpochFile and decisionAuth.highWaterFile must differ.";
+      }
+      {
+        assertion = !cfg.decisionAuth.enable || outsideHubStateDir cfg.decisionAuth.restoreEpochFile;
+        message = "services.fleetHub: decisionAuth.restoreEpochFile must be outside ${hubStateDir}.";
+      }
+      {
+        assertion = !cfg.decisionAuth.enable || outsideHubStateDir cfg.decisionAuth.highWaterFile;
+        message = "services.fleetHub: decisionAuth.highWaterFile must be outside ${hubStateDir}.";
+      }
+      {
+        assertion = !cfg.decisionAuth.enable || cfg.decisionAuth.configPath == null || outsideHubStateDir cfg.decisionAuth.configPath;
+        message = "services.fleetHub: decisionAuth.configPath must be outside ${hubStateDir}.";
       }
       {
         assertion = !cfg.enableArtifacts || (config.services.fleetGitService.enable or false);
@@ -760,6 +825,15 @@ in {
           FLEET_ARTIFACT_DIR = hubArtifactDir;
           FLEET_GIT_SERVICE_SOCKET = config.services.fleetGitService.socketPath;
         }
+        // lib.optionalAttrs cfg.enablePersistentPins {
+          FLEET_PIN_DIR = "${hubStateDir}/pins";
+        }
+        // lib.optionalAttrs cfg.decisionAuth.enable {
+          FLEET_DECISION_AUTH_BIN = "${cfg.decisionAuth.package}/bin/fleet-decision-auth";
+          FLEET_DECISION_AUTH_CONFIG = cfg.decisionAuth.configPath;
+          FLEET_RESTORE_EPOCH_FILE = cfg.decisionAuth.restoreEpochFile;
+          FLEET_HIGH_WATER_FILE = cfg.decisionAuth.highWaterFile;
+        }
         // lib.optionalAttrs (cfg.inputBundleRoot != null) {
           FLEET_INPUT_BUNDLE_ROOT = cfg.inputBundleRoot;
         }
@@ -790,10 +864,16 @@ in {
             ++ lib.optional cfg.enableDarwinProxy "fleet-hub-darwin";
           # PID 1 creates/chowns the artifacts dir (the tmpfs mount root) to
           # fleet-hub:fleet-hub 0700 before the unprivileged hub starts.
-          StateDirectory = ["fleet-hub" "fleet-hub/receipts"] ++ lib.optional cfg.enableArtifacts "fleet-hub/artifacts";
+          StateDirectory =
+            ["fleet-hub" "fleet-hub/receipts"]
+            ++ lib.optional cfg.enableArtifacts "fleet-hub/artifacts"
+            ++ lib.optional cfg.enablePersistentPins "fleet-hub/pins"
+            ++ lib.optional (cfg.decisionAuth.enable && lib.hasPrefix "/var/lib/fleet-hub-guard/" cfg.decisionAuth.highWaterFile) "fleet-hub-guard";
           StateDirectoryMode = "0700";
           ReadWritePaths = lib.optional cfg.enableArtifacts hubArtifactDir;
-          ReadOnlyPaths = lib.optional (cfg.inputBundleRoot != null) cfg.inputBundleRoot;
+          ReadOnlyPaths =
+            lib.optional (cfg.inputBundleRoot != null) cfg.inputBundleRoot
+            ++ lib.optionals cfg.decisionAuth.enable [cfg.decisionAuth.configPath cfg.decisionAuth.restoreEpochFile];
           # Resource bounds for the hub and its `ssh` subprocesses.
           MemoryMax = cfg.hubMemoryMax;
           CPUQuota = cfg.hubCpuQuota;

@@ -22,6 +22,8 @@
   enableFleetDarwinTools = config.fleet.host.darwinWorkspaceTools;
   enableFleetMultiwireProxy = config.fleet.host.multiwireProxy;
   enableFleetLinuxWorker2 = config.fleet.host.linuxWorker2;
+  enableFleetDecisionRecords = config.fleet.host.decisionRecords;
+  enableFleetPersistentPins = config.fleet.host.persistentPins;
 
   # `repoId` to host directory, from the private input so that no local path is
   # checked in here.
@@ -129,6 +131,10 @@
     export FLEET_OPERATOR_USER=fleet-operator
     exec ${fleetCli}/bin/fleet "$@"
   '';
+
+  # Only read while `decisionRecords` is on; the assertions reject a missing one.
+  fleetDecisionAuthPkg = inputs.pi-config.packages.${pkgs.stdenv.hostPlatform.system}.fleet-decision-auth or null;
+  fleetDecisionAuthConfig = inputs.nix-secrets.fleetDecisionAuthConfig or null;
 
   ed25519KeyData = import ../lib/ed25519.nix;
   # `llmProxy` also stands for the hub's platform binding and the reviewed
@@ -415,6 +421,21 @@ in {
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
     linuxWorker2 = lib.mkDefault false;
+
+    # Decision verification (FIDO2 + ML-DSA-65) and the restore-epoch guard on
+    # the hub. Needs a pi-config input with `decisionRecords` support and the
+    # `fleet-decision-auth` package, `fleetDecisionAuthConfig` in nix-secrets
+    # (the path of the root-owned verifier config) and the root-owned
+    # `/etc/fleet-hub/restore-epoch` file on this host.
+    # Enable: drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild.
+    decisionRecords = lib.mkDefault false;
+
+    # Goal bundle pins kept outside the artifact tmpfs. Needs `artifacts` and a
+    # pi-config input with `persistentPins` support.
+    # Enable: drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild.
+    persistentPins = lib.mkDefault false;
   };
 
   # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.
@@ -564,6 +585,26 @@ in {
       {
         assertion = piCompat.multiwireProxy;
         message = "amd-ws: enableFleetMultiwireProxy needs a pi-config input with multiwireProxy support.";
+      }
+    ]
+    ++ lib.optionals enableFleetPersistentPins [
+      {
+        assertion = piCompat.persistentPins;
+        message = "amd-ws: enableFleetPersistentPins needs a pi-config input with persistentPins support.";
+      }
+      {
+        assertion = enableFleetArtifacts;
+        message = "amd-ws: enableFleetPersistentPins needs enableFleetArtifacts.";
+      }
+    ]
+    ++ lib.optionals enableFleetDecisionRecords [
+      {
+        assertion = piCompat.decisionRecords;
+        message = "amd-ws: enableFleetDecisionRecords needs a pi-config input with decisionRecords support.";
+      }
+      {
+        assertion = fleetDecisionAuthPkg != null;
+        message = "amd-ws: enableFleetDecisionRecords needs a pi-config input with the fleet-decision-auth package.";
       }
     ]
     ++ lib.optionals enableFleetTlamini [
@@ -829,6 +870,12 @@ in {
     operatorUids = [];
 
     enableArtifacts = enableFleetArtifacts;
+    enablePersistentPins = enableFleetPersistentPins;
+    decisionAuth = lib.mkIf enableFleetDecisionRecords {
+      enable = true;
+      package = fleetDecisionAuthPkg;
+      configPath = lib.mkDefault fleetDecisionAuthConfig;
+    };
 
     operatorRepoGrants = lib.optionals (enableFleetArtifacts && fleetRepos != {}) [
       {

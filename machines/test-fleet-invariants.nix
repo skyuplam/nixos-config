@@ -23,6 +23,7 @@
     systemd = {
       package = option types.package pkgs.systemd;
       services = attrsOption;
+      slices = attrsOption;
       sockets = attrsOption;
       timers = attrsOption;
       mounts = listOption types.anything;
@@ -274,6 +275,8 @@
   serviceSwitches = [
     ["services" "fleetHub" "enable"]
     ["services" "fleetHub" "enableArtifacts"]
+    ["services" "fleetHub" "enablePersistentPins"]
+    ["services" "fleetHub" "decisionAuth" "enable"]
     ["services" "fleetRecycler" "enable"]
     ["services" "fleetRecycler" "windows" "enable"]
     ["services" "fleetGitService" "enable"]
@@ -686,7 +689,7 @@
       "expected only this failed guest assertion: ${message}")
     invalidVms;
 
-  # Evaluate the public hub/recycler options and their generated service
+  # Evaluate the public hub, Git and recycler options and generated service
   # configuration without realizing the runtime package or loading host secrets.
   evalRecycler = evalRecyclerWith pkgs mockFleetRuntime;
   evalRecyclerWith = testPkgs: runtime: settings:
@@ -697,6 +700,7 @@
       };
       modules = [
         ../modules/services/fleet-recycler.nix
+        ../modules/services/fleet-git-service.nix
         darwinProxyPath
         commonStubs
         {
@@ -726,6 +730,121 @@
         }
       ];
     }).config;
+
+  mockDecisionAuthPackage = pkgs.writeShellScriptBin "fleet-decision-auth" "exit 1";
+  decisionAuthConfigPath = "/etc/fleet-hub/decision-auth.json";
+  restoreEpochPath = "/etc/fleet-hub/restore-epoch";
+  highWaterPath = "/var/lib/fleet-hub-guard/high-water";
+  decisionAuthEnv = {
+    FLEET_DECISION_AUTH_BIN = "${mockDecisionAuthPackage}/bin/fleet-decision-auth";
+    FLEET_DECISION_AUTH_CONFIG = decisionAuthConfigPath;
+    FLEET_RESTORE_EPOCH_FILE = restoreEpochPath;
+    FLEET_HIGH_WATER_FILE = highWaterPath;
+  };
+  pinStateDirectory = "fleet-hub/pins";
+  pinPath = "/var/lib/fleet-hub/pins";
+  artifactPath = "/var/lib/fleet-hub/artifacts";
+  hubEnvironment = cfg: cfg.systemd.services.fleet-hub.environment or {};
+  hubStateDirectories = cfg: cfg.systemd.services.fleet-hub.serviceConfig.StateDirectory or [];
+  omitHubEnvironment = label: cfg: keys:
+    map (key: "${label}: unexpectedly exports ${key}")
+    (builtins.filter (key: builtins.hasAttr key (hubEnvironment cfg)) keys);
+  checkFailedAssertions = label: cfg: expected: let
+    actual = failedAssertions cfg;
+  in
+    lib.optional (actual != expected)
+    "${label}: expected failed assertions ${builtins.toJSON expected}, got ${builtins.toJSON actual}";
+  checkPersistentPins = label: cfg:
+    requireFields "${label} environment" {FLEET_PIN_DIR = pinPath;} (hubEnvironment cfg)
+    ++ lib.optional (!lib.elem pinStateDirectory (hubStateDirectories cfg))
+    "${label}: StateDirectory is missing ${pinStateDirectory}";
+  checkDecisionAuth = label: cfg: let
+    readOnlyPaths = cfg.systemd.services.fleet-hub.serviceConfig.ReadOnlyPaths or [];
+  in
+    requireFields "${label} environment" decisionAuthEnv (hubEnvironment cfg)
+    ++ lib.optional (!lib.elem "fleet-hub-guard" (hubStateDirectories cfg))
+    "${label}: StateDirectory is missing fleet-hub-guard"
+    ++ map (file: "${label}: ReadOnlyPaths is missing ${file}")
+    (builtins.filter (file: !lib.elem file readOnlyPaths) [decisionAuthConfigPath restoreEpochPath]);
+
+  stage3BHubViolations = let
+    pins = enableArtifacts: enablePersistentPins:
+      evalRecycler {
+        fleetHub = {inherit enableArtifacts enablePersistentPins;};
+        fleetGitService = {
+          enable = enableArtifacts;
+          package = mockFleetRuntime;
+        };
+      };
+    pinsOn = pins true true;
+    pinsOff = pins true false;
+    tmpfsMounts = builtins.filter (mount: (mount.type or null) == "tmpfs") pinsOn.systemd.mounts;
+    coversPins = mount: let
+      path = mount.where or null;
+    in
+      path != null && lib.hasPrefix "${lib.removeSuffix "/" path}/" "${pinPath}/";
+    auth = overrides:
+      evalRecycler {
+        fleetHub.decisionAuth =
+          {
+            enable = true;
+            package = mockDecisionAuthPackage;
+            configPath = decisionAuthConfigPath;
+          }
+          // overrides;
+      };
+    authOn = auth {};
+    invalidAuth = [
+      {
+        overrides.package = null;
+        message = "decisionAuth.enable requires decisionAuth.package.";
+      }
+      {
+        overrides.configPath = null;
+        message = "decisionAuth.enable requires decisionAuth.configPath.";
+      }
+      {
+        overrides.restoreEpochFile = highWaterPath;
+        message = "decisionAuth.restoreEpochFile and decisionAuth.highWaterFile must differ.";
+      }
+      {
+        overrides.restoreEpochFile = "/var/lib/fleet-hub/restore-epoch";
+        message = "decisionAuth.restoreEpochFile must be outside /var/lib/fleet-hub.";
+      }
+      {
+        overrides.highWaterFile = "/var/lib/fleet-hub/high-water";
+        message = "decisionAuth.highWaterFile must be outside /var/lib/fleet-hub.";
+      }
+      {
+        overrides.configPath = "/var/lib/fleet-hub/decision-auth.json";
+        message = "decisionAuth.configPath must be outside /var/lib/fleet-hub.";
+      }
+    ];
+  in
+    checkFailedAssertions "hub persistent pins enabled" pinsOn []
+    ++ checkPersistentPins "hub persistent pins enabled" pinsOn
+    ++ requireFields "hub artifact staging environment" {FLEET_ARTIFACT_DIR = artifactPath;} (hubEnvironment pinsOn)
+    ++ lib.optional (!lib.any (mount: (mount.where or null) == artifactPath) tmpfsMounts)
+    "hub persistent pins enabled: artifact tmpfs is not mounted at ${artifactPath}"
+    ++ lib.optional (lib.any coversPins tmpfsMounts)
+    "hub persistent pins enabled: ${pinPath} is covered by a tmpfs mount"
+    ++ checkFailedAssertions "hub persistent pins enabled without artifacts" (pins false true) [
+      "services.fleetHub: enablePersistentPins requires enableArtifacts = true."
+    ]
+    ++ checkFailedAssertions "hub persistent pins disabled with artifacts" pinsOff []
+    ++ omitHubEnvironment "hub persistent pins disabled with artifacts" pinsOff ["FLEET_PIN_DIR"]
+    ++ lib.optional (lib.elem pinStateDirectory (hubStateDirectories pinsOff))
+    "hub persistent pins disabled with artifacts: StateDirectory unexpectedly includes ${pinStateDirectory}"
+    ++ checkFailedAssertions "hub decision auth enabled" authOn []
+    ++ checkDecisionAuth "hub decision auth enabled" authOn
+    ++ lib.concatMap ({
+      overrides,
+      message,
+    }:
+      checkFailedAssertions "hub decision auth invalid ${lib.concatStringsSep ", " (builtins.attrNames overrides)}"
+      (auth overrides) ["services.fleetHub: ${message}"])
+    invalidAuth;
+
   linux = {
     enable = true;
     workerId = "fleet-linux";
@@ -1405,6 +1524,8 @@
     hostDefaults ? {},
     checkedInHostOptions ? [],
     capabilitiesOverride ? {},
+    piPackages ? {},
+    secretOverrides ? {},
     provisioned ? true,
     windowsOverrides ? {},
     darwinVm ? null,
@@ -1428,7 +1549,8 @@
                   fleet-runtime = pkgs.hello;
                   fleet-git-service = pkgs.hello;
                 }
-                // lib.optionalAttrs (sandboxVmInputs != null) {lean-toolchain = pkgs.hello;};
+                // lib.optionalAttrs (sandboxVmInputs != null) {lean-toolchain = pkgs.hello;}
+                // piPackages;
             };
           microvm.nixosModules.host = {};
           nix-secrets =
@@ -1458,7 +1580,8 @@
               if sandboxVmInputs == null
               then {}
               else sandboxVmInputs
-            );
+            )
+            // secretOverrides;
         };
       };
       modules = [
@@ -1615,6 +1738,60 @@
     ]
     ++ checkAssertions "amd-ws multiwire proxy opted in" optedIn []
     ++ checkModels "amd-ws multiwire proxy opted in" optedIn certifiedModels;
+  amdWsStage3BViolations = let
+    defaultSwitches = {
+      persistentPins = false;
+      decisionRecords = false;
+    };
+    fixture = {
+      hostOpinion ? {},
+      capabilitiesOverride ? {},
+      artifacts ? true,
+    }:
+      evalAmdWs {
+        # Evaluate the host's real defaults unless a normal host option overrides them.
+        checkedInHostOptions = builtins.attrNames defaultSwitches;
+        hostOverrides = {inherit artifacts;};
+        inherit hostOpinion;
+        capabilitiesOverride =
+          {
+            persistentPins = true;
+            decisionRecords = true;
+          }
+          // capabilitiesOverride;
+        piPackages.fleet-decision-auth = mockDecisionAuthPackage;
+        secretOverrides.fleetDecisionAuthConfig = decisionAuthConfigPath;
+      };
+    defaults = fixture {};
+    pinsUnsupported = fixture {
+      hostOpinion.persistentPins = true;
+      capabilitiesOverride.persistentPins = false;
+    };
+    pinsOn = fixture {hostOpinion.persistentPins = true;};
+    authArgs = {
+      hostOpinion.decisionRecords = true;
+      artifacts = false;
+    };
+    authUnsupported = fixture (authArgs // {capabilitiesOverride.decisionRecords = false;});
+    authOn = fixture authArgs;
+    authKeys = builtins.attrNames decisionAuthEnv;
+  in
+    checkFailedAssertions "amd-ws Stage 3B defaults" defaults []
+    ++ requireFields "amd-ws Stage 3B defaults" defaultSwitches defaults.fleet.host
+    ++ omitHubEnvironment "amd-ws Stage 3B defaults" defaults (["FLEET_PIN_DIR"] ++ authKeys)
+    ++ checkFailedAssertions "amd-ws persistent pins without input support" pinsUnsupported [
+      "amd-ws: enableFleetPersistentPins needs a pi-config input with persistentPins support."
+    ]
+    ++ checkFailedAssertions "amd-ws persistent pins opt-in" pinsOn []
+    ++ checkPersistentPins "amd-ws persistent pins opt-in" pinsOn
+    ++ omitHubEnvironment "amd-ws persistent pins opt-in" pinsOn authKeys
+    ++ checkFailedAssertions "amd-ws decision records without input support" authUnsupported [
+      "amd-ws: enableFleetDecisionRecords needs a pi-config input with decisionRecords support."
+    ]
+    ++ checkFailedAssertions "amd-ws decision records opt-in" authOn []
+    ++ checkDecisionAuth "amd-ws decision records opt-in" authOn
+    ++ omitHubEnvironment "amd-ws decision records opt-in" authOn ["FLEET_PIN_DIR"];
+
   # The Windows behavior matrix opts into Linux recycling as a prerequisite.
   evalAmdWsWindows = args:
     evalAmdWs (args
@@ -3070,6 +3247,8 @@
     ++ darwinCapabilityViolations
     ++ windowsToolsCapabilityViolations
     ++ defaultViolations
+    ++ stage3BHubViolations
+    ++ amdWsStage3BViolations
     ++ amdWsProxyPolicyViolations
     ++ amdWsMultiwireProxyViolations
     ++ amdWsLinuxWorker2Violations
