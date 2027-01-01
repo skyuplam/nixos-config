@@ -2020,7 +2020,7 @@ config_state() {
   jq -e --argjson w "$w" --argjson r "$r" --argjson c "$c" --argjson old "$old" '
     def enabled($n; $v): if $n == 1 then [$v] else [] end;
     .toggleValues == {host:{artifacts:false,autoRecycle:false,autoRoute:false,copilot:($c == 1),darwinWorker:false,
-      darwinWorkspaceTools:false,tlamini:($r == 1),windowsWorker:false,windowsWorkspaceTools:false,workspaceTools:false},worker:($w == 1)} and
+      darwinWorkspaceTools:false,multiwireProxy:false,tlamini:($r == 1),windowsWorker:false,windowsWorkspaceTools:false,workspaceTools:false},worker:($w == 1)} and
     (.errors | length) == (if $old then $r + $c else 0 end) and
     (.macErrors | length) == (if $old then $w else 0 end) and
     .recycleEnabled == false and .recyclerPresent == false and .restartHelperPresent == false and

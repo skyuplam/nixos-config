@@ -283,6 +283,8 @@
   defaultViolations =
     lib.optional (builtins.attrNames defaults.fleet.host != lib.sort builtins.lessThan fleetHostOptionNames)
     "fleet.host option names differ from the Fleet registry"
+    ++ lib.optional (!(builtins.elem "multiwireProxy" fleetHostOptionNames))
+    "Fleet host registry is missing multiwireProxy"
     ++ lib.optional (defaults.fleet.host.windowsWorker != false) "fleet.host.windowsWorker does not default to false"
     ++ lib.optional ((defaults.fleet.host.windowsWorkspaceTools or null) != false)
     "fleet.host.windowsWorkspaceTools is missing or does not default to false"
@@ -1391,34 +1393,111 @@
         }
       ];
     }).config;
+  # Inspect the text passed to writeText, not the unrealized store file.
+  proxyPolicy = cfg:
+    builtins.fromJSON (builtins.unsafeDiscardStringContext cfg.services.fleetHub.allowedModelsJson.text);
+  proxyPolicyWiringViolations = label: cfg:
+    lib.optional ((cfg.systemd.services.fleet-llm-proxy.environment.FLEET_LLM_PROXY_POLICY or null)
+      != toString cfg.services.fleetHub.allowedModelsJson)
+    "${label}: proxy does not use the inspected policy file";
   amdWsProxyPolicyViolations = let
-    check = roleCeilings: taskCaps: let
-      cfg = evalAmdWs {capabilitiesOverride = {inherit roleCeilings;};};
-      label = "amd-ws proxy policy (roleCeilings = ${builtins.toJSON roleCeilings})";
-      policyFile = cfg.services.fleetHub.allowedModelsJson;
-      # Inspect the text passed to writeText, not the unrealized store file.
-      policy = builtins.fromJSON (builtins.unsafeDiscardStringContext policyFile.text);
+    check = roleCeilings: taskCaps: {
+      protocolV3,
+      maxContextChars,
+    }: let
+      cfg = evalAmdWs {capabilitiesOverride = {inherit roleCeilings protocolV3;};};
+      label = "amd-ws proxy policy (roleCeilings = ${builtins.toJSON roleCeilings}, protocolV3 = ${builtins.toJSON protocolV3})";
     in
       map (message: "${label} fixture failed an assertion: ${message}") (failedAssertions cfg)
-      ++ lib.optional ((cfg.systemd.services.fleet-llm-proxy.environment.FLEET_LLM_PROXY_POLICY or null) != toString policyFile)
-      "${label}: proxy does not use the inspected policy file"
+      ++ proxyPolicyWiringViolations label cfg
       ++ requireFields label ({
+          inherit maxContextChars;
           maxConcurrentStreams = 4;
-          maxContextChars = 400000;
         }
-        // taskCaps)
-      policy;
+        // taskCaps) (proxyPolicy cfg);
+    contextCases = [
+      {
+        protocolV3 = false;
+        maxContextChars = 400000;
+      }
+      {
+        protocolV3 = true;
+        maxContextChars = 524288;
+      }
+    ];
   in
-    check false {
+    lib.concatMap (check false {
       maxRequestsPerTask = 32;
       maxInputTokensPerTask = 200000;
       maxOutputTokensPerTask = 32768;
-    }
-    ++ check true {
+    })
+    contextCases
+    ++ lib.concatMap (check true {
       maxRequestsPerTask = 96;
       maxInputTokensPerTask = 4000000;
       maxOutputTokensPerTask = 128000;
-    };
+    })
+    contextCases;
+  amdWsMultiwireProxyViolations = let
+    fixture = copilot: multiwireProxy: supported:
+      evalAmdWs {
+        hostOverrides = {inherit copilot multiwireProxy;};
+        capabilitiesOverride = {
+          llmProxy = true;
+          multiwireProxy = supported;
+        };
+      };
+    vertex = map (modelId: {
+      provider = "anthropic-vertex";
+      inherit modelId;
+      # Vertex uses the implicit Anthropic wire and its own upstream ID field.
+      vertexModelId = modelId;
+      maxTokens = 8192;
+    }) ["claude-sonnet-5-5" "claude-opus-5-5"];
+    copilot = wireApi: modelIds:
+      map (modelId: {
+        provider = "github-copilot";
+        inherit wireApi modelId;
+        upstreamModelId = modelId;
+        maxTokens = 8192;
+      })
+      modelIds;
+    baselineModels = vertex ++ copilot "anthropic-messages" ["claude-opus-5.6" "claude-sonnet-5.6"];
+    certifiedModels =
+      baselineModels
+      ++ copilot "anthropic-messages" ["claude-haiku-5.5"]
+      ++ copilot "openai-responses" ["gpt-6-luna" "gpt-6.2-sol" "gpt-6.3-astra"]
+      ++ copilot "openai-completions" ["gemini-4-carbon" "gemini-4-hydrogen" "gemini-4-neon"];
+    # Order is not part of the allowlist contract. Keep full JSON records so
+    # missing fields, unexpected keys, wrong values, and duplicates all fail.
+    sortModels = lib.sort (a: b: builtins.toJSON a < builtins.toJSON b);
+    checkModels = label: cfg: expected: let
+      actual = (proxyPolicy cfg).allowedModels or null;
+    in
+      proxyPolicyWiringViolations label cfg
+      ++ lib.optional (!builtins.isList actual || sortModels actual != sortModels expected)
+      "${label}: expected exactly the certified policy entries for this rollout state";
+    checkAssertions = label: cfg: expected: let
+      actual = failedAssertions cfg;
+    in
+      lib.optional (actual != expected)
+      "${label}: expected failed assertions ${builtins.toJSON expected}, got ${builtins.toJSON actual}";
+    optedOut = fixture true false true;
+    withoutCopilot = fixture false true true;
+    withoutSupport = fixture true true false;
+    optedIn = fixture true true true;
+  in
+    checkAssertions "amd-ws multiwire proxy opted out" optedOut []
+    ++ checkModels "amd-ws multiwire proxy opted out" optedOut baselineModels
+    ++ checkAssertions "amd-ws multiwire proxy without Copilot" withoutCopilot [
+      "amd-ws: enableFleetMultiwireProxy needs enableFleetCopilot."
+    ]
+    ++ checkModels "amd-ws multiwire proxy without Copilot" withoutCopilot vertex
+    ++ checkAssertions "amd-ws multiwire proxy without input support" withoutSupport [
+      "amd-ws: enableFleetMultiwireProxy needs a pi-config input with multiwireProxy support."
+    ]
+    ++ checkAssertions "amd-ws multiwire proxy opted in" optedIn []
+    ++ checkModels "amd-ws multiwire proxy opted in" optedIn certifiedModels;
   # The Windows behavior matrix opts into Linux recycling as a prerequisite.
   evalAmdWsWindows = args:
     evalAmdWs (args
@@ -1679,6 +1758,7 @@
       "amd-ws ${label} assigns a tool profile outside the Fleet VM workers";
   in
     check "checked-in" defaultWs
+    ++ requireFields "amd-ws checked-in rollout" {multiwireProxy = false;} defaultWs.fleet.host
     ++ requireFields "amd-ws flipped rollout" flipped flippedWs.fleet.host
     ++ check "flipped rollout" flippedWs;
 
@@ -2772,6 +2852,7 @@
     ++ windowsToolsCapabilityViolations
     ++ defaultViolations
     ++ amdWsProxyPolicyViolations
+    ++ amdWsMultiwireProxyViolations
     ++ amdWsWindowsViolations
     ++ amdWsCheckedInViolations
     ++ amdWsDarwinViolations

@@ -20,6 +20,7 @@
   enableFleetWindowsTools = config.fleet.host.windowsWorkspaceTools;
   enableFleetDarwin = config.fleet.host.darwinWorker;
   enableFleetDarwinTools = config.fleet.host.darwinWorkspaceTools;
+  enableFleetMultiwireProxy = config.fleet.host.multiwireProxy;
 
   # `repoId` to host directory, from the private input so that no local path is
   # checked in here.
@@ -123,6 +124,15 @@
     piConfig = inputs.pi-config;
   };
 
+  copilotModels = wireApi:
+    map (id: {
+      provider = "github-copilot";
+      inherit wireApi;
+      modelId = id;
+      upstreamModelId = id;
+      maxTokens = 8192;
+    });
+
   fleetPolicyJson = pkgs.writeText "fleet-llm-policy.json" (builtins.toJSON {
     allowedModels =
       [
@@ -139,13 +149,12 @@
           maxTokens = 8192;
         }
       ]
-      ++ lib.optionals enableFleetCopilot (map (id: {
-        provider = "github-copilot";
-        wireApi = "anthropic-messages";
-        modelId = id;
-        upstreamModelId = id;
-        maxTokens = 8192;
-      }) ["claude-opus-5.6" "claude-sonnet-5.6"]);
+      ++ lib.optionals enableFleetCopilot (copilotModels "anthropic-messages" ["claude-opus-5.6" "claude-sonnet-5.6"])
+      ++ lib.optionals (enableFleetCopilot && enableFleetMultiwireProxy) (
+        copilotModels "anthropic-messages" ["claude-haiku-5.5"]
+        ++ copilotModels "openai-responses" ["gpt-6-luna" "gpt-6.2-sol" "gpt-6.3-astra"]
+        ++ copilotModels "openai-completions" ["gemini-4-carbon" "gemini-4-hydrogen" "gemini-4-neon"]
+      );
     maxConcurrentStreams = 4;
     maxRequestsPerTask =
       if piCompat.roleCeilings
@@ -159,7 +168,10 @@
       if piCompat.roleCeilings
       then 128000
       else 32768;
-    maxContextChars = 400000;
+    maxContextChars =
+      if piCompat.protocolV3
+      then 524288
+      else 400000;
     maxTrackedTasks = 10000;
     idleTaskTtlMs = 3600000;
   });
@@ -351,6 +363,13 @@ in {
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
     darwinWorkspaceTools = lib.mkDefault true;
+
+    # Multi-wire Copilot models on the Fleet LLM proxy. Needs `copilot` and a
+    # pi-config input with `multiwireProxy` support.
+    # Enable: confirm the added model IDs in `fleetPolicyJson` with the Copilot
+    # account, drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild.
+    multiwireProxy = lib.mkDefault false;
   };
 
   # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.
@@ -483,6 +502,16 @@ in {
       {
         assertion = piCompat.llmProxy;
         message = "amd-ws: enableFleetCopilot needs a pi-config input with llmProxy support.";
+      }
+    ]
+    ++ lib.optionals enableFleetMultiwireProxy [
+      {
+        assertion = enableFleetCopilot;
+        message = "amd-ws: enableFleetMultiwireProxy needs enableFleetCopilot.";
+      }
+      {
+        assertion = piCompat.multiwireProxy;
+        message = "amd-ws: enableFleetMultiwireProxy needs a pi-config input with multiwireProxy support.";
       }
     ]
     ++ lib.optionals enableFleetTlamini [

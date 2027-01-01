@@ -21,6 +21,7 @@ in {
     "windowsWorkspaceTools"
     "darwinWorker"
     "darwinWorkspaceTools"
+    "multiwireProxy"
   ];
   capabilityNames = [
     "llmProxy"
