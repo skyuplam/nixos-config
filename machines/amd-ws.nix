@@ -464,7 +464,7 @@ in {
 
     # Restore-epoch guard on the hub: after a database restore it refuses every
     # effect until root raises the epoch. Needs a pi-config input with
-    # `decisionRecords` support.
+    # `restoreEpochGuard` support.
     # Bootstrap, once, offline, with the hub drained and stopped (never reset or
     # lower these files afterwards):
     #   - `/etc/fleet-hub/restore-epoch`: root-owned 0644, in a root-owned
@@ -690,8 +690,8 @@ in {
     ]
     ++ lib.optionals enableFleetRestoreEpochGuard [
       {
-        assertion = piCompat.decisionRecords;
-        message = "amd-ws: enableFleetRestoreEpochGuard needs a pi-config input with decisionRecords support.";
+        assertion = piCompat.restoreEpochGuard;
+        message = "amd-ws: enableFleetRestoreEpochGuard needs a pi-config input with restoreEpochGuard support.";
       }
     ]
     ++ lib.optionals enableFleetDecisionRecords [

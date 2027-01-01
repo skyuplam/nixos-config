@@ -152,10 +152,15 @@ in {
           "~@clock"
           "~@module"
           "~@debug"
+          "~@cpu-emulation"
+          "~@obsolete"
         ];
+        SystemCallErrorNumber = "EPERM";
+        RemoveIPC = true;
         UMask = "0077";
 
         MemoryMax = cfg.memoryMax;
+        MemorySwapMax = "0";
         CPUQuota = cfg.cpuQuota;
         TasksMax = 32;
         LimitNOFILE = 512;

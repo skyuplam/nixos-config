@@ -95,6 +95,39 @@
       volumeDevices = map volumeDevice disposableVolumes;
       volumeDeviceUnits = map (device: "${utils.escapeSystemdPath device}.device") volumeDevices;
       mkfsExt4 = "${pkgs.e2fsprogs}/bin/mkfs.ext4";
+
+      # `pi-worker-shim` strips the guest's environment down to PATH, HOME and
+      # locale variables, so the offline and native-library settings of the
+      # `rust-verifier` profile travel with the binaries on PATH instead.
+      rustPkgConfigPath = lib.makeSearchPathOutput "dev" "lib/pkgconfig" [pkgs.sqlite pkgs.openssl];
+      wrapProgramPackage = package: program: wrapperArgs:
+        pkgs.symlinkJoin {
+          name = "${program}-fleet-rust-verifier";
+          paths = [package];
+          nativeBuildInputs = [pkgs.makeWrapper];
+          postBuild = ''
+            wrapProgram "$out/bin/${program}" ${lib.escapeShellArgs wrapperArgs}
+          '';
+        };
+      verifierCargo = wrapProgramPackage pkgs.cargo "cargo" [
+        "--set"
+        "CARGO_NET_OFFLINE"
+        "true"
+        "--set-default"
+        "CARGO_TERM_COLOR"
+        "never"
+        "--set-default"
+        "CARGO_TARGET_DIR"
+        "/work/.cargo-target"
+        "--set"
+        "PKG_CONFIG_PATH"
+        rustPkgConfigPath
+      ];
+      verifierPkgConfig = wrapProgramPackage pkgs.pkg-config "pkg-config" [
+        "--set"
+        "PKG_CONFIG_PATH"
+        rustPkgConfigPath
+      ];
     in {
       boot = {
         kernelParams = ["ipv6.disable_ipv6=1"];
@@ -270,11 +303,11 @@
           ]
           ++ lib.optionals (settings.profile == "rust-verifier") [
             pkgs.rustc
-            pkgs.cargo
+            verifierCargo
             pkgs.clippy
             pkgs.rustfmt
             pkgs.gcc
-            pkgs.pkg-config
+            verifierPkgConfig
             pkgs.sqlite.dev
             pkgs.openssl
             pkgs.openssl.dev
@@ -292,7 +325,7 @@
           # at the native libraries for `*-sys` crates.
           // lib.optionalAttrs (settings.profile == "rust-verifier") {
             CARGO_NET_OFFLINE = "true";
-            PKG_CONFIG_PATH = lib.makeSearchPathOutput "dev" "lib/pkgconfig" [pkgs.sqlite pkgs.openssl];
+            PKG_CONFIG_PATH = rustPkgConfigPath;
           };
       };
 
@@ -384,9 +417,13 @@
         build-dir = "/work/nix-builds";
       };
 
-      systemd.tmpfiles.rules = [
-        "d /work/nix-builds 0755 root root -"
-      ];
+      systemd.tmpfiles.rules =
+        [
+          "d /work/nix-builds 0755 root root -"
+        ]
+        # The wrapped cargo's default target directory: /work itself is
+        # root-owned, so the agent cannot create it.
+        ++ lib.optional (settings.profile == "rust-verifier") "d /work/.cargo-target 0700 agent agent -";
 
       systemd.services = {
         # /work is freshly formatted on every boot, so /work/tmp must exist
@@ -459,18 +496,30 @@
     };
   };
 in {
-  assertions = lib.concatLists (lib.mapAttrsToList (name: vm: [
-      {
-        assertion = lib.all (v: v != null) (lib.attrValues (removeAttrs vm.fleetNixos ["fleetRuntimePackage"]));
-        message = "sandboxvm: Fleet VM ${name} needs every sandboxvm.vms.${name}.fleetNixos.* option set (except fleetRuntimePackage).";
-      }
-      {
-        # virtio-blk serials are limited to 20 bytes; "<id>-work" must fit or
-        # the guest's /dev/disk/by-id paths would not match.
-        assertion = lib.stringLength vm.id <= 15;
-        message = "sandboxvm: Fleet VM id ${vm.id} must be at most 15 characters.";
-      }
-    ])
+  assertions = lib.concatLists (lib.mapAttrsToList (name: vm:
+      [
+        {
+          assertion = lib.all (v: v != null) (lib.attrValues (removeAttrs vm.fleetNixos ["fleetRuntimePackage"]));
+          message = "sandboxvm: Fleet VM ${name} needs every sandboxvm.vms.${name}.fleetNixos.* option set (except fleetRuntimePackage).";
+        }
+        {
+          # virtio-blk serials are limited to 20 bytes; "<id>-work" must fit or
+          # the guest's /dev/disk/by-id paths would not match.
+          assertion = lib.stringLength vm.id <= 15;
+          message = "sandboxvm: Fleet VM id ${vm.id} must be at most 15 characters.";
+        }
+      ]
+      # Rust builds need this much guest RAM and /work space.
+      ++ lib.optionals (vm.fleetNixos.profile == "rust-verifier") [
+        {
+          assertion = vm.memoryMiB >= 4096;
+          message = "sandboxvm: Fleet VM ${name} uses the rust-verifier profile and needs memoryMiB of at least 4096 (MiB of RAM).";
+        }
+        {
+          assertion = vm.fleetNixos.workDiskMiB != null && vm.fleetNixos.workDiskMiB >= 4096;
+          message = "sandboxvm: Fleet VM ${name} uses the rust-verifier profile and needs fleetNixos.workDiskMiB of at least 4096 (MiB of /work disk).";
+        }
+      ])
     fleetVms);
 
   microvm.vms = lib.mapAttrs mkVm fleetVms;

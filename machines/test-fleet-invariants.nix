@@ -204,6 +204,7 @@
     requireFields "pi-config-compat undeclared rollout capability" (lib.genAttrs [
       "roleCeilings"
       "protocolV3"
+      "restoreEpochGuard"
       "decisionRecords"
       "persistentPins"
       "recyclerTemplate"
@@ -827,6 +828,7 @@
         ]) (builtins.attrNames fields);
     orchestrator = evalOrchestrator {};
     orchestratorService = orchestrator.systemd.services.fleet-orchestrator.serviceConfig or {};
+    orchestratorFilters = lib.toList (orchestratorService.SystemCallFilter or []);
     worldAccessibleOrchestrator = evalOrchestrator {socketMode = "0666";};
     fv = evalFvVerifier {};
     fvService = fv.systemd.services.fleet-fv-verifier.serviceConfig or {};
@@ -867,10 +869,28 @@
       ProcSubset = "pid";
       RestrictAddressFamilies = ["AF_UNIX"];
       MemoryDenyWriteExecute = true;
+      SystemCallErrorNumber = "EPERM";
+      RemoveIPC = true;
+      MemorySwapMax = "0";
     }
     orchestratorService
-    ++ lib.optional (!lib.any (filter: builtins.isString filter && lib.trim filter != "") (lib.toList (orchestratorService.SystemCallFilter or [])))
+    ++ lib.optional (!lib.any (filter: builtins.isString filter && lib.trim filter != "") orchestratorFilters)
     "fleet-orchestrator service: SystemCallFilter is missing or empty"
+    ++ lib.concatMap (group:
+      lib.optional (!lib.elem group orchestratorFilters)
+      "fleet-orchestrator service: SystemCallFilter is missing ${group}") [
+      "~@privileged"
+      "~@resources"
+      "~@mount"
+      "~@raw-io"
+      "~@reboot"
+      "~@module"
+      "~@debug"
+      "~@clock"
+      "~@cpu-emulation"
+      "~@obsolete"
+      "~@swap"
+    ]
     # Force only the option; a failed service assertion does not count as a type rejection.
     ++ lib.optional (!rejects worldAccessibleOrchestrator.services.fleetOrchestrator.socketMode)
     "services.fleetOrchestrator.socketMode accepts world-accessible value 0666"
@@ -2150,6 +2170,7 @@
         capabilitiesOverride =
           {
             persistentPins = true;
+            restoreEpochGuard = true;
             decisionRecords = true;
           }
           // capabilitiesOverride;
@@ -2169,10 +2190,21 @@
       };
       artifacts = false;
     };
-    authUnsupported = fixture (authArgs // {capabilitiesOverride.decisionRecords = false;});
+    authUnsupported = fixture (authArgs
+      // {
+        capabilitiesOverride = {
+          restoreEpochGuard = false;
+          decisionRecords = false;
+        };
+      });
     authOn = fixture authArgs;
-    # Change only decisionRecords to model the documented rollback.
-    authRolledBack = fixture (authArgs // {hostOpinion = authArgs.hostOpinion // {decisionRecords = false;};});
+    # Change only the host's decisionRecords flag to model the documented rollback.
+    guardOnlyArgs = authArgs // {hostOpinion = authArgs.hostOpinion // {decisionRecords = false;};};
+    authRolledBack = fixture guardOnlyArgs;
+    # Pre-hardening pi-config advertised decisionRecords without a safe restore guard.
+    guardUnsupported = fixture (guardOnlyArgs // {capabilitiesOverride.restoreEpochGuard = false;});
+    guardOnlySupported = fixture (guardOnlyArgs // {capabilitiesOverride.decisionRecords = false;});
+    guardSupportMessage = "amd-ws: enableFleetRestoreEpochGuard needs a pi-config input with restoreEpochGuard support.";
     authWithoutGuard = fixture (authArgs // {hostOpinion = authArgs.hostOpinion // {restoreEpochGuard = false;};});
     couplingMessage = "amd-ws: fleet.host.decisionRecords requires fleet.host.restoreEpochGuard = true.";
     authKeys = builtins.attrNames (decisionAuthEnv // restoreEpochGuardEnv);
@@ -2187,13 +2219,15 @@
     ++ checkPersistentPins "amd-ws persistent pins opt-in" pinsOn
     ++ omitHubEnvironment "amd-ws persistent pins opt-in" pinsOn authKeys
     ++ checkFailedAssertions "amd-ws decision records without input support" authUnsupported [
-      "amd-ws: enableFleetRestoreEpochGuard needs a pi-config input with decisionRecords support."
+      guardSupportMessage
       "amd-ws: enableFleetDecisionRecords needs a pi-config input with decisionRecords support."
     ]
     ++ checkFailedAssertions "amd-ws decision records opt-in" authOn []
     ++ checkDecisionAuth "amd-ws decision records opt-in" authOn
     ++ omitHubEnvironment "amd-ws decision records opt-in" authOn ["FLEET_PIN_DIR"]
     ++ checkGuardOnly "amd-ws decision records rollback with restore epoch guard retained" authRolledBack
+    ++ checkFailedAssertions "amd-ws restore epoch guard with decisionRecords but no restoreEpochGuard capability" guardUnsupported [guardSupportMessage]
+    ++ checkGuardOnly "amd-ws restore epoch guard with restoreEpochGuard but no decisionRecords capability" guardOnlySupported
     # The hub may also reject this combination; require the host assertion itself.
     ++ lib.optional (!lib.elem couplingMessage (failedAssertions authWithoutGuard))
     "amd-ws decision records without restore epoch guard: missing failed assertion ${couplingMessage}";
@@ -2634,8 +2668,13 @@
     "amd-ws opt-in does not wire fleet-linux-2 to fleet-recycler@linux-2.service"
     ++ lib.optional (failedAssertions colliding != ["sandboxvm: microVM vsock CIDs must be unique."])
     "sandboxvm did not reject a vsock CID shared by the two Linux workers with its uniqueness assertion";
-  amdWsRustVerifierVmViolations = let
-    standardVm = fleetLinuxVmInput;
+  amdWsRustVerifierVmChecks = let
+    standardVm =
+      fleetLinuxVmInput
+      // {
+        memoryMiB = 2048;
+        workDiskMiB = 1024;
+      };
     rustVm =
       standardVm
       // {
@@ -2644,6 +2683,8 @@
         tap = "tap-fleet-rust";
         mac = "52:54:00:12:34:5b";
         guestAddress = "192.168.83.25";
+        memoryMiB = 4096;
+        workDiskMiB = 4096;
         vsockCid = 6;
         sshHostPublicKey = darwinVmKeys.admin;
         forcedCommandAuthorizedKey = darwinVmKeys.worker;
@@ -2673,6 +2714,9 @@
     missingMicrovm = fixture true {microvm.vms = lib.mkForce {${standardVm.name} = {};};};
     withShare = fixture true {sandboxvm.vms.${rustVm.name}.inputDir = "/srv/unexpected-share";};
     label = "amd-ws Rust verifier microVM";
+    rustSizeFixture = overrides: fixture true {sandboxvm.vms.${rustVm.name} = overrides;};
+    rustMemoryFailure = "sandboxvm: Fleet VM ${rustVm.name} uses the rust-verifier profile and needs memoryMiB of at least 4096 (MiB of RAM).";
+    rustWorkDiskFailure = "sandboxvm: Fleet VM ${rustVm.name} uses the rust-verifier profile and needs fleetNixos.workDiskMiB of at least 4096 (MiB of /work disk).";
     workerId = "fleet-rust-verifier";
     workers = workersById optedIn workerId;
     recyclerService = "fleet-recycler@rust-verifier";
@@ -2680,50 +2724,87 @@
     unitMappings = cfg: lib.splitString "," ((hubEnvironment cfg).FLEET_RECYCLER_UNITS or "");
     rustMapping = "${workerId}=${recyclerUnit}";
 
+    # Evaluate the actual guest modules registered by sandboxvm. Mock only
+    # the external MicroVM options and pi-config/pi-agent packages; use real
+    # NixOS environment options and nixpkgs toolchain outputs.
+    guestConfigs = lib.genAttrs [rustVm.name standardVm.name] (name: let
+      entry = optedIn.microvm.vms.${name};
+    in
+      (import (pkgs.path + "/nixos/lib/eval-config.nix") {
+        inherit (entry) pkgs;
+        system = null;
+        modules = [
+          entry.config
+          ({config, ...}: {
+            options.microvm = attrsOption;
+            # MicroVM normally declares the volume/share filesystems.
+            config.fileSystems = lib.listToAttrs (
+              map (volume: lib.nameValuePair volume.mountPoint {inherit (volume) fsType;}) config.microvm.volumes
+              ++ map (share: lib.nameValuePair share.mountPoint {fsType = share.proto;}) config.microvm.shares
+            );
+          })
+        ];
+      }).config);
     checkGuest = vm: profile: inspect: let
       hostVm = optedIn.sandboxvm.vms.${vm.name} or {};
       entry = optedIn.microvm.vms.${vm.name} or {};
-      # Evaluate the actual guest module registered by sandboxvm. Mock only
-      # the external MicroVM options and pi-config/pi-agent packages; use real
-      # NixOS environment options and nixpkgs toolchain outputs.
-      guest =
-        (import (pkgs.path + "/nixos/lib/eval-config.nix") {
-          inherit (entry) pkgs;
-          system = null;
-          modules = [
-            entry.config
-            ({config, ...}: {
-              options.microvm = attrsOption;
-              # MicroVM normally declares the volume/share filesystems.
-              config.fileSystems = lib.listToAttrs (
-                map (volume: lib.nameValuePair volume.mountPoint {inherit (volume) fsType;}) config.microvm.volumes
-                ++ map (share: lib.nameValuePair share.mountPoint {fsType = share.proto;}) config.microvm.shares
-              );
-            })
-          ];
-        }).config;
       guestLabel = "${label} (${vm.id})";
     in
       requireFields guestLabel {
         os = "fleet-nixos";
-        inherit (vm) guestAddress;
+        inherit (vm) guestAddress memoryMiB;
       }
       hostVm
-      ++ requireFields guestLabel {inherit profile;} (hostVm.fleetNixos or {})
+      ++ requireFields guestLabel {
+        inherit profile;
+        inherit (vm) workDiskMiB;
+      } (hostVm.fleetNixos or {})
       ++ (
         if (entry.config or null) != null && (entry.pkgs or null) != null
-        then inspect guestLabel entry.pkgs guest
+        then inspect guestLabel entry.pkgs guestConfigs.${vm.name}
         else ["${guestLabel}: missing microvm.vms.${vm.name} guest configuration"]
       );
     hasPackage = guest: pkg: builtins.elem (toString pkg) (map toString guest.environment.systemPackages);
     rustCompiler = guestPkgs: {inherit (guestPkgs) rustc cargo;};
-    rustPackages = guestPkgs:
-      rustCompiler guestPkgs
-      // {
-        inherit (guestPkgs) clippy rustfmt cargo-deny cargo-vet;
-        "sqlite.dev" = guestPkgs.sqlite.dev;
-        "openssl.dev" = guestPkgs.openssl.dev;
-      };
+    rustPackages = guestPkgs: {
+      inherit (guestPkgs) rustc clippy rustfmt cargo-deny cargo-vet;
+      "sqlite.dev" = guestPkgs.sqlite.dev;
+      "openssl.dev" = guestPkgs.openssl.dev;
+    };
+    wrappedPrograms = ["cargo" "pkg-config"];
+    wrappers = guest: program:
+      builtins.filter (pkg: lib.getName pkg == "${program}-fleet-rust-verifier") guest.environment.systemPackages;
+    cargoTargetRule = "d /work/.cargo-target 0700 agent agent -";
+    rustGuest = guestConfigs.${rustVm.name};
+    rustGuestPkgs = optedIn.microvm.vms.${rustVm.name}.pkgs;
+    wrappedCargo = builtins.head (wrappers rustGuest "cargo");
+    wrappedPkgConfig = builtins.head (wrappers rustGuest "pkg-config");
+    # A Cargo external subcommand observes the real environment after the
+    # wrapper execs Cargo, without inspecting its shell syntax or building crates.
+    cargoProbe = pkgs.writeShellScriptBin "cargo-fleet-wrapper-probe" ''
+      set -eu
+      [[ ''${CARGO_NET_OFFLINE-} == true ]] || { echo 'wrapped cargo did not set CARGO_NET_OFFLINE=true' >&2; exit 1; }
+      [[ ''${CARGO_TARGET_DIR-} == /work/.cargo-target ]] || { echo 'wrapped cargo did not set CARGO_TARGET_DIR=/work/.cargo-target' >&2; exit 1; }
+      for expected in ${rustGuestPkgs.sqlite.dev}/lib/pkgconfig ${rustGuestPkgs.openssl.dev}/lib/pkgconfig; do
+        case ":''${PKG_CONFIG_PATH-}:" in
+          *":$expected:"*) ;;
+          *) echo "wrapped cargo PKG_CONFIG_PATH lacks $expected" >&2; exit 1 ;;
+        esac
+      done
+    '';
+    runtimeProof = ''
+      for module in sqlite3 openssl; do
+        env -i PATH=${wrappedPkgConfig}/bin pkg-config --exists "$module" \
+          || { echo "wrapped pkg-config could not find $module with a clean environment" >&2; exit 1; }
+      done
+      env -i PATH=${wrappedCargo}/bin cargo --version \
+        || { echo 'wrapped cargo --version failed with a clean environment' >&2; exit 1; }
+      cargo_probe_home=$(mktemp -d)
+      (
+        cd "$cargo_probe_home"
+        env -i PATH=${wrappedCargo}/bin:${cargoProbe}/bin HOME="$cargo_probe_home" cargo fleet-wrapper-probe
+      ) || { echo 'wrapped cargo environment probe failed' >&2; exit 1; }
+    '';
 
     firewall = optedIn.networking.nftables;
     table = firewall.tables."pi-agent-isolation" or {};
@@ -2751,51 +2832,69 @@
           "${egressMatch} counter ${egressVerdict}"
         ])
       verdictLines;
-  in
-    checkFailedAssertions "${label} off" baseline []
-    ++ checkFailedAssertions "${label} on" optedIn []
-    ++ checkFailedAssertions "${label} without a registered guest" missingMicrovm [
-      "amd-ws: enableFleetRustVerifierVm needs the sandboxvmFleetRustVerifier VM in microvm.vms."
-    ]
-    ++ checkFailedAssertions "${label} with a host input share" withShare [
-      "sandboxvm: fleet-nixos VM ${rustVm.id} must not have inputDir, piDir or gcloudDir (it is shareless)."
-    ]
-    ++ proxyPolicyWiringViolations "${label} off" baseline
-    ++ proxyPolicyWiringViolations "${label} on" optedIn
-    ++ requireFields "${label} off" {maxConcurrentStreams = 4;} (proxyPolicy baseline)
-    ++ requireFields "${label} on" {maxConcurrentStreams = 6;} (proxyPolicy optedIn)
-    ++ lib.optional (workersById baseline workerId != [] || baseline.systemd.services ? ${recyclerService})
-    "${label}: worker or recycler registered while opted out"
-    ++ lib.optional (lib.length workers != 1) "${label}: expected exactly one ${workerId} worker"
-    ++ requireFields label {isolationProfile = "rust-verifier-vm";} (builtins.head (workers ++ [{}]))
-    ++ lib.optional (!(optedIn.systemd.services ? ${recyclerService})
-      || !(optedIn.systemd.services.${recyclerService}.enable or true)
-      || lib.filter (lib.hasPrefix "${workerId}=") (unitMappings optedIn) != [rustMapping])
-    "${label}: hub must map ${workerId} to the enabled ${recyclerUnit}"
-    ++ checkGuest rustVm "rust-verifier" (guestLabel: guestPkgs: guest:
-      lib.concatLists (lib.mapAttrsToList (name: pkg:
-          lib.optional (!hasPackage guest pkg) "${guestLabel}: guest environment lacks ${name}") (rustPackages guestPkgs))
-      ++ requireFields guestLabel {CARGO_NET_OFFLINE = "true";} guest.environment.variables
-      ++ lib.optional (lib.trim (guest.environment.variables.PKG_CONFIG_PATH or "") == "")
-      "${guestLabel}: guest environment lacks a non-empty PKG_CONFIG_PATH"
-      ++ lib.optional (map (share: {inherit (share) mountPoint readOnly;}) guest.microvm.shares
-        != [
-          {
-            mountPoint = "/var/lib/ssh";
-            readOnly = true;
-          }
-        ])
-      "${guestLabel}: the only guest share must be the read-only host-key mount")
-    ++ checkGuest standardVm "standard" (guestLabel: guestPkgs: guest:
-      lib.concatLists (lib.mapAttrsToList (name: pkg:
-          lib.optional (hasPackage guest pkg) "${guestLabel}: standard guest unexpectedly includes ${name}") (rustCompiler guestPkgs))
-      ++ lib.optional (guest.environment.variables ? CARGO_NET_OFFLINE)
-      "${guestLabel}: standard guest unexpectedly sets CARGO_NET_OFFLINE")
-    ++ lib.optional (!firewall.enable
-      || (table.family or null) != "inet"
-      || !lib.any (line: lib.take 5 (execWords line) == ["type" "filter" "hook" "forward" "priority"]) forwardLines
-      || !dropsVerifierEgress)
-    "${label}: missing unconditional nftables forward drop for ${rustVm.guestAddress}";
+    violations =
+      checkFailedAssertions "${label} off" baseline []
+      ++ checkFailedAssertions "${label} at both Rust floors and standard at 2048 MiB RAM / 1024 MiB work" optedIn []
+      ++ checkFailedAssertions "${label} with memoryMiB = 4095" (rustSizeFixture {memoryMiB = lib.mkForce 4095;}) [rustMemoryFailure]
+      ++ checkFailedAssertions "${label} with workDiskMiB = 4095" (rustSizeFixture {fleetNixos.workDiskMiB = lib.mkForce 4095;}) [rustWorkDiskFailure]
+      ++ checkFailedAssertions "${label} with workDiskMiB = null" (rustSizeFixture {fleetNixos.workDiskMiB = lib.mkForce null;}) [
+        "sandboxvm: Fleet VM ${rustVm.name} needs every sandboxvm.vms.${rustVm.name}.fleetNixos.* option set (except fleetRuntimePackage)."
+        rustWorkDiskFailure
+      ]
+      ++ checkFailedAssertions "${label} without a registered guest" missingMicrovm [
+        "amd-ws: enableFleetRustVerifierVm needs the sandboxvmFleetRustVerifier VM in microvm.vms."
+      ]
+      ++ checkFailedAssertions "${label} with a host input share" withShare [
+        "sandboxvm: fleet-nixos VM ${rustVm.id} must not have inputDir, piDir or gcloudDir (it is shareless)."
+      ]
+      ++ proxyPolicyWiringViolations "${label} off" baseline
+      ++ proxyPolicyWiringViolations "${label} on" optedIn
+      ++ requireFields "${label} off" {maxConcurrentStreams = 4;} (proxyPolicy baseline)
+      ++ requireFields "${label} on" {maxConcurrentStreams = 6;} (proxyPolicy optedIn)
+      ++ lib.optional (workersById baseline workerId != [] || baseline.systemd.services ? ${recyclerService})
+      "${label}: worker or recycler registered while opted out"
+      ++ lib.optional (lib.length workers != 1) "${label}: expected exactly one ${workerId} worker"
+      ++ requireFields label {isolationProfile = "rust-verifier-vm";} (builtins.head (workers ++ [{}]))
+      ++ lib.optional (!(optedIn.systemd.services ? ${recyclerService})
+        || !(optedIn.systemd.services.${recyclerService}.enable or true)
+        || lib.filter (lib.hasPrefix "${workerId}=") (unitMappings optedIn) != [rustMapping])
+      "${label}: hub must map ${workerId} to the enabled ${recyclerUnit}"
+      ++ checkGuest rustVm "rust-verifier" (guestLabel: guestPkgs: guest:
+        lib.concatLists (lib.mapAttrsToList (name: pkg:
+            lib.optional (!hasPackage guest pkg) "${guestLabel}: guest environment lacks ${name}") (rustPackages guestPkgs))
+        ++ lib.concatMap (program:
+          lib.optional (lib.length (wrappers guest program) != 1) "${guestLabel}: expected exactly one wrapped ${program} package"
+          ++ lib.optional (hasPackage guest guestPkgs.${program}) "${guestLabel}: guest environment includes raw ${program}")
+        wrappedPrograms
+        ++ lib.optional (!lib.elem cargoTargetRule guest.systemd.tmpfiles.rules)
+        "${guestLabel}: missing tmpfiles rule ${cargoTargetRule}"
+        ++ requireFields guestLabel {CARGO_NET_OFFLINE = "true";} guest.environment.variables
+        ++ lib.optional (lib.trim (guest.environment.variables.PKG_CONFIG_PATH or "") == "")
+        "${guestLabel}: guest environment lacks a non-empty PKG_CONFIG_PATH"
+        ++ lib.optional (map (share: {inherit (share) mountPoint readOnly;}) guest.microvm.shares
+          != [
+            {
+              mountPoint = "/var/lib/ssh";
+              readOnly = true;
+            }
+          ])
+        "${guestLabel}: the only guest share must be the read-only host-key mount")
+      ++ checkGuest standardVm "standard" (guestLabel: guestPkgs: guest:
+        lib.concatLists (lib.mapAttrsToList (name: pkg:
+            lib.optional (hasPackage guest pkg) "${guestLabel}: standard guest unexpectedly includes ${name}") (rustCompiler guestPkgs))
+        ++ lib.concatMap (program:
+          lib.optional (wrappers guest program != []) "${guestLabel}: standard guest unexpectedly includes wrapped ${program}")
+        wrappedPrograms
+        ++ lib.optional (lib.any (rule: lib.take 1 (lib.drop 1 (execWords rule)) == ["/work/.cargo-target"]) guest.systemd.tmpfiles.rules)
+        "${guestLabel}: standard guest unexpectedly has a tmpfiles rule for /work/.cargo-target"
+        ++ lib.optional (guest.environment.variables ? CARGO_NET_OFFLINE)
+        "${guestLabel}: standard guest unexpectedly sets CARGO_NET_OFFLINE")
+      ++ lib.optional (!firewall.enable
+        || (table.family or null) != "inet"
+        || !lib.any (line: lib.take 5 (execWords line) == ["type" "filter" "hook" "forward" "priority"]) forwardLines
+        || !dropsVerifierEgress)
+      "${label}: missing unconditional nftables forward drop for ${rustVm.guestAddress}";
+  in {inherit violations runtimeProof;};
   amdWsCheckedInViolations = let
     checkedInArgs = {
       checkedInHostOptions = fleetHostOptionNames;
@@ -3951,7 +4050,7 @@
     ++ amdWsProxyPolicyViolations
     ++ amdWsMultiwireProxyViolations
     ++ amdWsLinuxWorker2Violations
-    ++ amdWsRustVerifierVmViolations
+    ++ amdWsRustVerifierVmChecks.violations
     ++ amdWsWindowsViolations
     ++ amdWsCheckedInViolations
     ++ amdWsDarwinViolations
@@ -4056,6 +4155,8 @@ in
         and .helper.vmProgram == "/run/current-system/sw/bin/qemu-system-x86_64"
         and .helper.vmArgs == $vmArgs
       ' "$fv_test_dir/observed.json" > /dev/null
+
+      ${amdWsRustVerifierVmChecks.runtimeProof}
 
       rust_known_hosts=$(jq -er '.[] | select(.workerId == "fleet-rust-verifier") | .ssh.knownHostsFile | select(type == "string" and length > 0)' \
         ${stage4RustOn.services.fleetHub.workersJson})

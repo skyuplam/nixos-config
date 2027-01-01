@@ -43,6 +43,7 @@ in {
     "darwinTools"
     "roleCeilings"
     "protocolV3"
+    "restoreEpochGuard"
     "decisionRecords"
     "persistentPins"
     "recyclerTemplate"

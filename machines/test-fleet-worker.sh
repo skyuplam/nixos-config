@@ -781,7 +781,7 @@ pi_config_compat() {
     'perWorkerRecyclerUids:fleet/hub/main.ts:FLEET_RECYCLER_UIDS'
   )
   local -a rollout_names=(
-    roleCeilings protocolV3 decisionRecords persistentPins
+    roleCeilings protocolV3 restoreEpochGuard decisionRecords persistentPins
     recyclerTemplate multiwireProxy fvVerifier orchestrator
   )
   local registry none all

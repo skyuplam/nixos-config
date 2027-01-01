@@ -89,6 +89,7 @@
     # Rollout flags have no source markers: off unless declared.
     roleCeilings = capability "roleCeilings" false;
     protocolV3 = capability "protocolV3" false;
+    restoreEpochGuard = capability "restoreEpochGuard" false;
     decisionRecords = capability "decisionRecords" false;
     persistentPins = capability "persistentPins" false;
     recyclerTemplate = capability "recyclerTemplate" false;
