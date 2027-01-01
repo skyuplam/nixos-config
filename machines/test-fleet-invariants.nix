@@ -2900,6 +2900,7 @@
       checkedInHostOptions = fleetHostOptionNames;
       capabilitiesOverride = {
         llmProxy = true;
+        multiwireProxy = true;
         toolCatalog = true;
         autoRouteDailyLimit = true;
         darwinWorker = true;
@@ -2945,7 +2946,7 @@
       "amd-ws ${label} assigns a tool profile outside the Fleet VM workers";
   in
     check "checked-in" defaultWs
-    ++ requireFields "amd-ws checked-in rollout" {multiwireProxy = false;} defaultWs.fleet.host
+    ++ requireFields "amd-ws checked-in rollout" {multiwireProxy = true;} defaultWs.fleet.host
     ++ requireFields "amd-ws flipped rollout" flipped flippedWs.fleet.host
     ++ check "flipped rollout" flippedWs;
 

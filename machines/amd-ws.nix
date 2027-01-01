@@ -450,7 +450,7 @@ in {
     # Enable: confirm the added model IDs in `fleetPolicyJson` with the Copilot
     # account, drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
-    multiwireProxy = lib.mkDefault false;
+    multiwireProxy = lib.mkDefault true;
 
     # Second shareless Linux worker, `fleet-linux-2`, with its own
     # `fleet-recycler@linux-2.service`; raises the LLM proxy from 4 to 6

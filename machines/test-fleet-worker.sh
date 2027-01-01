@@ -208,7 +208,7 @@ let
       packages.${system} = { fleet-runtime = package; fleet-cli = package; fleet-git-service = package; };
     } // lib.optionalAttrs (checkedInWorkspace || darwinSshFixture || shimCliFixture) {
       fleetCapabilities = { darwinWorker = true; }
-        // lib.optionalAttrs checkedInWorkspace { darwinTools = true; }
+        // lib.optionalAttrs checkedInWorkspace { darwinTools = true; multiwireProxy = true; }
         // lib.optionalAttrs darwinSshFixture { llmProxy = true; };
     };
   };
