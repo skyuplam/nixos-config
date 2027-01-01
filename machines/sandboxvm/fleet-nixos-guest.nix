@@ -43,7 +43,7 @@
     settings = {
       inherit name;
       inherit (vm) tap mac guestAddress vcpu memoryMiB hostKeyShareDir;
-      inherit (vm.fleetNixos) forcedCommandAuthorizedKey agentUid agentGid vsockCid varDiskMiB workDiskMiB nixStoreMiB;
+      inherit (vm.fleetNixos) profile forcedCommandAuthorizedKey agentUid agentGid vsockCid varDiskMiB workDiskMiB nixStoreMiB;
       inherit (cfg.network) hostAddress prefixLength;
       fleetRuntime =
         if vm.fleetNixos.fleetRuntimePackage != null
@@ -251,27 +251,49 @@
       environment = {
         # `pi` (headless worker) and the fleet runtime come from the guest's
         # immutable /nix/store closure.
-        systemPackages = [
-          settings.fleetRuntime
-          # The Bun the Fleet runtime already brings into the guest.
-          inputs.pi-config.packages.x86_64-linux.bun
-          pkgs.cacert
-          pkgs.coreutils
-          pkgs.fd
-          pkgs.git
-          pkgs.gnumake
-          pkgs.gnutar
-          pkgs.gzip
-          pkgs.jq
-          pkgs.nodejs_22
-          pkgs.pi
-          pkgs.ripgrep
-        ];
+        systemPackages =
+          [
+            settings.fleetRuntime
+            # The Bun the Fleet runtime already brings into the guest.
+            inputs.pi-config.packages.x86_64-linux.bun
+            pkgs.cacert
+            pkgs.coreutils
+            pkgs.fd
+            pkgs.git
+            pkgs.gnumake
+            pkgs.gnutar
+            pkgs.gzip
+            pkgs.jq
+            pkgs.nodejs_22
+            pkgs.pi
+            pkgs.ripgrep
+          ]
+          ++ lib.optionals (settings.profile == "rust-verifier") [
+            pkgs.rustc
+            pkgs.cargo
+            pkgs.clippy
+            pkgs.rustfmt
+            pkgs.gcc
+            pkgs.pkg-config
+            pkgs.sqlite.dev
+            pkgs.openssl
+            pkgs.openssl.dev
+            pkgs.cargo-deny
+            pkgs.cargo-vet
+          ];
 
-        variables = {
-          PI_TELEMETRY = "0";
-          PI_SKIP_VERSION_CHECK = "1";
-        };
+        variables =
+          {
+            PI_TELEMETRY = "0";
+            PI_SKIP_VERSION_CHECK = "1";
+          }
+          # The guest has no egress: make Cargo fail fast instead of trying
+          # the network. NixOS sets no PKG_CONFIG_PATH, so point pkg-config
+          # at the native libraries for `*-sys` crates.
+          // lib.optionalAttrs (settings.profile == "rust-verifier") {
+            CARGO_NET_OFFLINE = "true";
+            PKG_CONFIG_PATH = lib.makeSearchPathOutput "dev" "lib/pkgconfig" [pkgs.sqlite pkgs.openssl];
+          };
       };
 
       fileSystems =

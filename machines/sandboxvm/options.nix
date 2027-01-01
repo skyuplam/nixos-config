@@ -196,6 +196,11 @@
       };
 
       fleetNixos = {
+        profile = mkOption {
+          type = types.enum ["standard" "rust-verifier"];
+          default = "standard";
+          description = "Guest toolchain profile. `standard` installs the base Fleet worker closure; `rust-verifier` adds an offline Rust compilation/audit toolchain for `rust-verifier-vm` verification tasks.";
+        };
         forcedCommandAuthorizedKey = mkOption {
           type = types.nullOr sshPubKeyType;
           default = null;

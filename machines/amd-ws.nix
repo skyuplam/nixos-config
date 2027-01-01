@@ -196,7 +196,7 @@
         ++ copilotModels "openai-completions" ["gemini-4-carbon" "gemini-4-hydrogen" "gemini-4-neon"]
       );
     maxConcurrentStreams =
-      if enableFleetLinuxWorker2
+      if enableFleetLinuxWorker2 || enableFleetRustVerifierVm
       then 6
       else 4;
     maxRequestsPerTask =
@@ -512,7 +512,8 @@ in {
     # `autoRoute`. Needs `autoRecycle`, a pi-config input with
     # `recyclerTemplate` support, `sandboxvmFleetRustVerifier` and the
     # `fleet-nixos-rust-verifier-key` sops secret in nix-secrets, and that VM in
-    # `microvm.vms`.
+    # `microvm.vms`. Also raises the LLM proxy's `maxConcurrentStreams` from 4
+    # to 6 if `linuxWorker2` is off.
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
     rustVerifierVm = lib.mkDefault false;

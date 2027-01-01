@@ -25,11 +25,16 @@
   # `fleetLinux`.
   fleetLinux2 = inputs.nix-secrets.sandboxvmFleet2 or null;
 
-  mkFleetLinuxVm = vm:
+  # Optional Rust verifier Fleet worker VM, with the same attributes as
+  # `fleetLinux`.
+  fleetRustVerifier = inputs.nix-secrets.sandboxvmFleetRustVerifier or null;
+
+  mkFleetLinuxVm = profile: vm:
     {
       os = "fleet-nixos";
       inherit (vm) id tap mac guestAddress vcpu memoryMiB sshHostPublicKey;
       fleetNixos = {
+        inherit profile;
         inherit (vm) forcedCommandAuthorizedKey agentUid agentGid vsockCid varDiskMiB workDiskMiB nixStoreMiB;
       };
     }
@@ -91,10 +96,13 @@ in {
         };
       }
       // lib.optionalAttrs (fleetLinux != null) {
-        ${fleetLinux.name} = mkFleetLinuxVm fleetLinux;
+        ${fleetLinux.name} = mkFleetLinuxVm "standard" fleetLinux;
       }
       // lib.optionalAttrs (fleetLinux2 != null) {
-        ${fleetLinux2.name} = mkFleetLinuxVm fleetLinux2;
+        ${fleetLinux2.name} = mkFleetLinuxVm "standard" fleetLinux2;
+      }
+      // lib.optionalAttrs (fleetRustVerifier != null) {
+        ${fleetRustVerifier.name} = mkFleetLinuxVm "rust-verifier" fleetRustVerifier;
       }
       // lib.optionalAttrs (fleetWindows != null) {
         ${fleetWindows.name} =
