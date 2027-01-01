@@ -21,6 +21,20 @@
   # no inputDir, piDir or gcloudDir.
   fleetLinux = inputs.nix-secrets.sandboxvmFleet or null;
 
+  # Optional second Linux Fleet worker VM, with the same attributes as
+  # `fleetLinux`.
+  fleetLinux2 = inputs.nix-secrets.sandboxvmFleet2 or null;
+
+  mkFleetLinuxVm = vm:
+    {
+      os = "fleet-nixos";
+      inherit (vm) id tap mac guestAddress vcpu memoryMiB sshHostPublicKey;
+      fleetNixos = {
+        inherit (vm) forcedCommandAuthorizedKey agentUid agentGid vsockCid varDiskMiB workDiskMiB nixStoreMiB;
+      };
+    }
+    // lib.optionalAttrs (vm ? sshHostKeySecret) {inherit (vm) sshHostKeySecret;};
+
   # Optional dedicated Windows Fleet worker VM (shareless;
   # ./fleet-windows-guest.nix). Like fleetLinux, it has no inputDir, piDir or
   # gcloudDir.
@@ -30,6 +44,11 @@
 
   vmList = lib.attrValues cfg.vms;
   allUnique = values: lib.length values == lib.length (lib.unique values);
+  # A missing CID means no vsock device, so it cannot collide.
+  vsockCids = lib.filter (cid: cid != null) (
+    map (vm: vm.nixos.vsockCid) (lib.filter (vm: vm.os == "nixos") vmList)
+    ++ map (vm: vm.fleetNixos.vsockCid) (lib.filter (vm: vm.os == "fleet-nixos") vmList)
+  );
 in {
   imports = [
     inputs.microvm.nixosModules.host
@@ -72,15 +91,10 @@ in {
         };
       }
       // lib.optionalAttrs (fleetLinux != null) {
-        ${fleetLinux.name} =
-          {
-            os = "fleet-nixos";
-            inherit (fleetLinux) id tap mac guestAddress vcpu memoryMiB sshHostPublicKey;
-            fleetNixos = {
-              inherit (fleetLinux) forcedCommandAuthorizedKey agentUid agentGid vsockCid varDiskMiB workDiskMiB nixStoreMiB;
-            };
-          }
-          // lib.optionalAttrs (fleetLinux ? sshHostKeySecret) {inherit (fleetLinux) sshHostKeySecret;};
+        ${fleetLinux.name} = mkFleetLinuxVm fleetLinux;
+      }
+      // lib.optionalAttrs (fleetLinux2 != null) {
+        ${fleetLinux2.name} = mkFleetLinuxVm fleetLinux2;
       }
       // lib.optionalAttrs (fleetWindows != null) {
         ${fleetWindows.name} =
@@ -128,6 +142,10 @@ in {
       {
         assertion = allUnique (map (vm: vm.guestAddress) vmList);
         message = "sandboxvm: guest addresses must be unique.";
+      }
+      {
+        assertion = allUnique vsockCids;
+        message = "sandboxvm: microVM vsock CIDs must be unique.";
       }
       {
         assertion = lib.all (vm: vm.guestAddress != cfg.network.hostAddress) vmList;

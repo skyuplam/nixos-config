@@ -13,6 +13,7 @@
     darwinWorker = lib.mkEnableOption "unattended macOS Tart VM Fleet worker on tlamini (via local proxy unit)";
     darwinWorkspaceTools = lib.mkEnableOption "workspace tools for the shareless `fleet-darwin` Tart VM worker on `tlamini`";
     multiwireProxy = lib.mkEnableOption "multi-wire Copilot models (openai-responses and openai-completions) on the Fleet LLM proxy";
+    linuxWorker2 = lib.mkEnableOption "second shareless Linux microVM Fleet worker (`fleet-linux-2`) with templated recycler and 6 proxy streams";
   };
 in
   assert builtins.sort builtins.lessThan (builtins.attrNames hostOptions)

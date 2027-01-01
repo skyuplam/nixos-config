@@ -21,6 +21,7 @@
   enableFleetDarwin = config.fleet.host.darwinWorker;
   enableFleetDarwinTools = config.fleet.host.darwinWorkspaceTools;
   enableFleetMultiwireProxy = config.fleet.host.multiwireProxy;
+  enableFleetLinuxWorker2 = config.fleet.host.linuxWorker2;
 
   # `repoId` to host directory, from the private input so that no local path is
   # checked in here.
@@ -40,6 +41,19 @@
   fleetTlaminiHost = inputs.nix-secrets.tlamini.host or "tlamini";
   fleetTlaminiHostValid = isValidHostAlias fleetTlaminiHost;
   fleetTlaminiKnownHosts = mkKnownHosts "fleet-tlamini-known-hosts" fleetTlaminiHost (inputs.nix-secrets.tlamini.sshHostPublicKey or "");
+
+  fleetLinux2 = inputs.nix-secrets.sandboxvmFleet2 or null;
+  fleetLinux2Host =
+    if fleetLinux2 != null
+    then fleetLinux2.guestAddress or null
+    else null;
+  fleetLinux2HostValid = isValidHostAlias fleetLinux2Host;
+  fleetLinux2HostKey = fleetLinux2.sshHostPublicKey or null;
+  # Single line only: the value is written into a known_hosts file.
+  fleetLinux2HostKeyValid =
+    builtins.isString fleetLinux2HostKey
+    && builtins.match "(ssh-ed25519|ssh-mldsa44-ed25519) [A-Za-z0-9+/=]+( [^\r\n]*)?" fleetLinux2HostKey != null;
+  fleetLinux2KnownHosts = mkKnownHosts "fleet-linux-2-known-hosts" fleetLinux2Host fleetLinux2HostKey;
 
   fleetWindows = inputs.nix-secrets.sandboxvmFleetWindows or null;
   fleetWindowsHost =
@@ -155,7 +169,10 @@
         ++ copilotModels "openai-responses" ["gpt-6-luna" "gpt-6.2-sol" "gpt-6.3-astra"]
         ++ copilotModels "openai-completions" ["gemini-4-carbon" "gemini-4-hydrogen" "gemini-4-neon"]
       );
-    maxConcurrentStreams = 4;
+    maxConcurrentStreams =
+      if enableFleetLinuxWorker2
+      then 6
+      else 4;
     maxRequestsPerTask =
       if piCompat.roleCeilings
       then 96
@@ -207,6 +224,24 @@
         // lib.optionalAttrs enableFleetWorkspaceTools {toolProfile = "workspace";}
         // lib.optionalAttrs enableFleetAutoRoute {platform = "linux";})
     ]
+    # Without the VM record the assertions below fail the build.
+    ++ lib.optional (enableFleetLinuxWorker2 && fleetLinux2 != null) ({
+        workerId = "fleet-linux-2";
+        agentRole = "worker";
+        ssh = {
+          hostAlias =
+            if fleetLinux2HostValid
+            then fleetLinux2Host
+            else "";
+          user = "agent";
+          knownHostsFile = "${fleetLinux2KnownHosts}";
+          identityFile = "/run/credentials/fleet-hub.service/fleet_linux_2_ssh";
+          connectTimeoutSec = 10;
+          remoteCommand = ["pi-worker-shim" "--stdio"];
+        };
+      }
+      // lib.optionalAttrs enableFleetWorkspaceTools {toolProfile = "workspace";}
+      // lib.optionalAttrs enableFleetAutoRoute {platform = "linux";})
     ++ lib.optional enableFleetTlamini {
       workerId = "tlamini";
       agentRole = "worker";
@@ -370,6 +405,16 @@ in {
     # account, drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
     multiwireProxy = lib.mkDefault false;
+
+    # Second shareless Linux worker, `fleet-linux-2`, with its own
+    # `fleet-recycler@linux-2.service`; raises the LLM proxy from 4 to 6
+    # streams. It follows `workspaceTools` and `autoRoute`. Needs
+    # `autoRecycle`, a pi-config input with `recyclerTemplate` support,
+    # `sandboxvmFleet2` and the `fleet-nixos-worker-2-key` sops secret in
+    # nix-secrets.
+    # Enable: drain, set `true`, rebuild.
+    # Roll back: drain, set `false`, rebuild.
+    linuxWorker2 = lib.mkDefault false;
   };
 
   # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.
@@ -469,6 +514,13 @@ in {
     restartUnits = [];
   };
 
+  sops.secrets.fleet-nixos-worker-2-key = lib.mkIf enableFleetLinuxWorker2 {
+    owner = "root";
+    group = "root";
+    mode = "0400";
+    restartUnits = [];
+  };
+
   sops.secrets.fleet-windows-worker-key = lib.mkIf enableFleetWindows {
     owner = "root";
     group = "root";
@@ -539,6 +591,37 @@ in {
       {
         assertion = builtins.hasAttr inputs.nix-secrets.sandboxvmFleet.name config.microvm.vms;
         message = "amd-ws: enableFleetAutoRecycle needs the sandboxvmFleet VM in microvm.vms.";
+      }
+    ]
+    ++ lib.optionals enableFleetLinuxWorker2 [
+      {
+        assertion = piCompat.recyclerTemplate;
+        message = "amd-ws: enableFleetLinuxWorker2 needs a pi-config input with recyclerTemplate support (fleet-recycler@<name>.service).";
+      }
+      {
+        assertion = enableFleetAutoRecycle;
+        message = "amd-ws: enableFleetLinuxWorker2 needs enableFleetAutoRecycle.";
+      }
+      {
+        assertion = fleetLinux2 != null;
+        message = "amd-ws: enableFleetLinuxWorker2 needs inputs.nix-secrets.sandboxvmFleet2.";
+      }
+      {
+        assertion = fleetLinux2HostValid;
+        message = "sandboxvmFleet2.guestAddress must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}, the hub's host alias grammar.";
+      }
+      {
+        assertion = fleetLinux2HostKeyValid;
+        message = "sandboxvmFleet2.sshHostPublicKey must be a single-line ssh-ed25519 or ssh-mldsa44-ed25519 public key.";
+      }
+      {
+        assertion = fleetLinux2 != null && builtins.hasAttr fleetLinux2.name config.microvm.vms;
+        message = "amd-ws: enableFleetLinuxWorker2 needs the sandboxvmFleet2 VM in microvm.vms.";
+      }
+      {
+        # The same name would replace the first worker's VM.
+        assertion = fleetLinux2 != null && fleetLinux2.name != inputs.nix-secrets.sandboxvmFleet.name;
+        message = "amd-ws: sandboxvmFleet2.name must differ from sandboxvmFleet.name.";
       }
     ]
     ++ lib.optionals enableFleetWorkspaceTools [
@@ -762,6 +845,9 @@ in {
       {
         fleet_linux_ssh = config.sops.secrets.fleet-nixos-worker-key.path;
       }
+      // lib.optionalAttrs enableFleetLinuxWorker2 {
+        fleet_linux_2_ssh = config.sops.secrets.fleet-nixos-worker-2-key.path;
+      }
       // lib.optionalAttrs enableFleetTlamini {
         fleet_tlamini_ssh = config.sops.secrets.fleet-tlamini-worker-key.path;
       }
@@ -812,6 +898,12 @@ in {
     workerId = "fleet-linux";
     vmName = inputs.nix-secrets.sandboxvmFleet.name;
     notifyUser = "terrencelam";
+    instances = lib.optionalAttrs (enableFleetLinuxWorker2 && fleetLinux2 != null) {
+      "linux-2" = {
+        workerId = "fleet-linux-2";
+        vmName = fleetLinux2.name;
+      };
+    };
     windows = {
       enable = enableFleetWindows;
       workerId = "fleet-windows";

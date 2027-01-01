@@ -22,6 +22,7 @@ in {
     "darwinWorker"
     "darwinWorkspaceTools"
     "multiwireProxy"
+    "linuxWorker2"
   ];
   capabilityNames = [
     "llmProxy"

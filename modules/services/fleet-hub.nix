@@ -496,7 +496,10 @@ in {
             description = "User the worker's recycler runs as; the hub accepts only its UID for this worker.";
           };
           recyclerUnit = mkOption {
-            type = types.enum ["fleet-recycler.service" "fleet-recycler-windows.service" "fleet-recycler-darwin.service"];
+            type =
+              types.either
+              (types.enum ["fleet-recycler.service" "fleet-recycler-windows.service" "fleet-recycler-darwin.service"])
+              (types.strMatching "fleet-recycler@[a-z0-9][a-z0-9-]{0,31}\\.service");
             default = "fleet-recycler.service";
           };
         };
@@ -618,6 +621,8 @@ in {
         message = "services.fleetHub: recyclers must not repeat a unit.";
       }
       {
+        # Includes templated `fleet-recycler@<name>.service` units: no two
+        # workers share one.
         assertion = lib.length (lib.unique (map (r: r.recyclerUnit) cfg.recyclers)) == lib.length cfg.recyclers;
         message = "services.fleetHub: recyclers must not repeat a recyclerUnit.";
       }

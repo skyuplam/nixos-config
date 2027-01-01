@@ -421,28 +421,29 @@
     runtimeDisk = "/var/lib/sandboxvm/fleet-windows/mapped-runtime.raw";
     readyTimeoutSec = 219;
   };
+  sandboxAgentInput =
+    fleetWindowsFixture.network
+    // {
+      name = "pi-agent";
+      inherit (mixedSandbox.sandboxvm.vms.pi-agent) tap mac guestAddress vcpu memoryMiB;
+      sshHostPublicKey = windowsVm.sshHostPublicKey + " linux-fixture";
+      inputDir = "/srv/linux/input";
+      piDir = "/srv/linux/pi";
+      gcloudDir = "/srv/linux/gcloud";
+      authorizedKey = windowsVm.sshHostPublicKey;
+      agentUid = 1000;
+      agentGid = 1000;
+      vsockCid = 3;
+      varDiskMiB = 1024;
+      workDiskMiB = 1024;
+      nixStoreMiB = 1024;
+    };
   hostSandbox = evalSandboxVm {
     sandboxModules = [./sandboxvm/default.nix];
     inputs = {
       microvm.nixosModules.host.options.microvm.vms = attrsOption;
       nix-secrets = {
-        sandboxvm =
-          fleetWindowsFixture.network
-          // {
-            name = "pi-agent";
-            inherit (mixedSandbox.sandboxvm.vms.pi-agent) tap mac guestAddress vcpu memoryMiB;
-            sshHostPublicKey = windowsVm.sshHostPublicKey + " linux-fixture";
-            inputDir = "/srv/linux/input";
-            piDir = "/srv/linux/pi";
-            gcloudDir = "/srv/linux/gcloud";
-            authorizedKey = windowsVm.sshHostPublicKey;
-            agentUid = 1000;
-            agentGid = 1000;
-            vsockCid = 3;
-            varDiskMiB = 1024;
-            workDiskMiB = 1024;
-            nixStoreMiB = 1024;
-          };
+        sandboxvm = sandboxAgentInput;
         sandboxvmWindows = {
           name = "interactive-windows";
           id = "interactive-win";
@@ -932,6 +933,111 @@
       "recycler fixture did not reject ${name} with a failed assertion")
     (builtins.attrNames invalid);
 
+  linux2RecyclerConfig = {
+    workerId = "fleet-linux-2";
+    vmName = "fleet-linux-2";
+  };
+  evalTemplatedRecycler = instances: legacy:
+    evalRecycler {fleetRecycler = legacy // {inherit instances;};};
+  templatedRecycler = evalTemplatedRecycler {linux-2 = linux2RecyclerConfig;} (linux // {inherit windows;});
+  templatedRecyclerViolations = let
+    cfg = templatedRecycler;
+    service = cfg.systemd.services."fleet-recycler@linux-2" or {};
+    helper = cfg.systemd.services."fleet-vm-restart-linux-2@" or {};
+    socket = cfg.systemd.sockets.fleet-vm-restart-linux-2 or {};
+    socketPath = "/run/fleet-vm-restart-linux-2.sock";
+    account = "fleet-recycler-linux-2";
+    streamDirectives = lib.toList (socket.socketConfig.ListenStream or []) ++ (socket.listenStreams or []);
+    listenStreams =
+      lib.foldl' (paths: stream:
+        if stream == ""
+        then []
+        else paths ++ [stream]) []
+      streamDirectives;
+    hidden = serviceName: cfg.systemd.services.${serviceName}.serviceConfig.InaccessiblePaths or [];
+    hubEntries = lib.filter (r: r.workerId == "fleet-linux-2") cfg.services.fleetHub.recyclers;
+    hubUnits = lib.splitString "," (cfg.systemd.services.fleet-hub.environment.FLEET_RECYCLER_UNITS or "");
+    requireRejection = label: expected: tested:
+      lib.optional (!(lib.elem expected (failedAssertions tested))) "templated recycler did not reject ${label} with: ${expected}";
+    named = name: legacy: evalTemplatedRecycler {${name} = linux2RecyclerConfig;} legacy;
+    instanceNameCheck = name:
+      requireRejection "instance name ${name}"
+      ''services.fleetRecycler: instance name ${builtins.toJSON name} must match [a-z0-9][a-z0-9-]{0,15}.''
+      (named name linux);
+    evalHubPair = secondUnit:
+      evalRecycler {
+        fleetHub.recyclers = [
+          {
+            workerId = "fleet-linux-2";
+            unit = "microvm@fleet-linux-2.service";
+            recyclerUnit = "fleet-recycler@linux-2.service";
+            user = "fleet-recycler-linux-2";
+          }
+          {
+            workerId = "fleet-linux-3";
+            unit = "microvm@fleet-linux-3.service";
+            recyclerUnit = secondUnit;
+            user = "fleet-recycler-linux-3";
+          }
+        ];
+      };
+  in
+    map (message: "valid templated recycler failed an assertion: ${message}") (failedAssertions cfg)
+    ++ requireFields "templated recycler service" {
+      User = account;
+      Group = account;
+    } (service.serviceConfig or {})
+    ++ requireFields "templated recycler environment" {
+      FLEET_RECYCLER_WORKER = "fleet-linux-2";
+      FLEET_RECYCLER_UNIT = "microvm@fleet-linux-2.service";
+      FLEET_RECYCLER_RESTART_SOCKET = socketPath;
+    } (service.environment or {})
+    ++ lib.optional (listenStreams != [socketPath]) "templated restart socket must listen exclusively on ${socketPath}"
+    ++ requireFields "templated restart socket" {
+      Accept = true;
+      SocketMode = "0660";
+      SocketGroup = account;
+    } (socket.socketConfig or {})
+    ++ lib.optional (!(cfg.systemd.services ? "fleet-vm-restart-linux-2@")) "templated restart socket lacks its instance helper service"
+    ++ lib.optional (!(lib.any (command:
+      lib.elem "try-restart" (execWords command)
+      && lib.last (execWords command) == "microvm@fleet-linux-2.service") (lib.toList (helper.serviceConfig.ExecStart or []))))
+    "templated restart helper does not target microvm@fleet-linux-2.service"
+    ++ requireFields "templated recycler system user" {
+      isSystemUser = true;
+      group = account;
+    } (cfg.users.users.${account} or {})
+    ++ lib.optional (!(cfg.users.groups ? ${account})) "templated recycler lacks its dedicated group"
+    ++ lib.optional (!(lib.elem "-/run/fleet-vm-restart.sock" (hidden "fleet-recycler@linux-2")))
+    "templated recycler does not hide the legacy Linux restart socket"
+    ++ lib.optional (!(lib.elem "-/run/fleet-vm-restart-linux-2.sock" (hidden "fleet-recycler")))
+    "legacy Linux recycler does not hide the templated restart socket"
+    ++ lib.optional (map (r: r.recyclerUnit) hubEntries != ["fleet-recycler@linux-2.service"])
+    "hub must configure exactly one fleet-linux-2 recycler mapped to fleet-recycler@linux-2.service"
+    ++ lib.optional (!(lib.elem "fleet-linux-2=fleet-recycler@linux-2.service" hubUnits))
+    "hub environment lacks the fleet-linux-2 recycler unit mapping"
+    ++ lib.optional (!cfg.security.polkit.enable) "templated recycler polkit deny rule is not enabled"
+    ++ requireRejection "a workerId shared with the legacy recycler"
+    "services.fleetRecycler: workerId, windows.workerId, darwin.workerId and instances.<name>.workerId must differ."
+    (evalTemplatedRecycler {linux-2 = linux2RecyclerConfig // {inherit (linux) workerId;};} linux)
+    ++ requireRejection "a VM unit shared with the legacy recycler"
+    "services.fleetRecycler: every recycler, including instances, must restart a different VM unit."
+    (evalTemplatedRecycler {linux-2 = linux2RecyclerConfig // {inherit (linux) vmName;};} linux)
+    ++ lib.optional (failedAssertions (named "abcdefghijklmnop" linux) != []) "templated recycler rejects a valid 16-character instance name"
+    ++ instanceNameCheck "abcdefghijklmnopq"
+    # The hub's unit type rejects uppercase before all assertions can be forced.
+    ++ lib.optional (!rejects (named "Linux-2" linux).services.fleetHub.recyclers)
+    "hub accepted the recycler unit generated by an uppercase instance name"
+    ++ lib.optional (failedAssertions (named "windows" linux) != []) "instance windows should be allowed when the legacy Windows recycler is off"
+    ++ requireRejection "the name windows with the legacy Windows recycler enabled"
+    ''services.fleetRecycler: instance name "windows" collides with the enabled recycler of that name.''
+    (named "windows" (linux // {inherit windows;}))
+    ++ lib.optional (failedAssertions (evalHubPair "fleet-recycler@linux-3.service") != []) "hub rejects distinct templated recycler units"
+    ++ lib.optional (failedAssertions (evalHubPair "fleet-recycler@linux-2.service")
+      != [
+        "services.fleetHub: recyclers must not repeat a recyclerUnit."
+      ]) "hub did not reject a duplicate templated recyclerUnit with its uniqueness assertion";
+
   darwinUnit = "sandboxvm-fleet-darwin.service";
   darwinProxyName = "sandboxvm-fleet-darwin";
   darwinKnownHosts = "/run/fleet-darwin-vm/known_hosts";
@@ -1302,6 +1408,7 @@
     provisioned ? true,
     windowsOverrides ? {},
     darwinVm ? null,
+    sandboxVmInputs ? null,
     windowsService ? (hostOverrides.windowsWorker or (builtins.elem "windowsWorker" checkedInHostOptions)),
   }:
     (lib.evalModules {
@@ -1316,11 +1423,14 @@
                   recyclerSocket = true;
                 }
                 // capabilitiesOverride;
-              packages.${pkgs.stdenv.hostPlatform.system} = {
-                fleet-runtime = pkgs.hello;
-                fleet-git-service = pkgs.hello;
-              };
+              packages.${pkgs.stdenv.hostPlatform.system} =
+                {
+                  fleet-runtime = pkgs.hello;
+                  fleet-git-service = pkgs.hello;
+                }
+                // lib.optionalAttrs (sandboxVmInputs != null) {lean-toolchain = pkgs.hello;};
             };
+          microvm.nixosModules.host = {};
           nix-secrets =
             {
               sandboxvm.name = "agent-fixture";
@@ -1343,7 +1453,12 @@
               tlamini = darwinVmHostSettings // {inherit (windowsVm) sshHostPublicKey;};
               fleetVertexProject = "fixture-project";
             }
-            // lib.optionalAttrs (darwinVm != null) {tlaminiDarwinVm = darwinVm;};
+            // lib.optionalAttrs (darwinVm != null) {tlaminiDarwinVm = darwinVm;}
+            // (
+              if sandboxVmInputs == null
+              then {}
+              else sandboxVmInputs
+            );
         };
       };
       modules = [
@@ -1363,7 +1478,9 @@
         in
           host
           // {
-            imports = builtins.filter (path: lib.elem path fleetModules) host.imports;
+            imports =
+              builtins.filter (path: lib.elem path fleetModules) host.imports
+              ++ lib.optional (sandboxVmInputs != null) ./sandboxvm/default.nix;
             fleet.host = host.fleet.host // lib.mapAttrs (_: lib.mkDefault) hostDefaults;
           })
         commonStubs
@@ -1379,13 +1496,13 @@
           config =
             {
               _module.check = false;
-              microvm.vms.fleet-linux-fixture = {};
               # Only explicit snapshot cases inherit any checked-in toggle.
               fleet.host =
                 lib.genAttrs
                 (builtins.filter (name: !(builtins.elem name checkedInHostOptions)) fleetHostOptionNames)
                 (name: lib.mkForce (hostOverrides.${name} or false));
             }
+            // lib.optionalAttrs (sandboxVmInputs == null) {microvm.vms.fleet-linux-fixture = {};}
             // lib.optionalAttrs windowsService {
               # This fixture excludes ./sandboxvm, which normally defines the unit.
               systemd.services.sandboxvm-fleet-windows = {};
@@ -1705,9 +1822,109 @@
           capabilitiesOverride = removeAttrs merged.capabilitiesOverride (lib.optional (args ? omitCapability) args.omitCapability);
         });
   in {inherit fixture;};
-  workersById = cfg: id:
-    builtins.filter (worker: worker.workerId == id)
-    (builtins.fromJSON (builtins.unsafeDiscardStringContext cfg.services.fleetHub.workersJson.text));
+  fleetWorkers = cfg:
+    builtins.fromJSON (builtins.unsafeDiscardStringContext cfg.services.fleetHub.workersJson.text);
+  workersById = cfg: id: builtins.filter (worker: worker.workerId == id) (fleetWorkers cfg);
+  amdWsLinuxWorker2Violations = let
+    firstVm = {
+      name = "fleet-linux-fixture";
+      id = "fleet-linux";
+      tap = "tap-fleet-linux";
+      mac = "52:54:00:12:34:57";
+      guestAddress = "192.168.83.21";
+      vsockCid = 4;
+      inherit (windowsVm) sshHostPublicKey vcpu memoryMiB;
+      inherit (sandboxAgentInput) agentUid agentGid varDiskMiB workDiskMiB nixStoreMiB;
+      forcedCommandAuthorizedKey = darwinVmKeys.agent;
+    };
+    secondVm =
+      firstVm
+      // {
+        name = "fleet-linux-2";
+        id = "fleet-linux-2";
+        tap = "tap-fleet-ln2";
+        mac = "52:54:00:12:34:5a";
+        guestAddress = "192.168.83.24";
+        vsockCid = 5;
+        sshHostPublicKey = darwinVmKeys.admin;
+        forcedCommandAuthorizedKey = darwinVmKeys.worker;
+      };
+    fixture = {
+      enabled ? false,
+      recyclerTemplate ? true,
+      provisionedVm ? null,
+    }:
+      evalAmdWs {
+        checkedInHostOptions = lib.optional (!enabled) "linuxWorker2";
+        hostOverrides = {
+          autoRecycle = true;
+          linuxWorker2 = enabled;
+        };
+        capabilitiesOverride = {inherit recyclerTemplate;};
+        provisioned = false;
+        sandboxVmInputs = {
+          sandboxvm = sandboxAgentInput;
+          sandboxvmFleet = firstVm;
+          sandboxvmFleet2 = provisionedVm;
+        };
+      };
+    baseline = fixture {recyclerTemplate = false;};
+    optedIn = fixture {
+      enabled = true;
+      provisionedVm = secondVm;
+    };
+    unsupported = fixture {
+      enabled = true;
+      recyclerTemplate = false;
+      provisionedVm = secondVm;
+    };
+    colliding = fixture {
+      enabled = true;
+      provisionedVm = secondVm // {inherit (firstVm) vsockCid;};
+    };
+    workerIds = cfg: lib.sort builtins.lessThan (map (worker: worker.workerId) (fleetWorkers cfg));
+    worker2 = builtins.head ((workersById optedIn "fleet-linux-2") ++ [{}]);
+    vm2 = optedIn.sandboxvm.vms.fleet-linux-2 or {};
+    hubMappings = cfg: map (r: r.recyclerUnit) (lib.filter (r: r.workerId == "fleet-linux-2") cfg.services.fleetHub.recyclers);
+    hubUnits = lib.splitString "," (optedIn.systemd.services.fleet-hub.environment.FLEET_RECYCLER_UNITS or "");
+  in
+    map (message: "amd-ws linuxWorker2 default failed an assertion: ${message}") (failedAssertions baseline)
+    ++ requireFields "amd-ws host default" {linuxWorker2 = false;} baseline.fleet.host
+    ++ proxyPolicyWiringViolations "amd-ws linuxWorker2 default" baseline
+    ++ requireFields "amd-ws default proxy policy" {maxConcurrentStreams = 4;} (proxyPolicy baseline)
+    ++ lib.optional (workerIds baseline != ["fleet-linux"]) "amd-ws default must register only fleet-linux in the Linux fixture"
+    ++ lib.optional (baseline.systemd.services ? "fleet-recycler@linux-2") "amd-ws default unexpectedly defines the second Linux recycler unit"
+    ++ lib.optional (baseline.services.fleetHub.sshKeyFiles ? fleet_linux_2_ssh || hubMappings baseline != [])
+    "amd-ws default unexpectedly wires a second Linux worker credential or recycler"
+    ++ lib.optional (failedAssertions unsupported
+      != [
+        "amd-ws: enableFleetLinuxWorker2 needs a pi-config input with recyclerTemplate support (fleet-recycler@<name>.service)."
+      ]) "amd-ws with linuxWorker2 but without recyclerTemplate support must fail its prerequisite assertion"
+    ++ map (message: "amd-ws linuxWorker2 opt-in failed an assertion: ${message}") (failedAssertions optedIn)
+    ++ proxyPolicyWiringViolations "amd-ws linuxWorker2 opt-in" optedIn
+    ++ requireFields "amd-ws opt-in proxy policy" {maxConcurrentStreams = 6;} (proxyPolicy optedIn)
+    ++ lib.optional (workerIds optedIn != ["fleet-linux" "fleet-linux-2"]) "amd-ws opt-in must register both Linux workers exactly once"
+    ++ requireFields "amd-ws fleet-linux-2 SSH transport" {
+      hostAlias = secondVm.guestAddress;
+      identityFile = "/run/credentials/fleet-hub.service/fleet_linux_2_ssh";
+    } (worker2.ssh or {})
+    ++ requireFields "amd-ws fleet-linux-2 SSH credential" {
+      fleet_linux_2_ssh = "/run/secrets/fleet-nixos-worker-2-key";
+    }
+    optedIn.services.fleetHub.sshKeyFiles
+    ++ requireFields "sandboxvm second Linux VM" {
+      os = "fleet-nixos";
+      inherit (secondVm) id tap mac guestAddress sshHostPublicKey;
+    }
+    vm2
+    ++ requireFields "sandboxvm second Linux VM vsock" {vsockCid = 5;} (vm2.fleetNixos or {})
+    ++ lib.optional (!(optedIn.microvm.vms ? fleet-linux-2)) "sandboxvm does not define the second Linux microVM"
+    ++ lib.optional (!(optedIn.systemd.services ? "fleet-recycler@linux-2")
+      || hubMappings optedIn != ["fleet-recycler@linux-2.service"]
+      || !(lib.elem "fleet-linux-2=fleet-recycler@linux-2.service" hubUnits))
+    "amd-ws opt-in does not wire fleet-linux-2 to fleet-recycler@linux-2.service"
+    ++ lib.optional (failedAssertions colliding != ["sandboxvm: microVM vsock CIDs must be unique."])
+    "sandboxvm did not reject a vsock CID shared by the two Linux workers with its uniqueness assertion";
   amdWsCheckedInViolations = let
     checkedInArgs = {
       checkedInHostOptions = fleetHostOptionNames;
@@ -2829,6 +3046,7 @@
     print(f"ShellCheck passed: {checked} distinct rendered Fleet shell scripts", flush=True)
   '';
   polkitRules = pkgs.writeText "dual-recycler-polkit.js" recyclerModes.dual.security.polkit.extraConfig;
+  templatedPolkitRules = pkgs.writeText "templated-recycler-polkit.js" templatedRecycler.security.polkit.extraConfig;
   checkPolkit = pkgs.writeText "check-dual-recycler-polkit.js" ''
     const assert = require("node:assert/strict");
     const rules = [];
@@ -2838,6 +3056,7 @@
     assert.equal(verdict("fleet-recycler"), polkit.Result.NO);
     assert.equal(verdict("fleet-recycler-windows"), polkit.Result.NO);
     assert.equal(verdict("fleet-recycler-darwin"), polkit.Result.NO);
+    for (const user of process.argv.slice(3)) assert.equal(verdict(user), polkit.Result.NO, user);
     assert.equal(verdict("unrelated-fixture"), undefined);
   '';
   expectedKnownHosts = pkgs.writeText "expected-windows-known-hosts" "192.168.83.20 ${windowsVm.sshHostPublicKey}\n";
@@ -2853,6 +3072,7 @@
     ++ defaultViolations
     ++ amdWsProxyPolicyViolations
     ++ amdWsMultiwireProxyViolations
+    ++ amdWsLinuxWorker2Violations
     ++ amdWsWindowsViolations
     ++ amdWsCheckedInViolations
     ++ amdWsDarwinViolations
@@ -2862,6 +3082,7 @@
     ++ systemdProofViolations
     ++ fleetWindowsViolations
     ++ recyclerViolations
+    ++ templatedRecyclerViolations
     ++ darwinHubKeyViolations
     ++ darwinRecyclerViolations
     ++ tlaminiDarwinVmViolations;
@@ -2930,6 +3151,7 @@ in
       check_exports ${hubLauncher "dual"} FLEET_RECYCLER_UIDS FLEET_RECYCLER_UID
       check_exports ${hubLauncher "windowsOnly"} FLEET_RECYCLER_UIDS FLEET_RECYCLER_UID
       node ${checkPolkit} ${polkitRules}
+      node ${checkPolkit} ${templatedPolkitRules} fleet-recycler-linux-2
       known_hosts=$(jq -er '.[] | select(.workerId == "fleet-windows") | .ssh.knownHostsFile' ${enabledWs.services.fleetHub.workersJson})
       cmp ${expectedKnownHosts} "$known_hosts"
       # Validate the emitted scripts without starting systemd or connecting to a host.

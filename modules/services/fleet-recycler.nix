@@ -1,17 +1,20 @@
 # Automatic recycling of Fleet worker VMs (pi-config ADR 0009): a Linux
 # microVM, a Windows VM and a macOS VM, each optional and with its own recycler
-# service.
+# service. `instances` adds further Linux microVM workers.
 #
 # The Linux recycler runs as `fleet-recycler`, the others as
-# `fleet-recycler-windows` and `fleet-recycler-darwin`. When the hub reports that a task finished, a recycler
+# `fleet-recycler-windows` and `fleet-recycler-darwin`, and each instance as
+# `fleet-recycler@<name>.service` with the user `fleet-recycler-<name>`.
+# When the hub reports that a task finished, a recycler
 # restarts its worker's VM and confirms the recycle to the hub. It has no SSH
 # keys, model credentials or writable state, and no root of its own. Connecting to its private socket triggers one fixed root command, a
 # `systemctl try-restart` of that one unit. `polkit` grants it nothing.
 # With `notifyUser`, that user gets a desktop notification when one gives up.
 #
 # Opt-in: nothing is created or changed unless `services.fleetRecycler.enable`,
-# `services.fleetRecycler.windows.enable` or
-# `services.fleetRecycler.darwin.enable`.
+# `services.fleetRecycler.windows.enable`,
+# `services.fleetRecycler.darwin.enable` or a non-empty
+# `services.fleetRecycler.instances`.
 {
   config,
   lib,
@@ -21,14 +24,19 @@
   inherit (lib) mkOption types;
   cfg = config.services.fleetRecycler;
   hubCfg = config.services.fleetHub;
-  anyEnabled = cfg.enable || cfg.windows.enable || cfg.darwin.enable;
+  anyEnabled = cfg.enable || cfg.windows.enable || cfg.darwin.enable || cfg.instances != {};
 
   # `toString`: an unset value must reach the assertions, not abort evaluation.
   linuxUnit = "microvm@${toString cfg.vmName}.service";
   linuxSocket = "/run/fleet-vm-restart.sock";
   windowsSocket = "/run/fleet-vm-restart-windows.sock";
   darwinSocket = "/run/fleet-vm-restart-darwin.sock";
-  restartSockets = [linuxSocket windowsSocket darwinSocket];
+  instanceSocket = name: "/run/fleet-vm-restart-${name}.sock";
+  instanceUser = name: "fleet-recycler-${name}";
+  restartSockets = [linuxSocket windowsSocket darwinSocket] ++ map instanceSocket (lib.attrNames cfg.instances);
+  recyclerUsers =
+    ["fleet-recycler" "fleet-recycler-windows" "fleet-recycler-darwin"]
+    ++ map instanceUser (lib.attrNames cfg.instances);
 
   # pi-config's safe identifier grammar. It excludes the `,` and `=` that
   # separate entries in FLEET_RECYCLER_WORKERS.
@@ -286,8 +294,23 @@
       workerId = toString cfg.darwin.workerId;
       inherit (cfg.darwin) unit;
       label = "macOS Fleet worker VM";
-    });
+    })
+    ++ lib.mapAttrsToList (name: instance:
+      mkRecyclerInstance {
+        serviceName = "fleet-recycler@${name}";
+        notifyServiceName = "fleet-recycler-${name}-notify";
+        socketName = "fleet-vm-restart-${name}";
+        helperName = "fleet-vm-restart-${name}@";
+        socketPath = instanceSocket name;
+        userName = instanceUser name;
+        socketGroup = instanceUser name;
+        inherit (instance) workerId;
+        unit = "microvm@${instance.vmName}.service";
+        label = "Fleet worker VM (${name})";
+      })
+    cfg.instances;
   workerIds = map (i: i.hubEntry.workerId) instances;
+  units = map (i: i.hubEntry.unit) instances;
 in {
   imports = [./fleet-hub.nix];
 
@@ -354,63 +377,119 @@ in {
         description = "Fixed systemd unit of the macOS Fleet worker VM's proxy.";
       };
     };
+
+    instances = mkOption {
+      type = types.attrsOf (types.submodule {
+        options = {
+          workerId = mkOption {
+            type = workerIdType;
+            example = "fleet-linux-2";
+            description = "Hub ID of this Linux microVM worker.";
+          };
+          vmName = mkOption {
+            type = types.strMatching "[A-Za-z0-9][A-Za-z0-9._-]{0,63}";
+            description = "Name of this worker's microVM. The unit is `microvm@<vmName>.service`.";
+          };
+        };
+      });
+      default = {};
+      description = ''
+        Further Linux microVM workers to recycle, each by its own
+        `fleet-recycler@<name>.service`. Names match `[a-z0-9][a-z0-9-]{0,15}`.
+      '';
+    };
   };
 
   config = lib.mkIf anyEnabled {
-    assertions = [
-      {
-        assertion = hubCfg.enable;
-        message = "services.fleetRecycler: services.fleetHub.enable must be true.";
-      }
-      {
-        assertion = !cfg.enable || cfg.workerId != null;
-        message = "services.fleetRecycler: workerId must be set.";
-      }
-      {
-        assertion = !cfg.enable || cfg.vmName != null;
-        message = "services.fleetRecycler: vmName must be set.";
-      }
-      {
-        assertion = !cfg.windows.enable || cfg.windows.workerId != null;
-        message = "services.fleetRecycler: windows.workerId must be set.";
-      }
-      {
-        assertion = lib.length (lib.unique workerIds) == lib.length workerIds;
-        message = "services.fleetRecycler: workerId, windows.workerId and darwin.workerId must differ.";
-      }
-      {
-        assertion = cfg.notifyUser == null || config.users.users ? ${cfg.notifyUser};
-        message = "services.fleetRecycler: notifyUser must be declared in users.users.";
-      }
-    ];
+    assertions =
+      [
+        {
+          assertion = hubCfg.enable;
+          message = "services.fleetRecycler: services.fleetHub.enable must be true.";
+        }
+        {
+          assertion = !cfg.enable || cfg.workerId != null;
+          message = "services.fleetRecycler: workerId must be set.";
+        }
+        {
+          assertion = !cfg.enable || cfg.vmName != null;
+          message = "services.fleetRecycler: vmName must be set.";
+        }
+        {
+          assertion = !cfg.windows.enable || cfg.windows.workerId != null;
+          message = "services.fleetRecycler: windows.workerId must be set.";
+        }
+        {
+          assertion = lib.length (lib.unique workerIds) == lib.length workerIds;
+          message = "services.fleetRecycler: workerId, windows.workerId, darwin.workerId and instances.<name>.workerId must differ.";
+        }
+        {
+          assertion = lib.length (lib.unique units) == lib.length units;
+          message = "services.fleetRecycler: every recycler, including instances, must restart a different VM unit.";
+        }
+        {
+          assertion = cfg.notifyUser == null || config.users.users ? ${cfg.notifyUser};
+          message = "services.fleetRecycler: notifyUser must be declared in users.users.";
+        }
+      ]
+      ++ lib.concatMap (name: [
+        {
+          # Keeps `fleet-recycler-<name>` within the 31 characters of a user name.
+          assertion = builtins.match "[a-z0-9][a-z0-9-]{0,15}" name != null;
+          message = "services.fleetRecycler: instance name ${builtins.toJSON name} must match [a-z0-9][a-z0-9-]{0,15}.";
+        }
+        {
+          # They would share a socket, a user and a notify service.
+          assertion = !(name == "windows" && cfg.windows.enable) && !(name == "darwin" && cfg.darwin.enable);
+          message = "services.fleetRecycler: instance name ${builtins.toJSON name} collides with the enabled recycler of that name.";
+        }
+      ]) (lib.attrNames cfg.instances);
 
     # The hub's side: it accepts each recycler's UID for its own worker only.
     services.fleetHub.recyclers = map (i: i.hubEntry) instances;
 
-    users.groups.fleet-recycler = lib.mkIf cfg.enable {};
-    users.groups.fleet-recycler-windows = lib.mkIf cfg.windows.enable {};
-    users.groups.fleet-recycler-darwin = lib.mkIf cfg.darwin.enable {};
-    users.users.fleet-recycler = lib.mkIf cfg.enable {
-      isSystemUser = true;
-      group = "fleet-recycler";
-      description = "Fleet worker VM recycler";
-      home = "/var/empty";
-      shell = "${pkgs.shadow}/bin/nologin";
-    };
-    users.users.fleet-recycler-windows = lib.mkIf cfg.windows.enable {
-      isSystemUser = true;
-      group = "fleet-recycler-windows";
-      description = "Windows Fleet worker VM recycler";
-      home = "/var/empty";
-      shell = "${pkgs.shadow}/bin/nologin";
-    };
-    users.users.fleet-recycler-darwin = lib.mkIf cfg.darwin.enable {
-      isSystemUser = true;
-      group = "fleet-recycler-darwin";
-      description = "macOS Fleet worker VM recycler";
-      home = "/var/empty";
-      shell = "${pkgs.shadow}/bin/nologin";
-    };
+    users.groups = lib.mkMerge [
+      {
+        fleet-recycler = lib.mkIf cfg.enable {};
+        fleet-recycler-windows = lib.mkIf cfg.windows.enable {};
+        fleet-recycler-darwin = lib.mkIf cfg.darwin.enable {};
+      }
+      (lib.mapAttrs' (name: _: lib.nameValuePair (instanceUser name) {}) cfg.instances)
+    ];
+    users.users = lib.mkMerge [
+      {
+        fleet-recycler = lib.mkIf cfg.enable {
+          isSystemUser = true;
+          group = "fleet-recycler";
+          description = "Fleet worker VM recycler";
+          home = "/var/empty";
+          shell = "${pkgs.shadow}/bin/nologin";
+        };
+        fleet-recycler-windows = lib.mkIf cfg.windows.enable {
+          isSystemUser = true;
+          group = "fleet-recycler-windows";
+          description = "Windows Fleet worker VM recycler";
+          home = "/var/empty";
+          shell = "${pkgs.shadow}/bin/nologin";
+        };
+        fleet-recycler-darwin = lib.mkIf cfg.darwin.enable {
+          isSystemUser = true;
+          group = "fleet-recycler-darwin";
+          description = "macOS Fleet worker VM recycler";
+          home = "/var/empty";
+          shell = "${pkgs.shadow}/bin/nologin";
+        };
+      }
+      (lib.mapAttrs' (name: _:
+          lib.nameValuePair (instanceUser name) {
+            isSystemUser = true;
+            group = instanceUser name;
+            description = "Fleet worker VM recycler (${name})";
+            home = "/var/empty";
+            shell = "${pkgs.shadow}/bin/nologin";
+          })
+        cfg.instances)
+    ];
 
     security.polkit.enable = true;
     # These users get nothing from polkit, which cannot see a D-Bus job mode: a
@@ -419,7 +498,7 @@ in {
     # `extraConfig` rules, so none of them can grant them anything.
     security.polkit.extraConfig = lib.mkBefore ''
       polkit.addRule(function(action, subject) {
-        if (["fleet-recycler", "fleet-recycler-windows", "fleet-recycler-darwin"].indexOf(subject.user) >= 0) {
+        if (${builtins.toJSON recyclerUsers}.indexOf(subject.user) >= 0) {
           return polkit.Result.NO;
         }
         return undefined;
