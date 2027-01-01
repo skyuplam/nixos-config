@@ -355,11 +355,11 @@
         "nixpkgs": "nixpkgs_3"
       },
       "locked": {
-        "lastModified": 1798790619,
-        "narHash": "sha256-/KBi5ajnBgit4Cx8qgD/7IRrUXjIGmJoQxqSEMDQEMM=",
+        "lastModified": 1798826124,
+        "narHash": "sha256-0Ryreftx9F0sjK126/wXtndGVh4gw93B99vDKbjeOyI=",
         "ref": "main",
-        "rev": "43cd6ba2c772b1c55ce11e3c2d196aad28c3a1dc",
-        "revCount": 340,
+        "rev": "0abdb482c986dcdc08cc3a79a7f2d776bf1d4b82",
+        "revCount": 356,
         "type": "git",
         "url": "file:./../pexip/pi-config?shadow=1"
       },
