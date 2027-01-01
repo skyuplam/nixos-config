@@ -773,9 +773,16 @@ pi_config_compat() {
     'gitService:fleet/git-service/main.ts:'
     'perWorkerRecyclerUids:fleet/hub/main.ts:FLEET_RECYCLER_UIDS'
   )
+  local -a rollout_names=(
+    roleCeilings protocolV3 decisionRecords persistentPins
+    recyclerTemplate multiwireProxy fvVerifier orchestrator
+  )
   local registry none all
   registry=$(evaluate "$T/no-runtime" good fleetRegistries) || fail 'cannot evaluate Fleet registries'
-  none=$(jq -ce '.capabilityNames | map({key:.,value:false}) | from_entries' <<< "$registry")
+  # Make the existing absence cases require every rollout key, even if the
+  # registry and helper were to drop the same key.
+  none=$(jq -ce --args '(.capabilityNames + $ARGS.positional) | map({key:.,value:false}) | from_entries' \
+    "${rollout_names[@]}" <<< "$registry")
   all=$none
   mkdir -p -- "$dir"/{empty,legacy,wrong-symbol}
   for isolated in "${cases[@]}"; do
@@ -804,6 +811,17 @@ pi_config_compat() {
     declaration=$(jq -cn --arg name "$name" '{fleetCapabilities:{($name):false}}')
     pi_config_compat_case "$name declared false despite legacy evidence" "$dir/legacy" "$declaration" "$expected"
     for value in '"yes"' 1; do
+      declaration=$(jq -cn --arg name "$name" --argjson value "$value" '{fleetCapabilities:{($name):$value}}')
+      pi_config_compat_case "$name rejects non-boolean declaration ($value)" "$dir/legacy" "$declaration" null
+    done
+  done
+  for name in "${rollout_names[@]}"; do
+    expected=$(jq -c --arg name "$name" '.[$name] = true' <<< "$none")
+    declaration=$(jq -cn --arg name "$name" '{fleetCapabilities:{($name):true}}')
+    pi_config_compat_case "$name declared true with no legacy files" "$dir/empty" "$declaration" "$expected"
+    declaration=$(jq -cn --arg name "$name" '{fleetCapabilities:{($name):false}}')
+    pi_config_compat_case "$name declared false on the legacy tree" "$dir/legacy" "$declaration" "$all"
+    for value in '"yes"' 1 null; do
       declaration=$(jq -cn --arg name "$name" --argjson value "$value" '{fleetCapabilities:{($name):$value}}')
       pi_config_compat_case "$name rejects non-boolean declaration ($value)" "$dir/legacy" "$declaration" null
     done

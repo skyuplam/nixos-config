@@ -33,6 +33,14 @@ in {
     "windowsTools"
     "darwinWorker"
     "darwinTools"
+    "roleCeilings"
+    "protocolV3"
+    "decisionRecords"
+    "persistentPins"
+    "recyclerTemplate"
+    "multiwireProxy"
+    "fvVerifier"
+    "orchestrator"
   ];
 
   # A secret in the Nix store is world-readable. The context check also

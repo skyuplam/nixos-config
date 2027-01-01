@@ -86,6 +86,15 @@
       && !(lib.hasInfix "allowWorkspaceTools: false" darwinProfile)
       && fileMentions "fleet/worker-shim/shim.ts" "darwinVm === 'tools-allowed'"
     );
+    # Rollout flags have no source markers: off unless declared.
+    roleCeilings = capability "roleCeilings" false;
+    protocolV3 = capability "protocolV3" false;
+    decisionRecords = capability "decisionRecords" false;
+    persistentPins = capability "persistentPins" false;
+    recyclerTemplate = capability "recyclerTemplate" false;
+    multiwireProxy = capability "multiwireProxy" false;
+    fvVerifier = capability "fvVerifier" false;
+    orchestrator = capability "orchestrator" false;
   };
 in
   assert builtins.sort builtins.lessThan (builtins.attrNames caps)

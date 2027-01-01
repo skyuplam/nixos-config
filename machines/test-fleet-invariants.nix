@@ -198,6 +198,21 @@
       lib.optional (compat piConfig != declared)
       "pi-config-compat ignores capabilities declared ${lib.boolToString value}")
     [true false];
+  # Rollout capabilities are opt-in even on a source tree we cannot read.
+  undeclaredRolloutViolations =
+    requireFields "pi-config-compat undeclared rollout capability" (lib.genAttrs [
+      "roleCeilings"
+      "protocolV3"
+      "decisionRecords"
+      "persistentPins"
+      "recyclerTemplate"
+      "multiwireProxy"
+      "fvVerifier"
+      "orchestrator"
+    ] (_: false)) (compat {
+      outPath = throw "pi-config-compat probed source tree for undeclared rollout capability";
+      fleetCapabilities = {};
+    });
   # A tree without any probed file: falling back to detection would succeed, so
   # only the type check can reject.
   declaring = fleetCapabilities: {
@@ -2723,6 +2738,7 @@
     constructorViolations
     ++ declaredViolations
     ++ nonBooleanViolations
+    ++ undeclaredRolloutViolations
     ++ windowsCapabilityViolations
     ++ darwinCapabilityViolations
     ++ windowsToolsCapabilityViolations

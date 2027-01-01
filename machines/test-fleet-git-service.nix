@@ -59,6 +59,7 @@
     printf 'before\n' > note.txt
     git add -- note.txt
     git commit -m before
+    git rev-parse HEAD > "$out/base.sha"
     git bundle create --version=2 -- "$out/base.bundle" refs/heads/main
     printf 'after\n' > note.txt
     git add -- note.txt
@@ -88,9 +89,11 @@
       assert.deepEqual([verified.bundlePath, verified.sha256, verified.bytes, verified.expandedBytes, verified.fileCount],
         [out, digest(saved), saved.length, 7, 1]);
     } else if (op === 'diff') {
-      const diff = await diffBundlesViaGitService({ socketPath, base, changed });
+      const expectedBaseCommitSha = readFileSync('${bundles}/base.sha', 'utf8').trim();
+      const diff = await diffBundlesViaGitService({ socketPath, base, changed, expectedBaseCommitSha });
       assert.equal(diff.bytes, diff.patch.length);
       assert.equal(diff.sha256, digest(diff.patch));
+      assert.deepEqual(diff.changedPaths, ['note.txt']);
       process.stdout.write(diff.patch);
     } else {
       assert.fail('unknown fixture operation');
@@ -131,7 +134,7 @@
         'op': 'route_dispatch',
         'input': {
             'taskId': 'vm-repo-principal', 'projectScope': '${repoScope}',
-            'platform': 'linux', 'taskClass': 'repo-workspace',
+            'platform': 'linux', 'taskClass': 'repo-workspace', 'role': 'scout',
             'repo': {'repoId': 'demo', 'ref': 'HEAD'},
             'untrustedData': [{'kind': 'fixture', 'provenance': 'vm-fixture', 'data': {'body': 'fixture'}}],
         },
@@ -332,12 +335,14 @@
       vertexProject = "fixture-project";
       workersJson = pkgs.writeText "fleet-git-test-workers.json" "[]";
       allowedModelsJson = pkgs.writeText "fleet-git-test-policy.json" (builtins.toJSON {
-        allowedModels = [{
-          provider = "anthropic-vertex";
-          modelId = "claude-sonnet-5-5";
-          vertexModelId = "claude-sonnet-5-5";
-          maxTokens = 512;
-        }];
+        allowedModels = [
+          {
+            provider = "anthropic-vertex";
+            modelId = "claude-sonnet-5-5";
+            vertexModelId = "claude-sonnet-5-5";
+            maxTokens = 512;
+          }
+        ];
         maxConcurrentStreams = 1;
         maxRequestsPerTask = 1;
         maxInputTokensPerTask = 4096;
@@ -371,67 +376,77 @@ in
     globalTimeout = 360;
     node.specialArgs.inputs.pi-config = pi;
     nodes.clean = {
-      imports = [common] ++ lib.optional hasRepoSnapshots {
-        users.users.route-client = {
-          isNormalUser = true;
-          uid = 1000;
-          extraGroups = ["fleet-hub"];
+      imports =
+        [common]
+        ++ lib.optional hasRepoSnapshots {
+          users.users.route-client = {
+            isNormalUser = true;
+            uid = 1000;
+            extraGroups = ["fleet-hub"];
+          };
+          users.users.repo-owner = {
+            isNormalUser = true;
+            uid = 1002;
+            homeMode = "755";
+          };
+          users.groups.fleet-recycler = {};
+          users.users.fleet-recycler = {
+            isSystemUser = true;
+            group = "fleet-recycler";
+          };
+          services.fleetGitService.repos.demo = repoPath;
+          # Check visibility inside systemd's real job sandbox without replacing
+          # the Git service executable or granting it any extra access.
+          systemd.services."fleet-git-service@".serviceConfig.ExecStartPre = pkgs.writeShellScript "fleet-git-vm-home-mask" ''
+            test -r ${repoPath}/note.txt && test ! -e ${hiddenHomeFile}
+          '';
+          services.fleetHub = {
+            dedicatedOperatorUser = true;
+            routePolicyJson = builtins.toFile "fleet-git-vm-route-policy.json" (builtins.toJSON {
+              maxTasksPer24h = 50;
+              grants = [
+                {
+                  uid = 1000;
+                  projectScope = repoScope;
+                  model = repoModel;
+                  taskClasses = ["text" "scratch-workspace"];
+                }
+              ];
+            });
+            operatorRepoGrants = [
+              {
+                projectScope = repoScope;
+                model = repoModel;
+                repos = ["demo"];
+                refs = ["HEAD"];
+                maxTasksPer24h = 50;
+              }
+            ];
+            # The hub requires an eligible worker before snapshotting. Use a
+            # configured Linux workspace worker with no SSH listener in this VM;
+            # the real dispatch should fail only downstream of successful staging.
+            recyclers = [
+              {
+                workerId = "route-fixture";
+                unit = "microvm@route-fixture.service";
+              }
+            ];
+            workersJson = lib.mkForce (pkgs.writeText "fleet-git-vm-route-workers.json" (builtins.toJSON [
+              {
+                workerId = "route-fixture";
+                agentRole = "fixture";
+                isolationProfile = "shareless-vm";
+                platform = "linux";
+                toolProfile = "workspace";
+                ssh = {
+                  hostAlias = "127.0.0.1";
+                  knownHostsFile = "${pkgs.emptyFile}";
+                  connectTimeoutSec = 2;
+                };
+              }
+            ]));
+          };
         };
-        users.users.repo-owner = {
-          isNormalUser = true;
-          uid = 1002;
-          homeMode = "755";
-        };
-        users.groups.fleet-recycler = {};
-        users.users.fleet-recycler = {
-          isSystemUser = true;
-          group = "fleet-recycler";
-        };
-        services.fleetGitService.repos.demo = repoPath;
-        # Check visibility inside systemd's real job sandbox without replacing
-        # the Git service executable or granting it any extra access.
-        systemd.services."fleet-git-service@".serviceConfig.ExecStartPre = pkgs.writeShellScript "fleet-git-vm-home-mask" ''
-          test -r ${repoPath}/note.txt && test ! -e ${hiddenHomeFile}
-        '';
-        services.fleetHub = {
-          dedicatedOperatorUser = true;
-          routePolicyJson = builtins.toFile "fleet-git-vm-route-policy.json" (builtins.toJSON {
-            maxTasksPer24h = 50;
-            grants = [{
-              uid = 1000;
-              projectScope = repoScope;
-              model = repoModel;
-              taskClasses = ["text" "scratch-workspace"];
-            }];
-          });
-          operatorRepoGrants = [{
-            projectScope = repoScope;
-            model = repoModel;
-            repos = ["demo"];
-            refs = ["HEAD"];
-            maxTasksPer24h = 50;
-          }];
-          # The hub requires an eligible worker before snapshotting. Use a
-          # configured Linux workspace worker with no SSH listener in this VM;
-          # the real dispatch should fail only downstream of successful staging.
-          recyclers = [{
-            workerId = "route-fixture";
-            unit = "microvm@route-fixture.service";
-          }];
-          workersJson = lib.mkForce (pkgs.writeText "fleet-git-vm-route-workers.json" (builtins.toJSON [{
-            workerId = "route-fixture";
-            agentRole = "fixture";
-            isolationProfile = "shareless-vm";
-            platform = "linux";
-            toolProfile = "workspace";
-            ssh = {
-              hostAlias = "127.0.0.1";
-              knownHostsFile = "${pkgs.emptyFile}";
-              connectTimeoutSec = 2;
-            };
-          }]));
-        };
-      };
       services.fleetHub.enableArtifacts = true;
       users.users.git-peer = {
         isNormalUser = true;
