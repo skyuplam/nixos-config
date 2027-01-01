@@ -147,9 +147,18 @@
         maxTokens = 8192;
       }) ["claude-opus-5.6" "claude-sonnet-5.6"]);
     maxConcurrentStreams = 4;
-    maxRequestsPerTask = 32;
-    maxInputTokensPerTask = 200000;
-    maxOutputTokensPerTask = 32768;
+    maxRequestsPerTask =
+      if piCompat.roleCeilings
+      then 96
+      else 32;
+    maxInputTokensPerTask =
+      if piCompat.roleCeilings
+      then 4000000
+      else 200000;
+    maxOutputTokensPerTask =
+      if piCompat.roleCeilings
+      then 128000
+      else 32768;
     maxContextChars = 400000;
     maxTrackedTasks = 10000;
     idleTaskTtlMs = 3600000;

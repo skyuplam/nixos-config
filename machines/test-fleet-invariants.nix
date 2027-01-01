@@ -1391,6 +1391,34 @@
         }
       ];
     }).config;
+  amdWsProxyPolicyViolations = let
+    check = roleCeilings: taskCaps: let
+      cfg = evalAmdWs {capabilitiesOverride = {inherit roleCeilings;};};
+      label = "amd-ws proxy policy (roleCeilings = ${builtins.toJSON roleCeilings})";
+      policyFile = cfg.services.fleetHub.allowedModelsJson;
+      # Inspect the text passed to writeText, not the unrealized store file.
+      policy = builtins.fromJSON (builtins.unsafeDiscardStringContext policyFile.text);
+    in
+      map (message: "${label} fixture failed an assertion: ${message}") (failedAssertions cfg)
+      ++ lib.optional ((cfg.systemd.services.fleet-llm-proxy.environment.FLEET_LLM_PROXY_POLICY or null) != toString policyFile)
+      "${label}: proxy does not use the inspected policy file"
+      ++ requireFields label ({
+          maxConcurrentStreams = 4;
+          maxContextChars = 400000;
+        }
+        // taskCaps)
+      policy;
+  in
+    check false {
+      maxRequestsPerTask = 32;
+      maxInputTokensPerTask = 200000;
+      maxOutputTokensPerTask = 32768;
+    }
+    ++ check true {
+      maxRequestsPerTask = 96;
+      maxInputTokensPerTask = 4000000;
+      maxOutputTokensPerTask = 128000;
+    };
   # The Windows behavior matrix opts into Linux recycling as a prerequisite.
   evalAmdWsWindows = args:
     evalAmdWs (args
@@ -2743,6 +2771,7 @@
     ++ darwinCapabilityViolations
     ++ windowsToolsCapabilityViolations
     ++ defaultViolations
+    ++ amdWsProxyPolicyViolations
     ++ amdWsWindowsViolations
     ++ amdWsCheckedInViolations
     ++ amdWsDarwinViolations
