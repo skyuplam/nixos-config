@@ -567,6 +567,31 @@ in {
       description = "cgroup `CPUQuota=` cap for `fleet-hub.service`.";
     };
 
+    hubTasksMax = mkOption {
+      type = types.ints.positive;
+      default = 256;
+      description = ''
+        cgroup `TasksMax=` cap for `fleet-hub.service`. The default matches
+        `./fleet-recycler.nix`: Bun starts threads per CPU, and the hub also
+        spawns `ssh` subprocesses.
+      '';
+    };
+
+    proxyMemoryMax = mkOption {
+      type = types.strMatching "[1-9][0-9]*[KMG]";
+      default = "512M";
+      description = "cgroup `MemoryMax=` cap for `fleet-llm-proxy.service`.";
+    };
+
+    proxyTasksMax = mkOption {
+      type = types.ints.positive;
+      default = 256;
+      description = ''
+        cgroup `TasksMax=` cap for `fleet-llm-proxy.service`. The default
+        matches `./fleet-recycler.nix`: Bun starts threads per CPU.
+      '';
+    };
+
     # Internal: how ./fleet-recycler.nix joins the hub and shares its settings.
     recyclers = mkOption {
       type = types.listOf (types.submodule {
@@ -846,8 +871,8 @@ in {
           LoadCredential =
             lib.optional hasVertex "vertex-sa:${cfg.vertexCredentialsFile}"
             ++ lib.optional hasCopilot "copilot-oauth:${cfg.copilotOAuthFile}";
-          MemoryMax = "512M";
-          TasksMax = 32;
+          MemoryMax = cfg.proxyMemoryMax;
+          TasksMax = cfg.proxyTasksMax;
           LimitNOFILE = 512;
           Restart = "on-failure";
           RestartSec = "5s";
@@ -946,7 +971,7 @@ in {
           # Resource bounds for the hub and its `ssh` subprocesses.
           MemoryMax = cfg.hubMemoryMax;
           CPUQuota = cfg.hubCpuQuota;
-          TasksMax = 64;
+          TasksMax = cfg.hubTasksMax;
           LimitNOFILE = 1024;
           RuntimeDirectory = "fleet-hub";
           RuntimeDirectoryMode = "0750";

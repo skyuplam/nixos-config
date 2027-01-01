@@ -131,6 +131,12 @@ fi
 if [[ -f modules/services/fleet-host-options.nix ]]; then
   cp -- modules/services/fleet-host-options.nix "$fixture/modules/services/"
 fi
+if [[ -f modules/services/fleet-orchestrator.nix ]]; then
+  cp -- modules/services/fleet-orchestrator.nix "$fixture/modules/services/"
+fi
+if [[ -f modules/services/fleet-fv-verifier.nix ]]; then
+  cp -- modules/services/fleet-fv-verifier.nix "$fixture/modules/services/"
+fi
 for key in worker agent admin host vmctl relay darwin-worker; do
   ssh-keygen -q -t ed25519 -N '' -C fixture -f "$T/$key" || fail 'could not generate public key fixture'
   cp -- "$T/$key.pub" "$fixture/$key.pub"
@@ -435,6 +441,7 @@ in {
     options.fleet.tlamini.enable = (lib.mkEnableOption "fixture worker") // { default = true; };
   }]);
   config = summary ws // {
+    hostKeys = hostKeys;
     toggleValues = { host = ws.fleet.host; worker = mac.fleet.tlamini.enable; };
     macErrors = failed mac;
     recycleEnabled = ws.services.fleetRecycler.enable;
@@ -2019,8 +2026,9 @@ config_state() {
   evaluate "$src" good config "$toggles" > "$cfg" || fail "cannot evaluate state $state"
   jq -e --argjson w "$w" --argjson r "$r" --argjson c "$c" --argjson old "$old" '
     def enabled($n; $v): if $n == 1 then [$v] else [] end;
-    .toggleValues == {host:{artifacts:false,autoRecycle:false,autoRoute:false,copilot:($c == 1),darwinWorker:false,
-      darwinWorkspaceTools:false,multiwireProxy:false,tlamini:($r == 1),windowsWorker:false,windowsWorkspaceTools:false,workspaceTools:false},worker:($w == 1)} and
+    (.hostKeys | length >= 17) and
+    .toggleValues == {host: ((.hostKeys | map({key: ., value: false}) | from_entries)
+      + {copilot:($c == 1), tlamini:($r == 1)}), worker:($w == 1)} and
     (.errors | length) == (if $old then $r + $c else 0 end) and
     (.macErrors | length) == (if $old then $w else 0 end) and
     .recycleEnabled == false and .recyclerPresent == false and .restartHelperPresent == false and
@@ -2140,22 +2148,26 @@ workspace_off() {
 workspace_checked_in() {
   local config
   # Use the real pi-config source so the worker and tools prerequisites are checked.
-  # The Linux worker omits toolProfile in its default (none) mode.
+  # The Linux workers omit toolProfile in their default (none) mode.
   config=$(evaluate "$current_pi" checked-in-workspace config) || fail 'cannot evaluate checked-in Fleet toggles'
   jq -e '.errors == [] and .macErrors == []' <<< "$config" >/dev/null \
     || fail 'checked-in Fleet toggles have failed assertions'
   jq -e '
     def profile($on): if $on then "workspace" else "none" end;
     def worker($id): map(select(.workerId == $id));
+    def linux_profiles($id): worker($id) | map(if has("toolProfile") then .toolProfile else "none" end);
     .toggleValues.host as $toggles |
     .workers | fromjson |
-    (worker("fleet-linux") | map(if has("toolProfile") then .toolProfile else "none" end)) == [profile($toggles.workspaceTools)] and
+    linux_profiles("fleet-linux") == [profile($toggles.workspaceTools)] and
+    linux_profiles("fleet-linux-2") == (if $toggles.linuxWorker2 then [profile($toggles.workspaceTools)] else [] end) and
+    linux_profiles("fleet-rust-verifier") == (if $toggles.rustVerifierVm then [profile($toggles.workspaceTools)] else [] end) and
     (worker("fleet-windows") | map(.toolProfile)) ==
       (if $toggles.windowsWorker then [profile($toggles.windowsWorkspaceTools)] else [] end) and
     (worker("fleet-darwin") | map(.toolProfile)) ==
       (if $toggles.darwinWorker then [profile($toggles.darwinWorkspaceTools)] else [] end) and
     (worker("tlamini") | map(has("toolProfile"))) == (if $toggles.tlamini then [false] else [] end) and
-    all(.[]; .workerId == "fleet-linux" or .workerId == "fleet-windows" or .workerId == "fleet-darwin" or (has("toolProfile") | not))
+    all(.[]; .workerId == "fleet-linux" or .workerId == "fleet-linux-2" or .workerId == "fleet-rust-verifier"
+      or .workerId == "fleet-windows" or .workerId == "fleet-darwin" or (has("toolProfile") | not))
   ' <<< "$config" >/dev/null || fail 'checked-in workers JSON does not match the evaluated Fleet host toggles'
   pass 'workspace as checked in: no failed assertions; workers and tool profiles follow Fleet host toggles'
 }

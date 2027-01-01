@@ -736,6 +736,33 @@
       ];
     }).config;
 
+  hubResourceViolations = let
+    check = label: cfg: proxyLimits: hubTasksMax:
+      requireFields "${label}/fleet-llm-proxy" proxyLimits cfg.systemd.services.fleet-llm-proxy.serviceConfig
+      ++ requireFields "${label}/fleet-hub" {TasksMax = hubTasksMax;} cfg.systemd.services.fleet-hub.serviceConfig;
+    overridden = evalRecycler {
+      fleetHub = {
+        proxyMemoryMax = "1G";
+        proxyTasksMax = 128;
+        hubTasksMax = 192;
+      };
+    };
+    invalid = evalRecycler {fleetHub.proxyMemoryMax = "512MB";};
+  in
+    check "default" (evalRecycler {}) {
+      MemoryMax = "512M";
+      TasksMax = 256;
+    }
+    256
+    ++ check "overridden" overridden {
+      MemoryMax = "1G";
+      TasksMax = 128;
+    }
+    192
+    # Force only the option, so unrelated service or assertion failures cannot satisfy rejection.
+    ++ lib.optional (!rejects invalid.services.fleetHub.proxyMemoryMax)
+    "services.fleetHub.proxyMemoryMax accepts invalid value 512MB";
+
   evalStage4Services = testPkgs: services:
     (lib.evalModules {
       specialArgs.pkgs = testPkgs;
@@ -3598,6 +3625,7 @@
     ++ darwinCapabilityViolations
     ++ windowsToolsCapabilityViolations
     ++ defaultViolations
+    ++ hubResourceViolations
     ++ stage3BHubViolations
     ++ amdWsStage3BViolations
     ++ stage4ServiceViolations
