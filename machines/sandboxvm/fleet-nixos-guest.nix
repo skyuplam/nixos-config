@@ -43,7 +43,8 @@
     settings = {
       inherit name;
       inherit (vm) tap mac guestAddress vcpu memoryMiB hostKeyShareDir;
-      inherit (vm.fleetNixos) profile forcedCommandAuthorizedKey agentUid agentGid vsockCid varDiskMiB workDiskMiB nixStoreMiB;
+      profile = vm.fleetNixos.profile or "standard";
+      inherit (vm.fleetNixos) forcedCommandAuthorizedKey agentUid agentGid vsockCid varDiskMiB workDiskMiB nixStoreMiB;
       inherit (cfg.network) hostAddress prefixLength;
       fleetRuntime =
         if vm.fleetNixos.fleetRuntimePackage != null
@@ -510,7 +511,7 @@ in {
         }
       ]
       # Rust builds need this much guest RAM and /work space.
-      ++ lib.optionals (vm.fleetNixos.profile == "rust-verifier") [
+      ++ lib.optionals ((vm.fleetNixos.profile or "standard") == "rust-verifier") [
         {
           assertion = vm.memoryMiB >= 4096;
           message = "sandboxvm: Fleet VM ${name} uses the rust-verifier profile and needs memoryMiB of at least 4096 (MiB of RAM).";

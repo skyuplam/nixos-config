@@ -345,6 +345,7 @@
     sshHostKeyFileName = "limits_host_ed25519_key";
     sshHostPublicKey = "ssh-ed25519 placeholder";
     fleetNixos = {
+      profile = "standard";
       agentUid = limitsUid;
       agentGid = limitsUid;
       forcedCommandAuthorizedKey = "ssh-ed25519 LIMITS_CLIENT_KEY";
