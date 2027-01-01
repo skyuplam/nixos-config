@@ -460,7 +460,7 @@ in {
     # nix-secrets.
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
-    linuxWorker2 = lib.mkDefault false;
+    linuxWorker2 = lib.mkDefault true;
 
     # Restore-epoch guard on the hub: after a database restore it refuses every
     # effect until root raises the epoch. Needs a pi-config input with

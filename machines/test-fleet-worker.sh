@@ -179,12 +179,19 @@ let
   inherit (lib) mkOption types;
   system = pkgs.stdenv.hostPlatform.system;
   package = pkgs.emptyDirectory; # inert stand-in; never built or executed
+  checkedInWs = toggles == null;
   checkedInWorkspace = caseName == "checked-in-workspace";
   darwinSshFixture = caseName == "darwin-sshd";
   shimCliFixture = caseName == "shim-cli";
   windowsFixture = checkedInWorkspace || shimCliFixture;
   inputs = {
-    nix-secrets = import ./nix-secrets.nix caseName // lib.optionalAttrs windowsFixture {
+    nix-secrets = import ./nix-secrets.nix caseName // lib.optionalAttrs checkedInWs {
+      sandboxvmFleet2 = {
+        name = "fleet-linux-2";
+        guestAddress = "fleet-guest-2.fixture";
+        sshHostPublicKey = builtins.readFile ./host.pub;
+      };
+    } // lib.optionalAttrs windowsFixture {
       sandboxvmFleetWindows = {
         id = "fleet-windows";
         guestAddress = "192.0.2.20";
@@ -206,10 +213,11 @@ let
         mkFleetWindowsRuntime = _: throw "the Fleet worker test must not build a Windows runtime";
       };
       packages.${system} = { fleet-runtime = package; fleet-cli = package; fleet-git-service = package; };
-    } // lib.optionalAttrs (checkedInWorkspace || darwinSshFixture || shimCliFixture) {
-      fleetCapabilities = { darwinWorker = true; }
+    } // lib.optionalAttrs (checkedInWs || checkedInWorkspace || darwinSshFixture || shimCliFixture) {
+      fleetCapabilities = lib.optionalAttrs (checkedInWorkspace || darwinSshFixture || shimCliFixture) { darwinWorker = true; }
         // lib.optionalAttrs checkedInWorkspace { darwinTools = true; multiwireProxy = true; }
-        // lib.optionalAttrs darwinSshFixture { llmProxy = true; };
+        // lib.optionalAttrs darwinSshFixture { llmProxy = true; }
+        // lib.optionalAttrs checkedInWs { recyclerTemplate = true; };
     };
   };
   eval = modules: (lib.evalModules { inherit modules; specialArgs = { inherit inputs lib pkgs; }; }).config;
@@ -229,7 +237,7 @@ let
   workerModule = ./machines/tlamini-fleet-worker.nix;
   darwinVmModule = ./machines/tlamini-fleet-darwin-vm.nix;
   darwinVmSwitch = [ "fleet" "tlaminiDarwinVm" "enable" ];
-  wsOverrides = lib.optionalAttrs (toggles != null) {
+  wsOverrides = lib.optionalAttrs (!checkedInWs) {
     fleet.host = lib.genAttrs hostKeys
       (key: lib.mkForce (toggles.${key} or false));
   };
@@ -283,7 +291,8 @@ let
     inherit (cfg) assertions sops;
     services = { inherit (cfg.services) fleetHub fleetRecycler fleetDarwinProxy; }
       // lib.optionalAttrs hasGitService { inherit (cfg.services) fleetGitService; };
-    microvm.vms = lib.optionalAttrs (caseName != "missing-vm") { fleet-fixture = {}; };
+    microvm.vms = lib.optionalAttrs (caseName != "missing-vm") { fleet-fixture = {}; }
+      // lib.optionalAttrs checkedInWs { fleet-linux-2 = {}; };
   } // lib.optionalAttrs windowsFixture {
     # The sandbox module that defines this service is excluded above.
     systemd.services = { sandboxvm-fleet-windows = {}; sandboxvm-fleet-darwin = {}; };
@@ -304,6 +313,7 @@ let
       systemd.mounts = opt (types.listOf types.raw) [];
       sops.secrets = opt (types.attrsOf (types.submodule ({ name, ... }: {
         options = {
+          # Supply fixture paths for host-declared credentials, including fleet-nixos-worker-2-key.
           path = opt types.str "/run/secrets/${name}";
           owner = opt types.str "root";
           group = opt types.str "root";
@@ -1001,6 +1011,9 @@ checked_in_toggles() {
   evaluate "$T/no-runtime" good workstationToggles | jq -e --argjson expected "$keys" '
     type == "object" and (($expected - keys) == []) and
     all(.[]; type == "boolean") and any(.[]; . == true) and
+    (.linuxWorker2 == true and .autoRecycle == true) and
+    ([.restoreEpochGuard, .decisionRecords, .persistentPins, .rustVerifierVm, .fvVerifier, .orchestrator]
+      | all(. == false)) and
     ((.autoRoute | not) or (.autoRecycle and .workspaceTools)) and
     ((.windowsWorkspaceTools | not) or .windowsWorker) and
     ((.darwinWorkspaceTools | not) or .darwinWorker)

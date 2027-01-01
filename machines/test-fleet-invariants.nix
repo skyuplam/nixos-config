@@ -2578,75 +2578,77 @@
     inherit (sandboxAgentInput) agentUid agentGid varDiskMiB workDiskMiB nixStoreMiB;
     forcedCommandAuthorizedKey = darwinVmKeys.agent;
   };
+  fleetLinux2VmInput =
+    fleetLinuxVmInput
+    // {
+      name = "fleet-linux-2";
+      id = "fleet-linux-2";
+      tap = "tap-fleet-ln2";
+      mac = "52:54:00:12:34:5a";
+      guestAddress = "192.168.83.24";
+      vsockCid = 5;
+      sshHostPublicKey = darwinVmKeys.admin;
+      forcedCommandAuthorizedKey = darwinVmKeys.worker;
+    };
   amdWsLinuxWorker2Violations = let
-    firstVm = fleetLinuxVmInput;
-    secondVm =
-      firstVm
-      // {
-        name = "fleet-linux-2";
-        id = "fleet-linux-2";
-        tap = "tap-fleet-ln2";
-        mac = "52:54:00:12:34:5a";
-        guestAddress = "192.168.83.24";
-        vsockCid = 5;
-        sshHostPublicKey = darwinVmKeys.admin;
-        forcedCommandAuthorizedKey = darwinVmKeys.worker;
-      };
+    secondVm = fleetLinux2VmInput;
     fixture = {
-      enabled ? false,
+      hostOpinion ? {},
       recyclerTemplate ? true,
-      provisionedVm ? null,
+      provisionedVm ? secondVm,
     }:
       evalAmdWs {
-        checkedInHostOptions = lib.optional (!enabled) "linuxWorker2";
-        hostOverrides = {
-          autoRecycle = true;
-          linuxWorker2 = enabled;
-        };
+        checkedInHostOptions = ["linuxWorker2"];
+        inherit hostOpinion;
+        hostOverrides.autoRecycle = true;
         capabilitiesOverride = {inherit recyclerTemplate;};
         provisioned = false;
-        sandboxVmInputs = {
-          sandboxvm = sandboxAgentInput;
-          sandboxvmFleet = firstVm;
-          sandboxvmFleet2 = provisionedVm;
-        };
+        sandboxVmInputs =
+          {
+            sandboxvm = sandboxAgentInput;
+            sandboxvmFleet = fleetLinuxVmInput;
+          }
+          // lib.optionalAttrs (provisionedVm != null) {sandboxvmFleet2 = provisionedVm;};
       };
-    baseline = fixture {recyclerTemplate = false;};
-    optedIn = fixture {
-      enabled = true;
-      provisionedVm = secondVm;
-    };
-    unsupported = fixture {
-      enabled = true;
-      recyclerTemplate = false;
-      provisionedVm = secondVm;
-    };
-    colliding = fixture {
-      enabled = true;
-      provisionedVm = secondVm // {inherit (firstVm) vsockCid;};
-    };
+    optOut.hostOpinion.linuxWorker2 = false;
+    optedOut = fixture optOut;
+    unprovisionedOptOut = fixture (optOut
+      // {
+        recyclerTemplate = false;
+        provisionedVm = null;
+      });
+    defaults = fixture {};
+    unsupported = fixture {recyclerTemplate = false;};
+    missingVm = fixture {provisionedVm = null;};
+    colliding = fixture {provisionedVm = secondVm // {inherit (fleetLinuxVmInput) vsockCid;};};
     workerIds = cfg: lib.sort builtins.lessThan (map (worker: worker.workerId) (fleetWorkers cfg));
-    worker2 = builtins.head ((workersById optedIn "fleet-linux-2") ++ [{}]);
-    vm2 = optedIn.sandboxvm.vms.fleet-linux-2 or {};
+    worker2 = builtins.head ((workersById defaults "fleet-linux-2") ++ [{}]);
+    vm2 = defaults.sandboxvm.vms.fleet-linux-2 or {};
     hubMappings = cfg: map (r: r.recyclerUnit) (lib.filter (r: r.workerId == "fleet-linux-2") cfg.services.fleetHub.recyclers);
-    hubUnits = lib.splitString "," (optedIn.systemd.services.fleet-hub.environment.FLEET_RECYCLER_UNITS or "");
+    hubUnits = lib.splitString "," (defaults.systemd.services.fleet-hub.environment.FLEET_RECYCLER_UNITS or "");
+    checkOptOut = label: cfg:
+      checkFailedAssertions label cfg []
+      ++ requireFields label {linuxWorker2 = false;} cfg.fleet.host
+      ++ proxyPolicyWiringViolations label cfg
+      ++ requireFields "${label} proxy policy" {maxConcurrentStreams = 4;} (proxyPolicy cfg)
+      ++ lib.optional (workerIds cfg != ["fleet-linux"]) "${label} must register only fleet-linux in the Linux fixture"
+      ++ lib.optional (cfg.systemd.services ? "fleet-recycler@linux-2") "${label} unexpectedly defines the second Linux recycler unit"
+      ++ lib.optional (cfg.services.fleetHub.sshKeyFiles ? fleet_linux_2_ssh || hubMappings cfg != [])
+      "${label} unexpectedly wires a second Linux worker credential or recycler";
   in
-    map (message: "amd-ws linuxWorker2 default failed an assertion: ${message}") (failedAssertions baseline)
-    ++ requireFields "amd-ws host default" {linuxWorker2 = false;} baseline.fleet.host
-    ++ proxyPolicyWiringViolations "amd-ws linuxWorker2 default" baseline
-    ++ requireFields "amd-ws default proxy policy" {maxConcurrentStreams = 4;} (proxyPolicy baseline)
-    ++ lib.optional (workerIds baseline != ["fleet-linux"]) "amd-ws default must register only fleet-linux in the Linux fixture"
-    ++ lib.optional (baseline.systemd.services ? "fleet-recycler@linux-2") "amd-ws default unexpectedly defines the second Linux recycler unit"
-    ++ lib.optional (baseline.services.fleetHub.sshKeyFiles ? fleet_linux_2_ssh || hubMappings baseline != [])
-    "amd-ws default unexpectedly wires a second Linux worker credential or recycler"
+    checkOptOut "amd-ws linuxWorker2 opt-out" optedOut
+    ++ checkOptOut "amd-ws linuxWorker2 opt-out without prerequisites" unprovisionedOptOut
     ++ lib.optional (failedAssertions unsupported
       != [
         "amd-ws: enableFleetLinuxWorker2 needs a pi-config input with recyclerTemplate support (fleet-recycler@<name>.service)."
       ]) "amd-ws with linuxWorker2 but without recyclerTemplate support must fail its prerequisite assertion"
-    ++ map (message: "amd-ws linuxWorker2 opt-in failed an assertion: ${message}") (failedAssertions optedIn)
-    ++ proxyPolicyWiringViolations "amd-ws linuxWorker2 opt-in" optedIn
-    ++ requireFields "amd-ws opt-in proxy policy" {maxConcurrentStreams = 6;} (proxyPolicy optedIn)
-    ++ lib.optional (workerIds optedIn != ["fleet-linux" "fleet-linux-2"]) "amd-ws opt-in must register both Linux workers exactly once"
+    ++ lib.optional (!lib.elem "amd-ws: enableFleetLinuxWorker2 needs inputs.nix-secrets.sandboxvmFleet2." (failedAssertions missingVm))
+    "amd-ws with linuxWorker2 but without sandboxvmFleet2 must fail its prerequisite assertion"
+    ++ requireFields "amd-ws host default" {linuxWorker2 = true;} defaults.fleet.host
+    ++ map (message: "amd-ws linuxWorker2 default failed an assertion: ${message}") (failedAssertions defaults)
+    ++ proxyPolicyWiringViolations "amd-ws linuxWorker2 default" defaults
+    ++ requireFields "amd-ws default proxy policy" {maxConcurrentStreams = 6;} (proxyPolicy defaults)
+    ++ lib.optional (workerIds defaults != ["fleet-linux" "fleet-linux-2"]) "amd-ws default must register both Linux workers exactly once"
     ++ requireFields "amd-ws fleet-linux-2 SSH transport" {
       hostAlias = secondVm.guestAddress;
       identityFile = "/run/credentials/fleet-hub.service/fleet_linux_2_ssh";
@@ -2654,18 +2656,18 @@
     ++ requireFields "amd-ws fleet-linux-2 SSH credential" {
       fleet_linux_2_ssh = "/run/secrets/fleet-nixos-worker-2-key";
     }
-    optedIn.services.fleetHub.sshKeyFiles
+    defaults.services.fleetHub.sshKeyFiles
     ++ requireFields "sandboxvm second Linux VM" {
       os = "fleet-nixos";
       inherit (secondVm) id tap mac guestAddress sshHostPublicKey;
     }
     vm2
     ++ requireFields "sandboxvm second Linux VM vsock" {vsockCid = 5;} (vm2.fleetNixos or {})
-    ++ lib.optional (!(optedIn.microvm.vms ? fleet-linux-2)) "sandboxvm does not define the second Linux microVM"
-    ++ lib.optional (!(optedIn.systemd.services ? "fleet-recycler@linux-2")
-      || hubMappings optedIn != ["fleet-recycler@linux-2.service"]
+    ++ lib.optional (!(defaults.microvm.vms ? fleet-linux-2)) "sandboxvm does not define the second Linux microVM"
+    ++ lib.optional (!(defaults.systemd.services ? "fleet-recycler@linux-2")
+      || hubMappings defaults != ["fleet-recycler@linux-2.service"]
       || !(lib.elem "fleet-linux-2=fleet-recycler@linux-2.service" hubUnits))
-    "amd-ws opt-in does not wire fleet-linux-2 to fleet-recycler@linux-2.service"
+    "amd-ws default does not wire fleet-linux-2 to fleet-recycler@linux-2.service"
     ++ lib.optional (failedAssertions colliding != ["sandboxvm: microVM vsock CIDs must be unique."])
     "sandboxvm did not reject a vsock CID shared by the two Linux workers with its uniqueness assertion";
   amdWsRustVerifierVmChecks = let
@@ -2901,12 +2903,15 @@
       capabilitiesOverride = {
         llmProxy = true;
         multiwireProxy = true;
+        recyclerTemplate = true;
         toolCatalog = true;
         autoRouteDailyLimit = true;
         darwinWorker = true;
         darwinTools = true;
       };
       darwinVm = darwinPairingSettings // {allowWorkspaceTools = true;};
+      secretOverrides.sandboxvmFleet2 = fleetLinux2VmInput;
+      extraMicrovms.${fleetLinux2VmInput.name} = {};
     };
     defaultWs = evalAmdWs checkedInArgs;
     flipped = {
@@ -2934,6 +2939,8 @@
       # Linux omits toolProfile in its default (none) mode.
       ++ lib.optional (profiles "fleet-linux" "none" != [(profile toggles.workspaceTools)])
       "amd-ws ${label} Linux tool profile does not follow workspaceTools"
+      ++ lib.optional (profiles "fleet-linux-2" "none" != optionalProfile toggles.linuxWorker2 toggles.workspaceTools)
+      "amd-ws ${label} second Linux worker or tool profile does not follow Fleet host opt-ins"
       ++ lib.optional (profiles "fleet-windows" null != optionalProfile toggles.windowsWorker toggles.windowsWorkspaceTools)
       "amd-ws ${label} Windows worker or tool profile does not follow Fleet host opt-ins"
       ++ lib.optional (profiles "fleet-darwin" null != optionalProfile toggles.darwinWorker toggles.darwinWorkspaceTools)
@@ -2941,12 +2948,16 @@
       ++ lib.optional (map (worker: worker.isolationProfile or null) canaries != lib.optional toggles.tlamini "darwin-canary-user")
       "amd-ws ${label} does not retain the separate tlamini canary when opted in"
       ++ lib.optional (lib.any (worker:
-          worker ? toolProfile && !(builtins.elem worker.workerId ["fleet-linux" "fleet-windows" "fleet-darwin"]))
+          worker ? toolProfile && !(builtins.elem worker.workerId ["fleet-linux" "fleet-linux-2" "fleet-windows" "fleet-darwin"]))
         workers)
       "amd-ws ${label} assigns a tool profile outside the Fleet VM workers";
   in
     check "checked-in" defaultWs
-    ++ requireFields "amd-ws checked-in rollout" {multiwireProxy = true;} defaultWs.fleet.host
+    ++ requireFields "amd-ws checked-in rollout" {
+      multiwireProxy = true;
+      linuxWorker2 = true;
+    }
+    defaultWs.fleet.host
     ++ requireFields "amd-ws flipped rollout" flipped flippedWs.fleet.host
     ++ check "flipped rollout" flippedWs;
 
