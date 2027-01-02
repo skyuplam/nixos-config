@@ -2153,7 +2153,7 @@
     ++ checkModels "amd-ws multiwire proxy opted in" optedIn certifiedModels;
   amdWsStage3BViolations = let
     defaultSwitches = {
-      persistentPins = false;
+      persistentPins = true;
       restoreEpochGuard = false;
       decisionRecords = false;
     };
@@ -2178,6 +2178,7 @@
         secretOverrides.fleetDecisionAuthConfig = decisionAuthConfigPath;
       };
     defaults = fixture {};
+    pinsOff = fixture {hostOpinion.persistentPins = false;};
     pinsUnsupported = fixture {
       hostOpinion.persistentPins = true;
       capabilitiesOverride.persistentPins = false;
@@ -2185,6 +2186,7 @@
     pinsOn = fixture {hostOpinion.persistentPins = true;};
     authArgs = {
       hostOpinion = {
+        persistentPins = false;
         decisionRecords = true;
         restoreEpochGuard = true;
       };
@@ -2211,7 +2213,10 @@
   in
     checkFailedAssertions "amd-ws Stage 3B defaults" defaults []
     ++ requireFields "amd-ws Stage 3B defaults" defaultSwitches defaults.fleet.host
-    ++ omitHubEnvironment "amd-ws Stage 3B defaults" defaults (["FLEET_PIN_DIR"] ++ authKeys)
+    ++ checkPersistentPins "amd-ws Stage 3B defaults" defaults
+    ++ omitHubEnvironment "amd-ws Stage 3B defaults" defaults authKeys
+    ++ checkFailedAssertions "amd-ws persistent pins opt-out" pinsOff []
+    ++ omitHubEnvironment "amd-ws persistent pins opt-out" pinsOff ["FLEET_PIN_DIR"]
     ++ checkFailedAssertions "amd-ws persistent pins without input support" pinsUnsupported [
       "amd-ws: enableFleetPersistentPins needs a pi-config input with persistentPins support."
     ]
@@ -2903,6 +2908,7 @@
       capabilitiesOverride = {
         llmProxy = true;
         multiwireProxy = true;
+        persistentPins = true;
         recyclerTemplate = true;
         toolCatalog = true;
         autoRouteDailyLimit = true;

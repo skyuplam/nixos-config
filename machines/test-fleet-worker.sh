@@ -217,6 +217,7 @@ let
       fleetCapabilities = lib.optionalAttrs (checkedInWorkspace || darwinSshFixture || shimCliFixture) { darwinWorker = true; }
         // lib.optionalAttrs checkedInWorkspace { darwinTools = true; multiwireProxy = true; }
         // lib.optionalAttrs darwinSshFixture { llmProxy = true; }
+        // lib.optionalAttrs (checkedInWs || checkedInWorkspace) { persistentPins = true; }
         // lib.optionalAttrs checkedInWs { recyclerTemplate = true; };
     };
   };
@@ -1011,8 +1012,8 @@ checked_in_toggles() {
   evaluate "$T/no-runtime" good workstationToggles | jq -e --argjson expected "$keys" '
     type == "object" and (($expected - keys) == []) and
     all(.[]; type == "boolean") and any(.[]; . == true) and
-    (.linuxWorker2 == true and .autoRecycle == true) and
-    ([.restoreEpochGuard, .decisionRecords, .persistentPins, .rustVerifierVm, .fvVerifier, .orchestrator]
+    (.linuxWorker2 == true and .autoRecycle == true and .persistentPins == true) and
+    ([.restoreEpochGuard, .decisionRecords, .rustVerifierVm, .fvVerifier, .orchestrator]
       | all(. == false)) and
     ((.autoRoute | not) or (.autoRecycle and .workspaceTools)) and
     ((.windowsWorkspaceTools | not) or .windowsWorker) and

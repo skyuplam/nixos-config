@@ -492,7 +492,7 @@ in {
     # pi-config input with `persistentPins` support.
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
-    persistentPins = lib.mkDefault false;
+    persistentPins = lib.mkDefault true;
 
     # Goal orchestrator daemon for `terrencelam`. Needs a pi-config input with
     # `orchestrator` support and the `fleet-orchestrator` package.
