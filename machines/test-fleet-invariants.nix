@@ -709,6 +709,7 @@
       modules = [
         ../modules/services/fleet-recycler.nix
         ../modules/services/fleet-git-service.nix
+        ../modules/services/fleet-fv-verifier.nix
         darwinProxyPath
         commonStubs
         {
@@ -803,7 +804,7 @@
     enable = true;
     package = mockFvSupervisor;
     vmProgram = "/run/current-system/sw/bin/qemu-system-x86_64";
-    vmArgs = ["-drive" "file={input_dir}/fixture image,readonly=on" "-drive" "file={output_block}"];
+    vmArgs = ["-drive" "file={input_dir}/fixture image,readonly=on" "{job_binding}" "-drive" "file={output_block}"];
   };
   evalOrchestrator = overrides: evalStage4Services pkgs {fleetOrchestrator = orchestratorSettings // overrides;};
   evalFvVerifier = overrides: evalStage4Services stage4ProbePkgs {fleetFvVerifier = fvSettings // overrides;};
@@ -941,13 +942,22 @@
       DeviceAllow = ["/dev/kvm rw"];
       RuntimeDirectory = "fleet-fv-verifier";
       RuntimeDirectoryMode = "0750";
+      MemoryMax = "6G";
+      MemorySwapMax = "0";
+      TasksMax = 256;
+      OOMPolicy = "continue";
     }
     fvService
     ++ checkFvHardening true false
     ++ checkFvHardening false true
     ++ lib.concatMap (dir:
       lib.optional (!(lib.elem "fleet-fv-verifier/${dir}" (fvService.StateDirectory or [])))
-      "fleet-fv-verifier: StateDirectory does not include fleet-fv-verifier/${dir}") ["state" "work" "inputs"]
+      "fleet-fv-verifier: StateDirectory does not include fleet-fv-verifier/${dir}") ["state" "work"]
+    ++ lib.optional (lib.elem "fleet-fv-verifier/inputs" (fvService.StateDirectory or []))
+    "fleet-fv-verifier: StateDirectory unexpectedly includes fleet-fv-verifier/inputs"
+    ++ lib.concatMap (tasksMax:
+      lib.optional (!rejects (evalFvVerifier {inherit tasksMax;}).services.fleetFvVerifier.tasksMax)
+      "services.fleetFvVerifier.tasksMax accepts out-of-range value ${toString tasksMax}") [31 4097]
     ++ checkInvalid "fleetFvVerifier" evalFvVerifier {
       package = {
         value = null;
@@ -961,27 +971,13 @@
         value = "/run/fleet-fv-verifier-other/helper.sock";
         message = "socketPath must be inside /run/fleet-fv-verifier/.";
       };
-      inputParentAnchor = {
-        value = "/var/lib/fleet-fv-verifier-other/inputs";
-        message = "inputParentAnchor must be inside /var/lib/fleet-fv-verifier/.";
-      };
     }
-    ++ lib.concatMap ({
-      missing,
-      vmArgs,
-    }:
+    ++ lib.concatMap (missing: let
+      vmArgs = builtins.filter (arg: arg != missing) ["{input_dir}" "{job_binding}" "{output_block}"];
+    in
       checkFailedAssertions "fleet-fv-verifier vmArgs missing ${missing}" (evalFvVerifier {inherit vmArgs;}) [
-        "services.fleetFvVerifier: vmArgs must contain the {input_dir} and {output_block} placeholders."
-      ]) [
-      {
-        missing = "{input_dir}";
-        vmArgs = ["-drive" "file={output_block}"];
-      }
-      {
-        missing = "{output_block}";
-        vmArgs = ["-drive" "file={input_dir}/fixture image,readonly=on"];
-      }
-    ];
+        "services.fleetFvVerifier: vmArgs must contain the {input_dir}, {job_binding} and {output_block} placeholders."
+      ]) ["{input_dir}" "{job_binding}" "{output_block}"];
 
   mockDecisionAuthPackage = pkgs.writeShellScriptBin "fleet-decision-auth" "exit 1";
   decisionAuthConfigPath = "/etc/fleet-hub/decision-auth.json";
@@ -1177,17 +1173,22 @@
       enableArtifacts ? true,
       enableVerifier ? true,
       declareVerifierGroup ? true,
+      enableHelper ? false,
+      hubTimeoutMs ? null,
       socketPath ? "/run/fleet-fv-verifier/fixture.sock",
     }:
       evalRecyclerConfigWith pkgs mockFleetRuntime ({
           services.fleetHub = {
             inherit enableArtifacts;
-            fvVerifier = {
-              enable = enableVerifier;
-              inherit socketPath;
-              sourceId = "fixture-verifier";
-            };
+            fvVerifier =
+              {
+                enable = enableVerifier;
+                inherit socketPath;
+                sourceId = "fixture-verifier";
+              }
+              // lib.optionalAttrs (hubTimeoutMs != null) {timeoutMs = hubTimeoutMs;};
           };
+          services.fleetFvVerifier = lib.mkIf enableHelper (fvSettings // {timeoutMs = 600000;});
           services.fleetGitService = {
             enable = enableArtifacts;
             package = mockFleetRuntime;
@@ -1203,6 +1204,7 @@
     fvEnv = {
       FLEET_FV_VERIFIER_SOCKET = "/run/fleet-fv-verifier/fixture.sock";
       FLEET_FV_VERIFIER_SOURCE_ID = "fixture-verifier";
+      FLEET_FV_VERIFIER_TIMEOUT_MS = "720000";
     };
     asRecycler = {
       workerId = "fixture-worker";
@@ -1237,6 +1239,16 @@
     ++ lib.concatMap rejectOverlap ["fleet-hub" "root" "fleet-operator" "fixture-recycler"]
     ++ checkFailedAssertions "hub FV verifier enabled with artifacts" fvOn []
     ++ requireFields "hub FV verifier" fvEnv (hubEnvironment fvOn)
+    ++ checkFailedAssertions "hub FV timeout equals helper timeout" (hubWithFv {
+      enableHelper = true;
+      declareVerifierGroup = false;
+      hubTimeoutMs = 600000;
+    }) ["services.fleetHub: fvVerifier.timeoutMs must be greater than services.fleetFvVerifier.timeoutMs."]
+    ++ checkFailedAssertions "hub FV timeout exceeds helper timeout by 1ms" (hubWithFv {
+      enableHelper = true;
+      declareVerifierGroup = false;
+      hubTimeoutMs = 600001;
+    }) []
     ++ lib.optional (!(lib.elem "fleet-fv-verifier" (hubGroups fvOn)))
     "hub FV verifier enabled: missing supplementary group fleet-fv-verifier"
     ++ checkFailedAssertions "hub FV verifier disabled with artifacts" fvOff []
@@ -2484,6 +2496,7 @@
     hostOverrides ? {},
     capabilitiesOverride ? {},
     omitOrchestratorPackage ? false,
+    overrideFvVmArgs ? true,
     rustVm ? stage4RustVm,
   }:
     evalAmdWs {
@@ -2498,11 +2511,13 @@
         }
         // capabilitiesOverride;
       piPackages = {fleet-fv-supervisor = mockFvSupervisor;} // lib.optionalAttrs (!omitOrchestratorPackage) {fleet-orchestrator = mockOrchestrator;};
-      secretOverrides = {
-        fleetFvVmProgram = fvSettings.vmProgram;
-        fleetFvVmArgs = fvSettings.vmArgs;
-        sandboxvmFleetRustVerifier = rustVm;
-      };
+      secretOverrides =
+        {
+          # Avoid evaluating the guest derivation in this synthetic host.
+          fleetFvVmProgram = fvSettings.vmProgram;
+          sandboxvmFleetRustVerifier = rustVm;
+        }
+        // lib.optionalAttrs overrideFvVmArgs {fleetFvVmArgs = fvSettings.vmArgs;};
       extraMicrovms.${rustVm.name} = {};
     };
   stage4RustArgs = {
@@ -2526,6 +2541,7 @@
       hostOverrides.artifacts = true;
     };
     fvOn = evalAmdWsStage4 fvArgs;
+    fvWithDefaultVmArgs = evalAmdWsStage4 (fvArgs // {overrideFvVmArgs = false;});
     groups = cfg: cfg.users.users.terrencelam.extraGroups or [];
     checkOrchestratorOn = label: cfg:
       lib.optional (!(cfg.systemd.services ? fleet-orchestrator) || !(cfg.systemd.services.fleet-orchestrator.enable or true))
@@ -2559,7 +2575,7 @@
     ++ checkOrchestratorOn "amd-ws Stage 4 defaults" defaults
     ++ lib.optional (defaults.systemd.services ? fleet-fv-verifier)
     "amd-ws Stage 4 defaults: unexpectedly starts fleet-fv-verifier.service"
-    ++ omitHubEnvironment "amd-ws Stage 4 defaults" defaults ["FLEET_FV_VERIFIER_SOCKET" "FLEET_FV_VERIFIER_SOURCE_ID"]
+    ++ omitHubEnvironment "amd-ws Stage 4 defaults" defaults ["FLEET_FV_VERIFIER_SOCKET" "FLEET_FV_VERIFIER_SOURCE_ID" "FLEET_FV_VERIFIER_TIMEOUT_MS"]
     ++ checkFailedAssertions "amd-ws orchestrator opt-out" orchestratorOff []
     ++ requireFields "amd-ws orchestrator opt-out" {orchestrator = false;} orchestratorOff.fleet.host
     ++ requireFields "amd-ws orchestrator opt-out module" {enable = false;} orchestratorOff.services.fleetOrchestrator
@@ -2593,10 +2609,16 @@
     ++ checkFailedAssertions "amd-ws FV verifier enabled" fvOn []
     ++ lib.optional (!(fvOn.systemd.services ? fleet-fv-verifier)) "amd-ws FV verifier enabled: service missing"
     ++ requireFields "amd-ws FV verifier VM wiring" {inherit (fvSettings) package vmProgram vmArgs;} fvOn.services.fleetFvVerifier
+    ++ checkFailedAssertions "amd-ws FV verifier without vmArgs override" fvWithDefaultVmArgs []
+    ++ requireFields "amd-ws FV verifier without vmArgs override" {
+      vmArgs = ["{input_dir}" "{job_binding}" "{output_block}"];
+    }
+    fvWithDefaultVmArgs.services.fleetFvVerifier
     ++ requireFields "amd-ws FV verifier hub wiring" {enable = true;} fvOn.services.fleetHub.fvVerifier
     ++ requireFields "amd-ws FV verifier hub environment" {
       FLEET_FV_VERIFIER_SOCKET = "/run/fleet-fv-verifier/helper.sock";
       FLEET_FV_VERIFIER_SOURCE_ID = "fleet-fv-verifier";
+      FLEET_FV_VERIFIER_TIMEOUT_MS = "720000";
     } (hubEnvironment fvOn)
     ++ checkFailedAssertions "amd-ws Rust verifier without recycler template support"
     (evalAmdWsStage4 (stage4RustArgs // {capabilitiesOverride.recyclerTemplate = false;})) [

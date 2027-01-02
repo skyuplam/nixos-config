@@ -155,6 +155,11 @@
   # missing package.
   fleetOrchestratorPkg = inputs.pi-config.packages.${pkgs.stdenv.hostPlatform.system}.fleet-orchestrator or null;
   fleetFvSupervisorPkg = inputs.pi-config.packages.${pkgs.stdenv.hostPlatform.system}.fleet-fv-supervisor or null;
+  # Forced only while `fvVerifier` is on and nix-secrets names no VM program.
+  fleetLeanVerifierGuest = import ./sandboxvm/fleet-lean-verifier-guest.nix {
+    inherit pkgs;
+    piConfig = inputs.pi-config;
+  };
 
   ed25519KeyData = import ../lib/ed25519.nix;
   # `llmProxy` also stands for the hub's platform binding and the reviewed
@@ -500,9 +505,11 @@ in {
     # Roll back: drain, set `false`, rebuild.
     orchestrator = lib.mkDefault true;
 
-    # Isolated FV verifier VM helper, used by the hub. Needs `artifacts`, a
+    # Isolated FV verifier VM helper, used by the hub. Needs `artifacts` and a
     # pi-config input with `fvVerifier` support and the `fleet-fv-supervisor`
-    # package, and `fleetFvVmProgram` and `fleetFvVmArgs` in nix-secrets.
+    # package. The VM is ./sandboxvm/fleet-lean-verifier-guest.nix;
+    # `fleetFvVmProgram` and `fleetFvVmArgs` in nix-secrets override it. Leave
+    # off until that VM has passed its test under real KVM.
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
     fvVerifier = lib.mkDefault false;
@@ -1105,8 +1112,14 @@ in {
   services.fleetFvVerifier = lib.mkIf enableFleetFvVerifier {
     enable = true;
     package = fleetFvSupervisorPkg;
-    vmProgram = lib.mkDefault (inputs.nix-secrets.fleetFvVmProgram or null);
-    vmArgs = lib.mkDefault (inputs.nix-secrets.fleetFvVmArgs or []);
+    # Without input support the assertions below report it; the VM's packages
+    # may then not exist.
+    vmProgram = lib.mkDefault (inputs.nix-secrets.fleetFvVmProgram or (
+      if piCompat.fvVerifier
+      then "${fleetLeanVerifierGuest.launcher}/bin/fleet-fv-vm-launch"
+      else null
+    ));
+    vmArgs = lib.mkDefault (inputs.nix-secrets.fleetFvVmArgs or ["{input_dir}" "{job_binding}" "{output_block}"]);
   };
 
   services.fleetGitService = {

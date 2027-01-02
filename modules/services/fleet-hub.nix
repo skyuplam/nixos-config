@@ -454,6 +454,16 @@ in {
             default = "fleet-fv-verifier";
             description = "ID of the FV verifier source (`FLEET_FV_VERIFIER_SOURCE_ID`).";
           };
+
+          timeoutMs = mkOption {
+            type = types.ints.between 1000 3600000;
+            default = 720000;
+            description = ''
+              Deadline of one FV job (`FLEET_FV_VERIFIER_TIMEOUT_MS`). Must
+              exceed `services.fleetFvVerifier.timeoutMs`, which in turn
+              covers the limit inside the guest.
+            '';
+          };
         };
       };
       default = {};
@@ -742,6 +752,13 @@ in {
         message = "services.fleetHub: fvVerifier.socketPath must be inside /run/fleet-fv-verifier/.";
       }
       {
+        # Otherwise the hub gives up on a job the helper is still running.
+        assertion =
+          !(cfg.fvVerifier.enable && (config.services.fleetFvVerifier.enable or false))
+          || cfg.fvVerifier.timeoutMs > config.services.fleetFvVerifier.timeoutMs;
+        message = "services.fleetHub: fvVerifier.timeoutMs must be greater than services.fleetFvVerifier.timeoutMs.";
+      }
+      {
         # The unit joins this group; without it systemd fails only at start.
         assertion = !cfg.fvVerifier.enable || (config.users.groups ? fleet-fv-verifier);
         message = "services.fleetHub: fvVerifier.enable requires the fleet-fv-verifier group (enable services.fleetFvVerifier or declare users.groups.fleet-fv-verifier).";
@@ -966,6 +983,7 @@ in {
         // lib.optionalAttrs cfg.fvVerifier.enable {
           FLEET_FV_VERIFIER_SOCKET = cfg.fvVerifier.socketPath;
           FLEET_FV_VERIFIER_SOURCE_ID = cfg.fvVerifier.sourceId;
+          FLEET_FV_VERIFIER_TIMEOUT_MS = toString cfg.fvVerifier.timeoutMs;
         }
         // lib.optionalAttrs (cfg.inputBundleRoot != null) {
           FLEET_INPUT_BUNDLE_ROOT = cfg.inputBundleRoot;

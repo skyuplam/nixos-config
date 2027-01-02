@@ -2,7 +2,11 @@
 # vm-helper-serve`): an unprivileged system user without network access that
 # runs one verifier VM per job and serves exactly the UID of `allowedHubUser`
 # (SO_PEERCRED) on its Unix socket; the `fleet-fv-verifier` group only lets that
-# user reach it. The hub side is `services.fleetHub.fvVerifier`.
+# user reach it. The hub side is `services.fleetHub.fvVerifier`. A job's input
+# arrives with its request on the socket and is staged below `work/`.
+#
+# Approved deviation from pi-config ADR 0016 (decision 4): the host helper runs
+# as the unprivileged `fleet-fv-verifier` user, not as host `root`.
 #
 # Opt-in: nothing is created or started unless `services.fleetFvVerifier.enable`.
 {
@@ -21,13 +25,13 @@
   # pi-config `VmHelperServerConfig` without `allowedUids`, which is only known
   # at start. Data for jq; never interpolated into the shell script.
   serverConfigBase = pkgs.writeText "fleet-fv-verifier-config-base.json" (builtins.toJSON {
-    inherit (cfg) socketPath inputParentAnchor readTimeoutMs;
+    inherit (cfg) socketPath readTimeoutMs;
     # 0660
     socketMode = 432;
     helper = {
       stateDir = "${stateDir}/state";
       workRoot = "${stateDir}/work";
-      inherit (cfg) vmProgram vmArgs timeoutMs inputParentAnchor;
+      inherit (cfg) vmProgram vmArgs timeoutMs;
     };
   });
 
@@ -69,12 +73,6 @@ in {
       description = "Helper Unix socket path inside `/run/fleet-fv-verifier/`.";
     };
 
-    inputParentAnchor = mkOption {
-      type = absPathType;
-      default = "${stateDir}/inputs";
-      description = "Directory inside `/var/lib/fleet-fv-verifier/` that holds `<unit>/<candidateDigest>` input trees.";
-    };
-
     vmProgram = mkOption {
       type = types.nullOr absPathType;
       default = null;
@@ -84,7 +82,7 @@ in {
     vmArgs = mkOption {
       type = types.listOf types.str;
       default = [];
-      description = "Argument template containing `{input_dir}` and `{output_block}`.";
+      description = "Argument template containing `{input_dir}`, `{job_binding}` and `{output_block}`.";
     };
 
     timeoutMs = mkOption {
@@ -107,7 +105,7 @@ in {
 
     memoryMax = mkOption {
       type = types.str;
-      default = "4G";
+      default = "6G";
       description = "cgroup `MemoryMax=` cap for `fleet-fv-verifier.service`, VM included.";
     };
 
@@ -115,6 +113,12 @@ in {
       type = types.str;
       default = "200%";
       description = "cgroup `CPUQuota=` cap for `fleet-fv-verifier.service`, VM included.";
+    };
+
+    tasksMax = mkOption {
+      type = types.ints.between 32 4096;
+      default = 256;
+      description = "cgroup `TasksMax=` cap for `fleet-fv-verifier.service`, VM included.";
     };
   };
 
@@ -130,17 +134,13 @@ in {
       }
       {
         assertion =
-          lib.any (arg: lib.hasInfix "{input_dir}" arg) cfg.vmArgs
-          && lib.any (arg: lib.hasInfix "{output_block}" arg) cfg.vmArgs;
-        message = "services.fleetFvVerifier: vmArgs must contain the {input_dir} and {output_block} placeholders.";
+          lib.all (placeholder: lib.any (lib.hasInfix placeholder) cfg.vmArgs)
+          ["{input_dir}" "{job_binding}" "{output_block}"];
+        message = "services.fleetFvVerifier: vmArgs must contain the {input_dir}, {job_binding} and {output_block} placeholders.";
       }
       {
         assertion = lib.hasPrefix "${runtimeDir}/" cfg.socketPath;
         message = "services.fleetFvVerifier: socketPath must be inside ${runtimeDir}/.";
-      }
-      {
-        assertion = lib.hasPrefix "${stateDir}/" cfg.inputParentAnchor;
-        message = "services.fleetFvVerifier: inputParentAnchor must be inside ${stateDir}/.";
       }
     ];
 
@@ -159,7 +159,7 @@ in {
         User = "fleet-fv-verifier";
         Group = "fleet-fv-verifier";
         SupplementaryGroups = lib.optional cfg.enableKvm "kvm";
-        StateDirectory = ["fleet-fv-verifier" "fleet-fv-verifier/state" "fleet-fv-verifier/work" "fleet-fv-verifier/inputs"];
+        StateDirectory = ["fleet-fv-verifier" "fleet-fv-verifier/state" "fleet-fv-verifier/work"];
         StateDirectoryMode = "0700";
         RuntimeDirectory = "fleet-fv-verifier";
         RuntimeDirectoryMode = "0750";
@@ -197,8 +197,11 @@ in {
         DeviceAllow = lib.optional cfg.enableKvm "/dev/kvm rw";
 
         MemoryMax = cfg.memoryMax;
+        MemorySwapMax = "0";
         CPUQuota = cfg.cpuQuota;
-        TasksMax = 64;
+        TasksMax = cfg.tasksMax;
+        # An OOM-killed VM yields an unproved verdict; the helper keeps serving.
+        OOMPolicy = "continue";
         LimitNOFILE = 512;
         Restart = "on-failure";
         RestartSec = "5s";

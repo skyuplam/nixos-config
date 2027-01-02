@@ -293,6 +293,20 @@
       }
       // nixpkgs.lib.optionalAttrs piCompat.darwinWorker {
         fleet-recycler-triple = tests.triple;
+      }
+      # Older pi-config revisions have no FV verifier. `fleet-fv-controls` runs
+      # the guest's honest and cheating proof controls and needs no KVM.
+      // nixpkgs.lib.optionalAttrs piCompat.fvVerifier {
+        fleet-fv-verifier = import ./machines/test-fleet-fv-verifier.nix {
+          inherit pkgs;
+          nixpkgsSource = nixpkgs.outPath;
+          piConfig = inputs.pi-config;
+        };
+        fleet-fv-controls =
+          (import ./machines/sandboxvm/fleet-lean-verifier-guest.nix {
+            inherit pkgs;
+            piConfig = inputs.pi-config;
+          }).controlsCheck;
       };
   };
 }
