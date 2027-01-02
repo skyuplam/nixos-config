@@ -486,7 +486,7 @@ in {
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set only this `false`, rebuild; keep
     # `restoreEpochGuard = true`.
-    decisionRecords = lib.mkDefault false;
+    decisionRecords = lib.mkDefault true;
 
     # Goal bundle pins kept outside the artifact tmpfs. Needs `artifacts` and a
     # pi-config input with `persistentPins` support.

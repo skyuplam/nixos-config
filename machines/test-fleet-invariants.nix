@@ -2155,7 +2155,7 @@
     defaultSwitches = {
       persistentPins = true;
       restoreEpochGuard = true;
-      decisionRecords = false;
+      decisionRecords = true;
     };
     fixture = {
       hostOpinion ? {},
@@ -2183,11 +2183,12 @@
       hostOpinion.persistentPins = true;
       capabilitiesOverride.persistentPins = false;
     };
-    # Keep the pins-only scenario independent of the checked-in guard default.
+    # Keep the pins-only scenario independent of the checked-in guard and auth defaults.
     pinsOn = fixture {
       hostOpinion = {
         persistentPins = true;
         restoreEpochGuard = false;
+        decisionRecords = false;
       };
     };
     authArgs = {
@@ -2217,8 +2218,10 @@
     couplingMessage = "amd-ws: fleet.host.decisionRecords requires fleet.host.restoreEpochGuard = true.";
     authKeys = builtins.attrNames (decisionAuthEnv // restoreEpochGuardEnv);
   in
-    checkGuardOnly "amd-ws Stage 3B defaults" defaults
+    checkFailedAssertions "amd-ws Stage 3B defaults" defaults []
     ++ requireFields "amd-ws Stage 3B defaults" defaultSwitches defaults.fleet.host
+    ++ requireFields "amd-ws default decision auth" {enable = true;} defaults.services.fleetHub.decisionAuth
+    ++ checkDecisionAuth "amd-ws Stage 3B defaults" defaults
     ++ checkPersistentPins "amd-ws Stage 3B defaults" defaults
     ++ checkFailedAssertions "amd-ws persistent pins opt-out" pinsOff []
     ++ omitHubEnvironment "amd-ws persistent pins opt-out" pinsOff ["FLEET_PIN_DIR"]
@@ -2915,6 +2918,7 @@
         multiwireProxy = true;
         persistentPins = true;
         restoreEpochGuard = true;
+        decisionRecords = true;
         recyclerTemplate = true;
         toolCatalog = true;
         autoRouteDailyLimit = true;
@@ -2922,7 +2926,11 @@
         darwinTools = true;
       };
       darwinVm = darwinPairingSettings // {allowWorkspaceTools = true;};
-      secretOverrides.sandboxvmFleet2 = fleetLinux2VmInput;
+      piPackages.fleet-decision-auth = mockDecisionAuthPackage;
+      secretOverrides = {
+        fleetDecisionAuthConfig = decisionAuthConfigPath;
+        sandboxvmFleet2 = fleetLinux2VmInput;
+      };
       extraMicrovms.${fleetLinux2VmInput.name} = {};
     };
     defaultWs = evalAmdWs checkedInArgs;
@@ -2970,7 +2978,7 @@
       multiwireProxy = true;
       linuxWorker2 = true;
       restoreEpochGuard = true;
-      decisionRecords = false;
+      decisionRecords = true;
       orchestrator = false;
       fvVerifier = false;
       rustVerifierVm = false;

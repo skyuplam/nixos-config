@@ -186,6 +186,7 @@ let
   windowsFixture = checkedInWorkspace || shimCliFixture;
   inputs = {
     nix-secrets = import ./nix-secrets.nix caseName // lib.optionalAttrs checkedInWs {
+      fleetDecisionAuthConfig = "/etc/fleet-hub/decision-auth.json";
       sandboxvmFleet2 = {
         name = "fleet-linux-2";
         guestAddress = "fleet-guest-2.fixture";
@@ -212,13 +213,14 @@ let
       lib = lib.optionalAttrs windowsFixture {
         mkFleetWindowsRuntime = _: throw "the Fleet worker test must not build a Windows runtime";
       };
-      packages.${system} = { fleet-runtime = package; fleet-cli = package; fleet-git-service = package; };
+      packages.${system} = { fleet-runtime = package; fleet-cli = package; fleet-git-service = package; }
+        // lib.optionalAttrs checkedInWs { fleet-decision-auth = package; };
     } // lib.optionalAttrs (checkedInWs || checkedInWorkspace || darwinSshFixture || shimCliFixture) {
       fleetCapabilities = lib.optionalAttrs (checkedInWorkspace || darwinSshFixture || shimCliFixture) { darwinWorker = true; }
         // lib.optionalAttrs checkedInWorkspace { darwinTools = true; multiwireProxy = true; }
         // lib.optionalAttrs darwinSshFixture { llmProxy = true; }
         // lib.optionalAttrs (checkedInWs || checkedInWorkspace) { persistentPins = true; restoreEpochGuard = true; }
-        // lib.optionalAttrs checkedInWs { recyclerTemplate = true; };
+        // lib.optionalAttrs checkedInWs { recyclerTemplate = true; decisionRecords = true; };
     };
   };
   eval = modules: (lib.evalModules { inherit modules; specialArgs = { inherit inputs lib pkgs; }; }).config;
@@ -1013,8 +1015,8 @@ checked_in_toggles() {
     type == "object" and (($expected - keys) == []) and
     all(.[]; type == "boolean") and any(.[]; . == true) and
     (.linuxWorker2 == true and .autoRecycle == true and .persistentPins == true and .restoreEpochGuard == true) and
-    ([.decisionRecords, .rustVerifierVm, .fvVerifier, .orchestrator]
-      | all(. == false)) and
+    (.decisionRecords == true) and
+    ([.rustVerifierVm, .fvVerifier, .orchestrator] | all(. == false)) and
     ((.autoRoute | not) or (.autoRecycle and .workspaceTools)) and
     ((.windowsWorkspaceTools | not) or .windowsWorker) and
     ((.darwinWorkspaceTools | not) or .darwinWorker)
