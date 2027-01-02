@@ -969,6 +969,7 @@ in {
       operator = 'runuser -u operator --'
       fleet_operator = 'runuser -u fleet-operator --'
       no_claim = f'{fleet_operator} {client} claim | grep -Fx ' + shlex.quote('{"reply":null}')
+      hub_ready = f'{fleet_operator} {client} claim | grep -Fq ' + shlex.quote('"reply":')
       # Match the deployed service's supplementary group without broadening
       # the module's account configuration.
       recycler_peer = ('setpriv --reuid=fleet-recycler --regid=fleet-recycler '
@@ -1044,12 +1045,15 @@ in {
           assert recycle_outages() == []
 
       def pending(task):
-          claim = query('claim', fleet_operator)['reply']
+          response = query('claim', fleet_operator)
+          assert 'reply' in response, response
+          claim = response['reply']
           assert claim is not None and claim['taskId'] == task, claim
           return claim['generation']
 
       def dispatch(task):
           response = query(f'dispatch {task}')
+          assert 'reply' in response, response
           result = response['reply']
           assert (result['taskId'], result['state'], result['error']['code']) == (task, 'failed', 'WORKER_UNREACHABLE'), result
 
@@ -1444,6 +1448,7 @@ in {
           before_recycler = prop(recycler, 'InvocationID')
           before_hub = prop(hub, 'InvocationID')
           host.succeed(f'{ctl} restart {hub}')
+          wait(host.wait_until_succeeds, hub_ready, timeout=60)
           assert prop(hub, 'InvocationID') != before_hub
           assert prop(recycler, 'InvocationID') == before_recycler
           assert prop(recycler, 'ActiveState') == 'active'
@@ -1465,6 +1470,7 @@ in {
                       before_hub = prop(hub, 'InvocationID')
                       before_recycler = prop(recycler, 'InvocationID')
                       host.succeed(f'{ctl} restart {hub}')
+                      wait(host.wait_until_succeeds, hub_ready, timeout=60)
                       assert prop(hub, 'InvocationID') != before_hub
                       assert prop(recycler, 'InvocationID') == before_recycler
                   assert pending(task) == generation
