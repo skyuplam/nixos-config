@@ -266,8 +266,10 @@
 
   units = lib.mapAttrs mkUnit oracleVariables;
 
-  # Both controls of every unit, at build time. The rootfs depends on this, so
-  # no image is built whose controls misbehave.
+  # Both controls of every unit, at build time, and the spec `guestSpecFilter`
+  # makes for it, which the supervisor has to accept: a spec outside its schema
+  # gets no verdict frame. The rootfs depends on this, so no image is built
+  # whose controls or spec misbehave.
   controlsCheck = pkgs.runCommand "fleet-fv-controls-check" {} (lib.concatStrings (lib.mapAttrsToList (name: unit: ''
         mkdir "$TMPDIR/${name}-honest" "$TMPDIR/${name}-cheating"
         ${unit}/bin/run-honest-control "$TMPDIR/${name}-honest"
@@ -277,6 +279,33 @@
           echo "fleet-fv: ${name}: the cheating control was not refused (status $status)" >&2
           exit 1
         fi
+
+        ${pkgs.jq}/bin/jq -e --arg llm ${units."llm-proxy-policy"} --arg dispatch ${units."dispatch-admission"} \
+          -f ${guestSpecFilter} ${pkgs.writeText "fleet-fv-check-binding-${name}.json" (builtins.toJSON {
+          version = 1;
+          vmIncarnation = "controls-check";
+          jobNonce = "controls-check";
+          unit = name;
+          manifestDigest = builtins.hashString "sha256" "manifest";
+          solutionDigest = builtins.hashString "sha256" "solution";
+          candidateDigest = builtins.hashString "sha256" "candidate";
+          timeoutMs = 300000;
+        })} > "$TMPDIR/${name}-guest-spec.json"
+        # Only existing keys are rewritten, so that a missing one is not added.
+        ${pkgs.jq}/bin/jq -e --arg input "$TMPDIR/${name}-no-input" --arg output "$TMPDIR/${name}-verdict" \
+          'if has("inputRoot") and has("outputPath") then .inputRoot = $input | .outputPath = $output
+          else error("guest spec without inputRoot or outputPath") end' \
+          "$TMPDIR/${name}-guest-spec.json" > "$TMPDIR/${name}-check-spec.json"
+        truncate -s 65536 "$TMPDIR/${name}-verdict"
+        # The input is missing, so the verdict is unproved. A refused spec has
+        # status 1 too, but leaves the zeroed block, which is not a frame.
+        status=0
+        ${supervisor}/bin/fleet-fv-supervisor guest --spec "$TMPDIR/${name}-check-spec.json" || status=$?
+        if [[ $status -ne 1 ]]; then
+          echo "fleet-fv: ${name}: the guest supervisor did not report unproved (status $status)" >&2
+          exit 1
+        fi
+        ${supervisor}/bin/fleet-fv-supervisor verify-frame --input "$TMPDIR/${name}-verdict"
       '')
       units)
     + ''
@@ -291,17 +320,17 @@
     | if $dir == null or (.timeoutMs | type) != "number" then error("refused job binding") else . end
     | def step($name; $id; $args): {name: $name, program: "\($dir)/bin/run-\($name)", args: $args, uid: $id, gid: $id};
     {
-      vm_incarnation: .vmIncarnation,
-      job_nonce: .jobNonce,
+      vmIncarnation: .vmIncarnation,
+      jobNonce: .jobNonce,
       unit,
-      manifest_digest: .manifestDigest,
-      solution_digest: .solutionDigest,
-      candidate_digest: .candidateDigest,
-      input_root: "/mnt/job/input",
-      output_path: "/dev/vdb",
-      expected_manifest_digest_path: "\($dir)/manifest.digest",
+      manifestDigest: .manifestDigest,
+      solutionDigest: .solutionDigest,
+      candidateDigest: .candidateDigest,
+      inputRoot: "/mnt/job/input",
+      outputPath: "/dev/vdb",
+      expectedManifestDigestPath: "\($dir)/manifest.digest",
       # Below the host helper's limit, which also covers boot and shutdown.
-      timeout_ms: ([.timeoutMs - 120000, 480000] | min | if . < 10000 then 10000 else floor end),
+      timeoutMs: ([.timeoutMs - 120000, 480000] | min | if . < 10000 then 10000 else floor end),
       steps: {
         build: step("build-export"; 2000; ["/mnt/job/input/solution", "/work/exports/solution.export", "/work/build"]),
         comparator: step("comparator"; 2001; ["/work/exports/solution.export", "/work/comp"]),
