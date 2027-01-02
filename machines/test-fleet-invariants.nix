@@ -2154,7 +2154,7 @@
   amdWsStage3BViolations = let
     defaultSwitches = {
       persistentPins = true;
-      restoreEpochGuard = false;
+      restoreEpochGuard = true;
       decisionRecords = false;
     };
     fixture = {
@@ -2183,7 +2183,13 @@
       hostOpinion.persistentPins = true;
       capabilitiesOverride.persistentPins = false;
     };
-    pinsOn = fixture {hostOpinion.persistentPins = true;};
+    # Keep the pins-only scenario independent of the checked-in guard default.
+    pinsOn = fixture {
+      hostOpinion = {
+        persistentPins = true;
+        restoreEpochGuard = false;
+      };
+    };
     authArgs = {
       hostOpinion = {
         persistentPins = false;
@@ -2211,10 +2217,9 @@
     couplingMessage = "amd-ws: fleet.host.decisionRecords requires fleet.host.restoreEpochGuard = true.";
     authKeys = builtins.attrNames (decisionAuthEnv // restoreEpochGuardEnv);
   in
-    checkFailedAssertions "amd-ws Stage 3B defaults" defaults []
+    checkGuardOnly "amd-ws Stage 3B defaults" defaults
     ++ requireFields "amd-ws Stage 3B defaults" defaultSwitches defaults.fleet.host
     ++ checkPersistentPins "amd-ws Stage 3B defaults" defaults
-    ++ omitHubEnvironment "amd-ws Stage 3B defaults" defaults authKeys
     ++ checkFailedAssertions "amd-ws persistent pins opt-out" pinsOff []
     ++ omitHubEnvironment "amd-ws persistent pins opt-out" pinsOff ["FLEET_PIN_DIR"]
     ++ checkFailedAssertions "amd-ws persistent pins without input support" pinsUnsupported [
@@ -2909,6 +2914,7 @@
         llmProxy = true;
         multiwireProxy = true;
         persistentPins = true;
+        restoreEpochGuard = true;
         recyclerTemplate = true;
         toolCatalog = true;
         autoRouteDailyLimit = true;
@@ -2922,6 +2928,7 @@
     defaultWs = evalAmdWs checkedInArgs;
     flipped = {
       autoRecycle = true;
+      restoreEpochGuard = true;
       darwinWorker = true;
       darwinWorkspaceTools = true;
       windowsWorker = true;
@@ -2962,6 +2969,11 @@
     ++ requireFields "amd-ws checked-in rollout" {
       multiwireProxy = true;
       linuxWorker2 = true;
+      restoreEpochGuard = true;
+      decisionRecords = false;
+      orchestrator = false;
+      fvVerifier = false;
+      rustVerifierVm = false;
     }
     defaultWs.fleet.host
     ++ requireFields "amd-ws flipped rollout" flipped flippedWs.fleet.host

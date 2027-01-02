@@ -476,7 +476,7 @@ in {
     # `decisionRecords`.
     # Roll back: roll back `decisionRecords` only and leave this `true`. NEVER
     # disable it on an enrolled database: the hub refuses to serve one unguarded.
-    restoreEpochGuard = lib.mkDefault false;
+    restoreEpochGuard = lib.mkDefault true;
 
     # Decision verification (FIDO2 + ML-DSA-65) on the hub. Needs
     # `restoreEpochGuard = true`, a pi-config input with `decisionRecords`
