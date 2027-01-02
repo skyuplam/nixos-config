@@ -167,7 +167,13 @@ in {
         NoNewPrivileges = true;
         CapabilityBoundingSet = "";
         AmbientCapabilities = "";
-        RestrictSUIDSGID = true;
+        # Off on purpose: systemd's `RestrictSUIDSGID` seccomp filter fails
+        # `openat2(2)` with `ENOSYS`, and `fleet-fv-supervisor` requires it for
+        # `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` input confinement.
+        # `NoNewPrivileges`, the empty `CapabilityBoundingSet` and
+        # `AmbientCapabilities`, `ProtectSystem = "strict"` and `UMask = "0077"`
+        # remain enforced.
+        RestrictSUIDSGID = false;
         PrivateTmp = true;
         PrivateNetwork = true;
         # `/dev/kvm` must stay visible to the VM.
