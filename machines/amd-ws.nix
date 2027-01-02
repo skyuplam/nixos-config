@@ -516,7 +516,7 @@ in {
     # to 6 if `linuxWorker2` is off.
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
-    rustVerifierVm = lib.mkDefault false;
+    rustVerifierVm = lib.mkDefault true;
   };
 
   # Lean 4 for agents in the NixOS sandbox VM. Needs a pi-config input with the `lean-toolchain` package.

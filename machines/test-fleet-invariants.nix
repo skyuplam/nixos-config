@@ -2497,11 +2497,13 @@
     pkgs.writeText "expected-rust-verifier-known-hosts"
     "${stage4RustVm.guestAddress} ${stage4RustVm.sshHostPublicKey}\n";
   amdWsStage4Violations = let
-    off = evalAmdWsStage4 {};
-    orchestratorArgs.hostOpinion.orchestrator = true;
+    defaults = evalAmdWsStage4 {hostOverrides.autoRecycle = true;};
+    rustOptOut.rustVerifierVm = false;
+    off = evalAmdWsStage4 {hostOpinion = rustOptOut;};
+    orchestratorArgs.hostOpinion = rustOptOut // {orchestrator = true;};
     orchestratorOn = evalAmdWsStage4 orchestratorArgs;
     fvArgs = {
-      hostOpinion.fvVerifier = true;
+      hostOpinion = rustOptOut // {fvVerifier = true;};
       hostOverrides.artifacts = true;
     };
     fvOn = evalAmdWsStage4 fvArgs;
@@ -2516,21 +2518,23 @@
       lib.optional (!(lib.elem "amd-ws: ${message}" (failedAssertions cfg)))
       "amd-ws ${label}: missing assertion: ${message}";
   in
-    checkFailedAssertions "amd-ws Stage 4 defaults" off []
+    checkFailedAssertions "amd-ws Stage 4 defaults" defaults []
     ++ requireFields "amd-ws Stage 4 defaults" {
       orchestrator = false;
       fvVerifier = false;
-      rustVerifierVm = false;
+      rustVerifierVm = true;
     }
-    off.fleet.host
+    defaults.fleet.host
     ++ lib.concatMap (name:
-      lib.optional (builtins.hasAttr name off.systemd.services) "amd-ws Stage 4 defaults: unexpectedly starts ${name}.service")
+      lib.optional (builtins.hasAttr name defaults.systemd.services) "amd-ws Stage 4 defaults: unexpectedly starts ${name}.service")
     ["fleet-orchestrator" "fleet-fv-verifier"]
-    ++ omitHubEnvironment "amd-ws Stage 4 defaults" off ["FLEET_FV_VERIFIER_SOCKET" "FLEET_FV_VERIFIER_SOURCE_ID"]
-    ++ lib.optional (workersById off rustId != [] || off.services.fleetRecycler.instances ? rust-verifier)
-    "amd-ws Stage 4 defaults: unexpectedly registers a Rust verifier worker or recycler"
-    ++ lib.optional (lib.elem "fleet-orchestrator" (groups off))
+    ++ omitHubEnvironment "amd-ws Stage 4 defaults" defaults ["FLEET_FV_VERIFIER_SOCKET" "FLEET_FV_VERIFIER_SOURCE_ID"]
+    ++ lib.optional (lib.elem "fleet-orchestrator" (groups defaults))
     "amd-ws Stage 4 defaults: terrencelam unexpectedly has the orchestrator group"
+    ++ checkFailedAssertions "amd-ws Stage 4 Rust verifier opt-out" off []
+    ++ requireFields "amd-ws Stage 4 Rust verifier opt-out" rustOptOut off.fleet.host
+    ++ lib.optional (workersById off rustId != [] || off.services.fleetRecycler.instances ? rust-verifier)
+    "amd-ws Stage 4 Rust verifier opt-out: unexpectedly registers a Rust verifier worker or recycler"
     ++ checkFailedAssertions "amd-ws orchestrator without input support"
     (evalAmdWsStage4 (orchestratorArgs // {capabilitiesOverride.orchestrator = false;})) [
       "amd-ws: enableFleetOrchestrator needs a pi-config input with orchestrator support."
@@ -2930,8 +2934,12 @@
       secretOverrides = {
         fleetDecisionAuthConfig = decisionAuthConfigPath;
         sandboxvmFleet2 = fleetLinux2VmInput;
+        sandboxvmFleetRustVerifier = stage4RustVm;
       };
-      extraMicrovms.${fleetLinux2VmInput.name} = {};
+      extraMicrovms = {
+        ${fleetLinux2VmInput.name} = {};
+        ${stage4RustVm.name} = {};
+      };
     };
     defaultWs = evalAmdWs checkedInArgs;
     flipped = {
@@ -2962,6 +2970,8 @@
       "amd-ws ${label} Linux tool profile does not follow workspaceTools"
       ++ lib.optional (profiles "fleet-linux-2" "none" != optionalProfile toggles.linuxWorker2 toggles.workspaceTools)
       "amd-ws ${label} second Linux worker or tool profile does not follow Fleet host opt-ins"
+      ++ lib.optional (profiles "fleet-rust-verifier" "none" != optionalProfile toggles.rustVerifierVm toggles.workspaceTools)
+      "amd-ws ${label} Rust verifier worker or tool profile does not follow Fleet host opt-ins"
       ++ lib.optional (profiles "fleet-windows" null != optionalProfile toggles.windowsWorker toggles.windowsWorkspaceTools)
       "amd-ws ${label} Windows worker or tool profile does not follow Fleet host opt-ins"
       ++ lib.optional (profiles "fleet-darwin" null != optionalProfile toggles.darwinWorker toggles.darwinWorkspaceTools)
@@ -2969,7 +2979,7 @@
       ++ lib.optional (map (worker: worker.isolationProfile or null) canaries != lib.optional toggles.tlamini "darwin-canary-user")
       "amd-ws ${label} does not retain the separate tlamini canary when opted in"
       ++ lib.optional (lib.any (worker:
-          worker ? toolProfile && !(builtins.elem worker.workerId ["fleet-linux" "fleet-linux-2" "fleet-windows" "fleet-darwin"]))
+          worker ? toolProfile && !(builtins.elem worker.workerId ["fleet-linux" "fleet-linux-2" "fleet-rust-verifier" "fleet-windows" "fleet-darwin"]))
         workers)
       "amd-ws ${label} assigns a tool profile outside the Fleet VM workers";
   in
@@ -2981,9 +2991,12 @@
       decisionRecords = true;
       orchestrator = false;
       fvVerifier = false;
-      rustVerifierVm = false;
+      rustVerifierVm = true;
     }
     defaultWs.fleet.host
+    ++ lib.optional (!(defaultWs.systemd.services ? "fleet-recycler@rust-verifier")
+      || !(defaultWs.systemd.services."fleet-recycler@rust-verifier".enable or true))
+    "amd-ws checked-in default does not register an enabled fleet-recycler@rust-verifier.service"
     ++ requireFields "amd-ws flipped rollout" flipped flippedWs.fleet.host
     ++ check "flipped rollout" flippedWs;
 

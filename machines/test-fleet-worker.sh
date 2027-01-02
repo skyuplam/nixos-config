@@ -192,6 +192,11 @@ let
         guestAddress = "fleet-guest-2.fixture";
         sshHostPublicKey = builtins.readFile ./host.pub;
       };
+      sandboxvmFleetRustVerifier = {
+        name = "fleet-rust-verifier-fixture";
+        guestAddress = "fleet-rust-verifier.fixture";
+        sshHostPublicKey = builtins.readFile ./host.pub;
+      };
     } // lib.optionalAttrs windowsFixture {
       sandboxvmFleetWindows = {
         id = "fleet-windows";
@@ -295,7 +300,10 @@ let
     services = { inherit (cfg.services) fleetHub fleetRecycler fleetDarwinProxy; }
       // lib.optionalAttrs hasGitService { inherit (cfg.services) fleetGitService; };
     microvm.vms = lib.optionalAttrs (caseName != "missing-vm") { fleet-fixture = {}; }
-      // lib.optionalAttrs checkedInWs { fleet-linux-2 = {}; };
+      // lib.optionalAttrs checkedInWs {
+        fleet-linux-2 = {};
+        ${inputs.nix-secrets.sandboxvmFleetRustVerifier.name} = {};
+      };
   } // lib.optionalAttrs windowsFixture {
     # The sandbox module that defines this service is excluded above.
     systemd.services = { sandboxvm-fleet-windows = {}; sandboxvm-fleet-darwin = {}; };
@@ -1016,7 +1024,7 @@ checked_in_toggles() {
     all(.[]; type == "boolean") and any(.[]; . == true) and
     (.linuxWorker2 == true and .autoRecycle == true and .persistentPins == true and .restoreEpochGuard == true) and
     (.decisionRecords == true) and
-    ([.rustVerifierVm, .fvVerifier, .orchestrator] | all(. == false)) and
+    (.rustVerifierVm == true and .fvVerifier == false and .orchestrator == false) and
     ((.autoRoute | not) or (.autoRecycle and .workspaceTools)) and
     ((.windowsWorkspaceTools | not) or .windowsWorker) and
     ((.darwinWorkspaceTools | not) or .darwinWorker)
