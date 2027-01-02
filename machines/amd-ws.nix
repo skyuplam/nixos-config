@@ -498,7 +498,7 @@ in {
     # `orchestrator` support and the `fleet-orchestrator` package.
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
-    orchestrator = lib.mkDefault false;
+    orchestrator = lib.mkDefault true;
 
     # Isolated FV verifier VM helper, used by the hub. Needs `artifacts`, a
     # pi-config input with `fvVerifier` support and the `fleet-fv-supervisor`

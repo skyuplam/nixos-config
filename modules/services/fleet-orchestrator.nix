@@ -52,6 +52,18 @@ in {
       description = "Octal permission mode for the control socket; no access for others.";
     };
 
+    hubSocketPath = mkOption {
+      type = absPathType;
+      default = "/run/fleet-hub/control.sock";
+      description = "Fleet hub control Unix socket path inside `/run/fleet-hub/`.";
+    };
+
+    pollIntervalMs = mkOption {
+      type = types.ints.between 100 60000;
+      default = 1000;
+      description = "Reconciliation poll interval in milliseconds for `fleet-orchestrator serve --hub-socket`.";
+    };
+
     memoryMax = mkOption {
       type = types.str;
       default = "512M";
@@ -83,6 +95,10 @@ in {
         assertion = lib.hasPrefix "${runtimeDir}/" cfg.socketPath;
         message = "services.fleetOrchestrator: socketPath must be inside ${runtimeDir}/.";
       }
+      {
+        assertion = lib.hasPrefix "/run/fleet-hub/" cfg.hubSocketPath;
+        message = "services.fleetOrchestrator: hubSocketPath must be inside /run/fleet-hub/.";
+      }
     ];
 
     users.users.fleet-orchestrator = {
@@ -109,6 +125,10 @@ in {
           (lib.concatMapStringsSep "," toString cfg.allowedClientUids)
           "--socket-mode"
           cfg.socketMode
+          "--hub-socket"
+          cfg.hubSocketPath
+          "--poll-ms"
+          (toString cfg.pollIntervalMs)
         ];
         User = "fleet-orchestrator";
         Group = "fleet-orchestrator";

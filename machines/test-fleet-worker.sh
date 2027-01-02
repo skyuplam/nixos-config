@@ -219,13 +219,13 @@ let
         mkFleetWindowsRuntime = _: throw "the Fleet worker test must not build a Windows runtime";
       };
       packages.${system} = { fleet-runtime = package; fleet-cli = package; fleet-git-service = package; }
-        // lib.optionalAttrs checkedInWs { fleet-decision-auth = package; };
+        // lib.optionalAttrs checkedInWs { fleet-decision-auth = package; fleet-orchestrator = package; };
     } // lib.optionalAttrs (checkedInWs || checkedInWorkspace || darwinSshFixture || shimCliFixture) {
       fleetCapabilities = lib.optionalAttrs (checkedInWorkspace || darwinSshFixture || shimCliFixture) { darwinWorker = true; }
         // lib.optionalAttrs checkedInWorkspace { darwinTools = true; multiwireProxy = true; }
         // lib.optionalAttrs darwinSshFixture { llmProxy = true; }
         // lib.optionalAttrs (checkedInWs || checkedInWorkspace) { persistentPins = true; restoreEpochGuard = true; }
-        // lib.optionalAttrs checkedInWs { recyclerTemplate = true; decisionRecords = true; };
+        // lib.optionalAttrs checkedInWs { recyclerTemplate = true; decisionRecords = true; orchestrator = true; };
     };
   };
   eval = modules: (lib.evalModules { inherit modules; specialArgs = { inherit inputs lib pkgs; }; }).config;
@@ -1024,7 +1024,7 @@ checked_in_toggles() {
     all(.[]; type == "boolean") and any(.[]; . == true) and
     (.linuxWorker2 == true and .autoRecycle == true and .persistentPins == true and .restoreEpochGuard == true) and
     (.decisionRecords == true) and
-    (.rustVerifierVm == true and .fvVerifier == false and .orchestrator == false) and
+    (.rustVerifierVm == true and .fvVerifier == false and .orchestrator == true) and
     ((.autoRoute | not) or (.autoRecycle and .workspaceTools)) and
     ((.windowsWorkspaceTools | not) or .windowsWorker) and
     ((.darwinWorkspaceTools | not) or .darwinWorker)

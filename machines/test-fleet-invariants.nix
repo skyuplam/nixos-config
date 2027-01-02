@@ -829,6 +829,7 @@
     orchestrator = evalOrchestrator {};
     orchestratorService = orchestrator.systemd.services.fleet-orchestrator.serviceConfig or {};
     orchestratorFilters = lib.toList (orchestratorService.SystemCallFilter or []);
+    orchestratorExecStart = hubSocketPath: pollIntervalMs: "${mockOrchestrator}/bin/fleet-orchestrator serve --db /var/lib/fleet-orchestrator/orchestrator.sqlite --control-socket /run/fleet-orchestrator/control.sock --allowed-uids 1000 --socket-mode 0660 --hub-socket ${hubSocketPath} --poll-ms ${toString pollIntervalMs}";
     worldAccessibleOrchestrator = evalOrchestrator {socketMode = "0666";};
     fv = evalFvVerifier {};
     fvService = fv.systemd.services.fleet-fv-verifier.serviceConfig or {};
@@ -851,7 +852,7 @@
     ++ checkFailedAssertions "fleet-orchestrator enabled" orchestrator []
     ++ checkAccount "fleet-orchestrator" orchestrator
     ++ requireFields "fleet-orchestrator service" {
-      ExecStart = "${mockOrchestrator}/bin/fleet-orchestrator serve --db /var/lib/fleet-orchestrator/orchestrator.sqlite --control-socket /run/fleet-orchestrator/control.sock --allowed-uids 1000 --socket-mode 0660";
+      ExecStart = orchestratorExecStart "/run/fleet-hub/control.sock" 1000;
       User = "fleet-orchestrator";
       Group = "fleet-orchestrator";
       SupplementaryGroups = ["fleet-hub"];
@@ -911,7 +912,25 @@
         value = "/run/fleet-orchestrator-other/control.sock";
         message = "socketPath must be inside /run/fleet-orchestrator/.";
       };
+      hubSocketPath = {
+        value = "/run/fleet-hub-other/control.sock";
+        message = "hubSocketPath must be inside /run/fleet-hub/.";
+      };
     }
+    # Force only the option so failures unrelated to the interval do not satisfy rejection.
+    ++ lib.concatMap (pollIntervalMs: let
+      cfg = evalOrchestrator {inherit pollIntervalMs;};
+    in
+      lib.optional (!rejects cfg.services.fleetOrchestrator.pollIntervalMs)
+      "services.fleetOrchestrator.pollIntervalMs accepts out-of-range value ${toString pollIntervalMs}") [99 60001]
+    ++ lib.concatMap (pollIntervalMs: let
+      hubSocketPath = "/run/fleet-hub/alternate.sock";
+      cfg = evalOrchestrator {inherit hubSocketPath pollIntervalMs;};
+      label = "fleet-orchestrator with pollIntervalMs=${toString pollIntervalMs}";
+    in
+      checkFailedAssertions label cfg []
+      ++ requireFields label {ExecStart = orchestratorExecStart hubSocketPath pollIntervalMs;}
+      (cfg.systemd.services.fleet-orchestrator.serviceConfig or {})) [100 60000]
     ++ checkFailedAssertions "fleet-fv-verifier enabled" fv []
     ++ checkAccount "fleet-fv-verifier" fv
     ++ requireFields "fleet-fv-verifier service" {
@@ -2464,6 +2483,7 @@
     hostOpinion ? {},
     hostOverrides ? {},
     capabilitiesOverride ? {},
+    omitOrchestratorPackage ? false,
     rustVm ? stage4RustVm,
   }:
     evalAmdWs {
@@ -2477,10 +2497,7 @@
           recyclerTemplate = true;
         }
         // capabilitiesOverride;
-      piPackages = {
-        fleet-orchestrator = mockOrchestrator;
-        fleet-fv-supervisor = mockFvSupervisor;
-      };
+      piPackages = {fleet-fv-supervisor = mockFvSupervisor;} // lib.optionalAttrs (!omitOrchestratorPackage) {fleet-orchestrator = mockOrchestrator;};
       secretOverrides = {
         fleetFvVmProgram = fvSettings.vmProgram;
         fleetFvVmArgs = fvSettings.vmArgs;
@@ -2497,17 +2514,31 @@
     pkgs.writeText "expected-rust-verifier-known-hosts"
     "${stage4RustVm.guestAddress} ${stage4RustVm.sshHostPublicKey}\n";
   amdWsStage4Violations = let
-    defaults = evalAmdWsStage4 {hostOverrides.autoRecycle = true;};
+    defaultArgs.hostOverrides.autoRecycle = true;
+    defaults = evalAmdWsStage4 defaultArgs;
     rustOptOut.rustVerifierVm = false;
     off = evalAmdWsStage4 {hostOpinion = rustOptOut;};
     orchestratorArgs.hostOpinion = rustOptOut // {orchestrator = true;};
     orchestratorOn = evalAmdWsStage4 orchestratorArgs;
+    orchestratorOff = evalAmdWsStage4 (defaultArgs // {hostOpinion.orchestrator = false;});
     fvArgs = {
       hostOpinion = rustOptOut // {fvVerifier = true;};
       hostOverrides.artifacts = true;
     };
     fvOn = evalAmdWsStage4 fvArgs;
     groups = cfg: cfg.users.users.terrencelam.extraGroups or [];
+    checkOrchestratorOn = label: cfg:
+      lib.optional (!(cfg.systemd.services ? fleet-orchestrator) || !(cfg.systemd.services.fleet-orchestrator.enable or true))
+      "${label}: fleet-orchestrator.service is missing or disabled"
+      ++ requireFields "${label} orchestrator options" {
+        enable = true;
+        package = mockOrchestrator;
+        allowedClientUids = [1000];
+      }
+      cfg.services.fleetOrchestrator
+      ++ requireFields "${label} hub wiring" {orchestratorUsers = ["fleet-orchestrator"];} cfg.services.fleetHub
+      ++ lib.optional (!(lib.elem "fleet-orchestrator" (groups cfg)))
+      "${label}: terrencelam is missing the orchestrator group";
     rustId = "fleet-rust-verifier";
     rustWorkers = workersById stage4RustOn rustId;
     rust = builtins.head (rustWorkers ++ [{}]);
@@ -2520,17 +2551,23 @@
   in
     checkFailedAssertions "amd-ws Stage 4 defaults" defaults []
     ++ requireFields "amd-ws Stage 4 defaults" {
-      orchestrator = false;
+      orchestrator = true;
       fvVerifier = false;
       rustVerifierVm = true;
     }
     defaults.fleet.host
-    ++ lib.concatMap (name:
-      lib.optional (builtins.hasAttr name defaults.systemd.services) "amd-ws Stage 4 defaults: unexpectedly starts ${name}.service")
-    ["fleet-orchestrator" "fleet-fv-verifier"]
+    ++ checkOrchestratorOn "amd-ws Stage 4 defaults" defaults
+    ++ lib.optional (defaults.systemd.services ? fleet-fv-verifier)
+    "amd-ws Stage 4 defaults: unexpectedly starts fleet-fv-verifier.service"
     ++ omitHubEnvironment "amd-ws Stage 4 defaults" defaults ["FLEET_FV_VERIFIER_SOCKET" "FLEET_FV_VERIFIER_SOURCE_ID"]
-    ++ lib.optional (lib.elem "fleet-orchestrator" (groups defaults))
-    "amd-ws Stage 4 defaults: terrencelam unexpectedly has the orchestrator group"
+    ++ checkFailedAssertions "amd-ws orchestrator opt-out" orchestratorOff []
+    ++ requireFields "amd-ws orchestrator opt-out" {orchestrator = false;} orchestratorOff.fleet.host
+    ++ requireFields "amd-ws orchestrator opt-out module" {enable = false;} orchestratorOff.services.fleetOrchestrator
+    ++ lib.optional (orchestratorOff.systemd.services ? fleet-orchestrator)
+    "amd-ws orchestrator opt-out: unexpectedly creates fleet-orchestrator.service"
+    ++ requireFields "amd-ws orchestrator opt-out hub wiring" {orchestratorUsers = [];} orchestratorOff.services.fleetHub
+    ++ lib.optional (lib.elem "fleet-orchestrator" (groups orchestratorOff))
+    "amd-ws orchestrator opt-out: terrencelam unexpectedly has the orchestrator group"
     ++ checkFailedAssertions "amd-ws Stage 4 Rust verifier opt-out" off []
     ++ requireFields "amd-ws Stage 4 Rust verifier opt-out" rustOptOut off.fleet.host
     ++ lib.optional (workersById off rustId != [] || off.services.fleetRecycler.instances ? rust-verifier)
@@ -2539,17 +2576,13 @@
     (evalAmdWsStage4 (orchestratorArgs // {capabilitiesOverride.orchestrator = false;})) [
       "amd-ws: enableFleetOrchestrator needs a pi-config input with orchestrator support."
     ]
+    ++ checkFailedAssertions "amd-ws default orchestrator without package"
+    (evalAmdWsStage4 (defaultArgs // {omitOrchestratorPackage = true;})) [
+      "services.fleetOrchestrator: package must be set."
+      "amd-ws: enableFleetOrchestrator needs a pi-config input with the fleet-orchestrator package."
+    ]
     ++ checkFailedAssertions "amd-ws orchestrator enabled" orchestratorOn []
-    ++ lib.optional (!(orchestratorOn.systemd.services ? fleet-orchestrator)) "amd-ws orchestrator enabled: service missing"
-    ++ requireFields "amd-ws orchestrator options" {
-      package = mockOrchestrator;
-      allowedClientUids = [1000];
-    }
-    orchestratorOn.services.fleetOrchestrator
-    ++ requireFields "amd-ws orchestrator hub wiring" {orchestratorUsers = ["fleet-orchestrator"];}
-    orchestratorOn.services.fleetHub
-    ++ lib.optional (!(lib.elem "fleet-orchestrator" (groups orchestratorOn)))
-    "amd-ws orchestrator enabled: terrencelam is missing the orchestrator group"
+    ++ checkOrchestratorOn "amd-ws orchestrator enabled" orchestratorOn
     ++ checkFailedAssertions "amd-ws FV verifier without input support"
     (evalAmdWsStage4 (fvArgs // {capabilitiesOverride.fvVerifier = false;})) [
       "amd-ws: enableFleetFvVerifier needs a pi-config input with fvVerifier support."
@@ -2928,9 +2961,13 @@
         autoRouteDailyLimit = true;
         darwinWorker = true;
         darwinTools = true;
+        orchestrator = true;
       };
       darwinVm = darwinPairingSettings // {allowWorkspaceTools = true;};
-      piPackages.fleet-decision-auth = mockDecisionAuthPackage;
+      piPackages = {
+        fleet-decision-auth = mockDecisionAuthPackage;
+        fleet-orchestrator = mockOrchestrator;
+      };
       secretOverrides = {
         fleetDecisionAuthConfig = decisionAuthConfigPath;
         sandboxvmFleet2 = fleetLinux2VmInput;
@@ -2989,7 +3026,7 @@
       linuxWorker2 = true;
       restoreEpochGuard = true;
       decisionRecords = true;
-      orchestrator = false;
+      orchestrator = true;
       fvVerifier = false;
       rustVerifierVm = true;
     }
