@@ -214,11 +214,11 @@
     },
     "nix-secrets": {
       "locked": {
-        "lastModified": 1798883231,
-        "narHash": "sha256-dwUNuK4YO1wTtjUHzSLGGWwNsuzwI2c3GAziilVmQY4=",
+        "lastModified": 1798889081,
+        "narHash": "sha256-iU9Lte/p5lpdyVQHr2mTbEV+aBBX5p/FODgs65cSOto=",
         "ref": "main",
-        "rev": "0983d6427fb2956b7f527dd5c6ecc6b1ce09d9dd",
-        "revCount": 71,
+        "rev": "e9dab045133fa35e938d09cfacd0cc506be4a7c5",
+        "revCount": 72,
         "type": "git",
         "url": "file:./../../nix-secrets?shadow=1"
       },
