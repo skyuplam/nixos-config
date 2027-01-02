@@ -2496,13 +2496,16 @@
     hostOverrides ? {},
     capabilitiesOverride ? {},
     omitOrchestratorPackage ? false,
+    omitFvSupervisorPackage ? false,
     overrideFvVmArgs ? true,
     rustVm ? stage4RustVm,
   }:
     evalAmdWs {
       # Do not force these three switches to false: exercise real host defaults.
       checkedInHostOptions = ["orchestrator" "fvVerifier" "rustVerifierVm"];
-      inherit hostOpinion hostOverrides;
+      inherit hostOpinion;
+      # Isolate verifier prerequisites from the other Stage 4 controls.
+      hostOverrides = {artifacts = true;} // hostOverrides;
       capabilitiesOverride =
         {
           orchestrator = true;
@@ -2510,7 +2513,9 @@
           recyclerTemplate = true;
         }
         // capabilitiesOverride;
-      piPackages = {fleet-fv-supervisor = mockFvSupervisor;} // lib.optionalAttrs (!omitOrchestratorPackage) {fleet-orchestrator = mockOrchestrator;};
+      piPackages =
+        lib.optionalAttrs (!omitFvSupervisorPackage) {fleet-fv-supervisor = mockFvSupervisor;}
+        // lib.optionalAttrs (!omitOrchestratorPackage) {fleet-orchestrator = mockOrchestrator;};
       secretOverrides =
         {
           # Avoid evaluating the guest derivation in this synthetic host.
@@ -2536,10 +2541,8 @@
     orchestratorArgs.hostOpinion = rustOptOut // {orchestrator = true;};
     orchestratorOn = evalAmdWsStage4 orchestratorArgs;
     orchestratorOff = evalAmdWsStage4 (defaultArgs // {hostOpinion.orchestrator = false;});
-    fvArgs = {
-      hostOpinion = rustOptOut // {fvVerifier = true;};
-      hostOverrides.artifacts = true;
-    };
+    fvOff = evalAmdWsStage4 (defaultArgs // {hostOpinion.fvVerifier = false;});
+    fvArgs.hostOpinion = rustOptOut // {fvVerifier = true;};
     fvOn = evalAmdWsStage4 fvArgs;
     fvWithDefaultVmArgs = evalAmdWsStage4 (fvArgs // {overrideFvVmArgs = false;});
     groups = cfg: cfg.users.users.terrencelam.extraGroups or [];
@@ -2555,6 +2558,17 @@
       ++ requireFields "${label} hub wiring" {orchestratorUsers = ["fleet-orchestrator"];} cfg.services.fleetHub
       ++ lib.optional (!(lib.elem "fleet-orchestrator" (groups cfg)))
       "${label}: terrencelam is missing the orchestrator group";
+    fvEnvironment = {
+      FLEET_FV_VERIFIER_SOCKET = "/run/fleet-fv-verifier/helper.sock";
+      FLEET_FV_VERIFIER_SOURCE_ID = "fleet-fv-verifier";
+      FLEET_FV_VERIFIER_TIMEOUT_MS = "720000";
+    };
+    checkFvOn = label: cfg:
+      requireFields "${label} helper" {enable = true;} cfg.services.fleetFvVerifier
+      ++ lib.optional (!(cfg.systemd.services ? fleet-fv-verifier) || !(cfg.systemd.services.fleet-fv-verifier.enable or true))
+      "${label}: fleet-fv-verifier.service is missing or disabled"
+      ++ requireFields "${label} hub wiring" {enable = true;} cfg.services.fleetHub.fvVerifier
+      ++ requireFields "${label} hub environment" fvEnvironment (hubEnvironment cfg);
     rustId = "fleet-rust-verifier";
     rustWorkers = workersById stage4RustOn rustId;
     rust = builtins.head (rustWorkers ++ [{}]);
@@ -2568,14 +2582,19 @@
     checkFailedAssertions "amd-ws Stage 4 defaults" defaults []
     ++ requireFields "amd-ws Stage 4 defaults" {
       orchestrator = true;
-      fvVerifier = false;
+      fvVerifier = true;
       rustVerifierVm = true;
     }
     defaults.fleet.host
     ++ checkOrchestratorOn "amd-ws Stage 4 defaults" defaults
-    ++ lib.optional (defaults.systemd.services ? fleet-fv-verifier)
-    "amd-ws Stage 4 defaults: unexpectedly starts fleet-fv-verifier.service"
-    ++ omitHubEnvironment "amd-ws Stage 4 defaults" defaults ["FLEET_FV_VERIFIER_SOCKET" "FLEET_FV_VERIFIER_SOURCE_ID" "FLEET_FV_VERIFIER_TIMEOUT_MS"]
+    ++ checkFvOn "amd-ws Stage 4 defaults" defaults
+    ++ checkFailedAssertions "amd-ws FV verifier opt-out" fvOff []
+    ++ requireFields "amd-ws FV verifier opt-out" {fvVerifier = false;} fvOff.fleet.host
+    ++ requireFields "amd-ws FV verifier opt-out helper" {enable = false;} fvOff.services.fleetFvVerifier
+    ++ requireFields "amd-ws FV verifier opt-out hub wiring" {enable = false;} fvOff.services.fleetHub.fvVerifier
+    ++ lib.optional (fvOff.systemd.services ? fleet-fv-verifier)
+    "amd-ws FV verifier opt-out: unexpectedly creates fleet-fv-verifier.service"
+    ++ omitHubEnvironment "amd-ws FV verifier opt-out" fvOff (builtins.attrNames fvEnvironment)
     ++ checkFailedAssertions "amd-ws orchestrator opt-out" orchestratorOff []
     ++ requireFields "amd-ws orchestrator opt-out" {orchestrator = false;} orchestratorOff.fleet.host
     ++ requireFields "amd-ws orchestrator opt-out module" {enable = false;} orchestratorOff.services.fleetOrchestrator
@@ -2606,20 +2625,19 @@
     ++ requireHostRejection "FV verifier without artifacts"
     (evalAmdWsStage4 (fvArgs // {hostOverrides.artifacts = false;}))
     "enableFleetFvVerifier needs enableFleetArtifacts."
+    ++ checkFailedAssertions "amd-ws default FV verifier without package"
+    (evalAmdWsStage4 (defaultArgs // {omitFvSupervisorPackage = true;})) [
+      "services.fleetFvVerifier: package must be set."
+      "amd-ws: enableFleetFvVerifier needs a pi-config input with the fleet-fv-supervisor package."
+    ]
     ++ checkFailedAssertions "amd-ws FV verifier enabled" fvOn []
-    ++ lib.optional (!(fvOn.systemd.services ? fleet-fv-verifier)) "amd-ws FV verifier enabled: service missing"
+    ++ checkFvOn "amd-ws FV verifier enabled" fvOn
     ++ requireFields "amd-ws FV verifier VM wiring" {inherit (fvSettings) package vmProgram vmArgs;} fvOn.services.fleetFvVerifier
     ++ checkFailedAssertions "amd-ws FV verifier without vmArgs override" fvWithDefaultVmArgs []
     ++ requireFields "amd-ws FV verifier without vmArgs override" {
       vmArgs = ["{input_dir}" "{job_binding}" "{output_block}"];
     }
     fvWithDefaultVmArgs.services.fleetFvVerifier
-    ++ requireFields "amd-ws FV verifier hub wiring" {enable = true;} fvOn.services.fleetHub.fvVerifier
-    ++ requireFields "amd-ws FV verifier hub environment" {
-      FLEET_FV_VERIFIER_SOCKET = "/run/fleet-fv-verifier/helper.sock";
-      FLEET_FV_VERIFIER_SOURCE_ID = "fleet-fv-verifier";
-      FLEET_FV_VERIFIER_TIMEOUT_MS = "720000";
-    } (hubEnvironment fvOn)
     ++ checkFailedAssertions "amd-ws Rust verifier without recycler template support"
     (evalAmdWsStage4 (stage4RustArgs // {capabilitiesOverride.recyclerTemplate = false;})) [
       "amd-ws: enableFleetRustVerifierVm needs a pi-config input with recyclerTemplate support (fleet-recycler@<name>.service)."
@@ -2984,14 +3002,17 @@
         darwinWorker = true;
         darwinTools = true;
         orchestrator = true;
+        fvVerifier = true;
       };
       darwinVm = darwinPairingSettings // {allowWorkspaceTools = true;};
       piPackages = {
         fleet-decision-auth = mockDecisionAuthPackage;
         fleet-orchestrator = mockOrchestrator;
+        fleet-fv-supervisor = mockFvSupervisor;
       };
       secretOverrides = {
         fleetDecisionAuthConfig = decisionAuthConfigPath;
+        fleetFvVmProgram = fvSettings.vmProgram;
         sandboxvmFleet2 = fleetLinux2VmInput;
         sandboxvmFleetRustVerifier = stage4RustVm;
       };
@@ -3049,7 +3070,7 @@
       restoreEpochGuard = true;
       decisionRecords = true;
       orchestrator = true;
-      fvVerifier = false;
+      fvVerifier = true;
       rustVerifierVm = true;
     }
     defaultWs.fleet.host

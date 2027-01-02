@@ -187,6 +187,8 @@ let
   inputs = {
     nix-secrets = import ./nix-secrets.nix caseName // lib.optionalAttrs checkedInWs {
       fleetDecisionAuthConfig = "/etc/fleet-hub/decision-auth.json";
+      # Evaluation only; never instantiate the Lean verifier guest here.
+      fleetFvVmProgram = "/fixture/fleet-fv-vm-launch";
       sandboxvmFleet2 = {
         name = "fleet-linux-2";
         guestAddress = "fleet-guest-2.fixture";
@@ -219,13 +221,17 @@ let
         mkFleetWindowsRuntime = _: throw "the Fleet worker test must not build a Windows runtime";
       };
       packages.${system} = { fleet-runtime = package; fleet-cli = package; fleet-git-service = package; }
-        // lib.optionalAttrs checkedInWs { fleet-decision-auth = package; fleet-orchestrator = package; };
+        // lib.optionalAttrs checkedInWs {
+          fleet-decision-auth = package;
+          fleet-orchestrator = package;
+          fleet-fv-supervisor = package;
+        };
     } // lib.optionalAttrs (checkedInWs || checkedInWorkspace || darwinSshFixture || shimCliFixture) {
       fleetCapabilities = lib.optionalAttrs (checkedInWorkspace || darwinSshFixture || shimCliFixture) { darwinWorker = true; }
         // lib.optionalAttrs checkedInWorkspace { darwinTools = true; multiwireProxy = true; }
         // lib.optionalAttrs darwinSshFixture { llmProxy = true; }
         // lib.optionalAttrs (checkedInWs || checkedInWorkspace) { persistentPins = true; restoreEpochGuard = true; }
-        // lib.optionalAttrs checkedInWs { recyclerTemplate = true; decisionRecords = true; orchestrator = true; };
+        // lib.optionalAttrs checkedInWs { recyclerTemplate = true; decisionRecords = true; orchestrator = true; fvVerifier = true; };
     };
   };
   eval = modules: (lib.evalModules { inherit modules; specialArgs = { inherit inputs lib pkgs; }; }).config;
@@ -288,16 +294,18 @@ let
     recycler = ./modules/services/fleet-recycler.nix;
     gitService = ./modules/services/fleet-git-service.nix;
     hasGitService = builtins.pathExists gitService;
+    fvVerifier = ./modules/services/fleet-fv-verifier.nix;
   in {
     # Keep the host's actual Fleet definitions and imports. Exclude
     # unrelated hardware, desktop, personal and microVM configuration.
     imports = assert builtins.elem recycler host.imports;
       assert builtins.elem hostOptions host.imports;
       [ recycler hostOptions ] ++ lib.optionals hasGitService (assert builtins.elem gitService host.imports; [ gitService ])
-      ++ (assert builtins.elem proxyModule host.imports; [ proxyModule ]);
+      ++ (assert builtins.elem proxyModule host.imports; [ proxyModule ])
+      ++ (assert builtins.elem fvVerifier host.imports; [ fvVerifier ]);
     fleet.host = cfg.fleet.host;
     inherit (cfg) assertions sops;
-    services = { inherit (cfg.services) fleetHub fleetRecycler fleetDarwinProxy; }
+    services = { inherit (cfg.services) fleetHub fleetRecycler fleetDarwinProxy fleetFvVerifier; }
       // lib.optionalAttrs hasGitService { inherit (cfg.services) fleetGitService; };
     microvm.vms = lib.optionalAttrs (caseName != "missing-vm") { fleet-fixture = {}; }
       // lib.optionalAttrs checkedInWs {
@@ -450,6 +458,10 @@ in {
   };
   hostToggleRegistry = hostRegistry;
   workstationToggles = ws.fleet.host;
+  workstationFvVerifier = {
+    inherit (ws.services.fleetFvVerifier) enable;
+    hubEnvironment = ws.systemd.services.fleet-hub.environment;
+  };
   workerToggle = mac.fleet.tlamini.enable;
   serviceDefaultsOff = requireDefaultOff serviceSwitches (eval [ linuxOptions
     ./modules/services/fleet-hub.nix ./modules/services/fleet-recycler.nix ./modules/services/fleet-git-service.nix proxyModule
@@ -1024,11 +1036,17 @@ checked_in_toggles() {
     all(.[]; type == "boolean") and any(.[]; . == true) and
     (.linuxWorker2 == true and .autoRecycle == true and .persistentPins == true and .restoreEpochGuard == true) and
     (.decisionRecords == true) and
-    (.rustVerifierVm == true and .fvVerifier == false and .orchestrator == true) and
+    (.rustVerifierVm == true and .fvVerifier == true and .orchestrator == true) and
     ((.autoRoute | not) or (.autoRecycle and .workspaceTools)) and
     ((.windowsWorkspaceTools | not) or .windowsWorker) and
     ((.darwinWorkspaceTools | not) or .darwinWorker)
   ' >/dev/null || fail 'checked-in amd-ws Fleet opt-ins have invalid keys, values, or prerequisites'
+  evaluate "$T/no-runtime" good workstationFvVerifier | jq -e '
+    .enable == true and
+    (.hubEnvironment | .FLEET_FV_VERIFIER_SOCKET == "/run/fleet-fv-verifier/helper.sock" and
+      .FLEET_FV_VERIFIER_SOURCE_ID == "fleet-fv-verifier" and
+      .FLEET_FV_VERIFIER_TIMEOUT_MS == "720000")
+  ' >/dev/null || fail 'checked-in amd-ws FV verifier helper or hub environment is incorrect'
   worker=$(evaluate "$T/no-runtime" good workerToggle) || fail 'cannot evaluate checked-in tlamini worker opt-in'
   vm=$(evaluate "$T/no-runtime" checked-in-workspace darwinVmToggle) || fail 'cannot evaluate checked-in tlamini Darwin VM opt-in'
   jq -se 'length == 2 and all(.[]; type == "boolean") and any(.[]; . == true)' \

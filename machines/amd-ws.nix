@@ -508,11 +508,10 @@ in {
     # Isolated FV verifier VM helper, used by the hub. Needs `artifacts` and a
     # pi-config input with `fvVerifier` support and the `fleet-fv-supervisor`
     # package. The VM is ./sandboxvm/fleet-lean-verifier-guest.nix;
-    # `fleetFvVmProgram` and `fleetFvVmArgs` in nix-secrets override it. Leave
-    # off until that VM has passed its test under real KVM.
+    # `fleetFvVmProgram` and `fleetFvVmArgs` in nix-secrets override it.
     # Enable: drain, set `true`, rebuild.
     # Roll back: drain, set `false`, rebuild.
-    fvVerifier = lib.mkDefault false;
+    fvVerifier = lib.mkDefault true;
 
     # `fleet-rust-verifier` microVM worker (`rust-verifier-vm`), with its own
     # `fleet-recycler@rust-verifier.service`. It follows `workspaceTools` and
